@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// Target execution device identifier.
@@ -70,7 +71,8 @@ impl DeviceBuffer {
 /// are never recycled while an in-flight command buffer / stream is active.
 pub struct BufferPool<T> {
     free_lists: Mutex<HashMap<usize, Vec<T>>>,
-    pending_free: Mutex<Vec<(usize, T)>>,
+    pending_free: Mutex<Vec<(u64, usize, T)>>,
+    current_gen: AtomicU64,
     max_cached_bytes: usize,
     cached_bytes: Mutex<usize>,
 }
@@ -89,6 +91,7 @@ impl<T> BufferPool<T> {
         Self {
             free_lists: Mutex::new(HashMap::new()),
             pending_free: Mutex::new(Vec::new()),
+            current_gen: AtomicU64::new(0),
             max_cached_bytes,
             cached_bytes: Mutex::new(0),
         }
@@ -136,15 +139,42 @@ impl<T> BufferPool<T> {
         self.free_lists.lock().entry(bucket).or_default().push(buf);
     }
 
-    /// Defers buffer recycling until `flush_pending()` is called after GPU sync.
-    pub fn defer_release(&self, bucket: usize, buf: T) {
-        self.pending_free.lock().push((bucket, buf));
+    /// Advances the deferred-release generation epoch, returning the previous epoch.
+    #[inline]
+    pub fn advance_generation(&self) -> u64 {
+        self.current_gen.fetch_add(1, Ordering::AcqRel)
     }
 
-    /// Moves all deferred buffers into the reusable free lists after device sync.
+    /// Defers buffer recycling until flush is called after GPU sync.
+    pub fn defer_release(&self, bucket: usize, buf: T) {
+        let gen = self.current_gen.load(Ordering::Acquire);
+        self.pending_free.lock().push((gen, bucket, buf));
+    }
+
+    /// Moves all deferred buffers created at or before `max_gen` into the reusable free lists.
+    pub fn flush_pending_upto(&self, max_gen: u64) {
+        let mut ready = Vec::new();
+        {
+            let mut pending = self.pending_free.lock();
+            let mut keep = Vec::with_capacity(pending.len());
+            for (g, bucket, buf) in pending.drain(..) {
+                if g <= max_gen {
+                    ready.push((bucket, buf));
+                } else {
+                    keep.push((g, bucket, buf));
+                }
+            }
+            *pending = keep;
+        }
+        for (bucket, buf) in ready {
+            self.release_now(bucket, buf);
+        }
+    }
+
+    /// Moves all deferred buffers into the reusable free lists after full device sync.
     pub fn flush_pending(&self) {
         let pending = std::mem::take(&mut *self.pending_free.lock());
-        for (bucket, buf) in pending {
+        for (_, bucket, buf) in pending {
             self.release_now(bucket, buf);
         }
     }
@@ -335,6 +365,15 @@ pub enum QuantizedTensor {
         out_features: usize,
         in_features: usize,
     },
+    /// NVIDIA NVFP4: `qdata [N, K/2]` U8 (packed 2x FP4 E2M1 nibbles),
+    /// `block_scales [N, K/16]` F8E4M3 micro-scales, `tensor_scale` F32 global scale.
+    NvFp4 {
+        qdata: Tensor,
+        block_scales: Tensor,
+        tensor_scale: f32,
+        out_features: usize,
+        in_features: usize,
+    },
     /// MLX affine INT4: `qweight [N, K/8]` U32 (LSB-first 4-bit weights) + `scales [N, K/group_size]` + `biases [N, K/group_size]`.
     AffineInt4 {
         qweight: Tensor,
@@ -357,6 +396,7 @@ impl QuantizedTensor {
             QuantizedTensor::GptqInt4 { .. } => QuantScheme::GptqInt4,
             QuantizedTensor::Fp8E4M3 { .. } => QuantScheme::Fp8E4M3,
             QuantizedTensor::MxFp4 { .. } => QuantScheme::MxFp4,
+            QuantizedTensor::NvFp4 { .. } => QuantScheme::NvFp4,
             QuantizedTensor::AffineInt4 { .. } => QuantScheme::AffineInt4,
         }
     }
@@ -371,6 +411,7 @@ impl QuantizedTensor {
             | QuantizedTensor::GptqInt4 { out_features, in_features, .. }
             | QuantizedTensor::Fp8E4M3 { out_features, in_features, .. }
             | QuantizedTensor::MxFp4 { out_features, in_features, .. }
+            | QuantizedTensor::NvFp4 { out_features, in_features, .. }
             | QuantizedTensor::AffineInt4 { out_features, in_features, .. } => (*out_features, *in_features),
         }
     }
@@ -386,6 +427,7 @@ impl QuantizedTensor {
             | QuantizedTensor::AffineInt4 { qweight, .. } => qweight.device(),
             QuantizedTensor::Fp8E4M3 { weight, .. } => weight.device(),
             QuantizedTensor::MxFp4 { blocks, .. } => blocks.device(),
+            QuantizedTensor::NvFp4 { qdata, .. } => qdata.device(),
         }
     }
 
@@ -409,6 +451,9 @@ impl QuantizedTensor {
             }
             QuantizedTensor::MxFp4 { blocks, scales, .. } => {
                 blocks.size_bytes() + scales.size_bytes()
+            }
+            QuantizedTensor::NvFp4 { qdata, block_scales, .. } => {
+                qdata.size_bytes() + block_scales.size_bytes()
             }
             QuantizedTensor::AffineInt4 { qweight, scales, biases, .. } => {
                 qweight.size_bytes() + scales.size_bytes() + biases.size_bytes()

@@ -1,10 +1,109 @@
-use crate::linear::{load_linear, Linear, ParallelMode};
+use crate::linear::{load_linear, Linear, ParallelMode, WeightKind};
 use rinfer_core::{
     read_f32_elem, write_f32_elem, Communicator, ComputeBackend, DType, Result, RopeConfig,
     Shape, Tensor,
 };
 use rinfer_formats::WeightSource;
 use rinfer_kv::KvBlockPool;
+
+fn extract_absorbed_mla_mats(
+    kv_b_proj: &Linear,
+    local_heads: usize,
+    kv_lora_rank: usize,
+    qk_nope_head_dim: usize,
+    v_head_dim: usize,
+    backend: &dyn ComputeBackend,
+) -> Result<(Tensor, Tensor)> {
+    let dt = match &kv_b_proj.weight {
+        WeightKind::Dense(t) => t.dtype,
+        WeightKind::Quantized(_) => DType::BF16,
+    };
+    let total_rows = local_heads * (qk_nope_head_dim + v_head_dim);
+    let full_dense = match &kv_b_proj.weight {
+        WeightKind::Dense(t) => t.clone(),
+        WeightKind::Quantized(q) => {
+            // Materialize W_B = [total_rows, R] by applying quant_matmul to eye(R) on device.
+            let mut eye_f32 = vec![0.0f32; kv_lora_rank * kv_lora_rank];
+            for i in 0..kv_lora_rank {
+                eye_f32[i * kv_lora_rank + i] = 1.0;
+            }
+            let eye_f = backend.from_host_bytes(
+                bytemuck::cast_slice(&eye_f32),
+                Shape::new(&[kv_lora_rank, kv_lora_rank])?,
+                DType::F32,
+            )?;
+            let eye = if dt == DType::F32 {
+                eye_f
+            } else {
+                let mut cast_t =
+                    backend.alloc(Shape::new(&[kv_lora_rank, kv_lora_rank])?, dt)?;
+                backend.cast_dtype(&eye_f, &mut cast_t)?;
+                cast_t
+            };
+            let mut wb_t = backend.alloc(Shape::new(&[kv_lora_rank, total_rows])?, dt)?;
+            backend.quant_matmul(&eye, q, &mut wb_t)?;
+            let raw = backend.copy_to_host(&wb_t)?;
+            let mut transposed = vec![0u8; total_rows * kv_lora_rank * dt.size_bytes()];
+            for r in 0..total_rows {
+                for c in 0..kv_lora_rank {
+                    write_f32_elem(
+                        &mut transposed,
+                        r * kv_lora_rank + c,
+                        dt,
+                        read_f32_elem(&raw, c * total_rows + r, dt),
+                    );
+                }
+            }
+            backend.from_host_bytes(&transposed, Shape::new(&[total_rows, kv_lora_rank])?, dt)?
+        }
+    };
+
+    // Transpose W_{UK}: [H, R, D_nope] and slice W_{UV}: [H, D_v, R].
+    let full_bytes = backend.copy_to_host(&full_dense)?;
+    let mut w_uk_t_bytes =
+        vec![0u8; local_heads * kv_lora_rank * qk_nope_head_dim * dt.size_bytes()];
+    let mut w_uv_bytes = vec![0u8; local_heads * v_head_dim * kv_lora_rank * dt.size_bytes()];
+    let stride = qk_nope_head_dim + v_head_dim;
+
+    for h in 0..local_heads {
+        let row_k0 = h * stride;
+        let row_v0 = row_k0 + qk_nope_head_dim;
+        for d in 0..qk_nope_head_dim {
+            for r in 0..kv_lora_rank {
+                let val = read_f32_elem(&full_bytes, (row_k0 + d) * kv_lora_rank + r, dt);
+                write_f32_elem(
+                    &mut w_uk_t_bytes,
+                    (h * kv_lora_rank + r) * qk_nope_head_dim + d,
+                    dt,
+                    val,
+                );
+            }
+        }
+        for dv in 0..v_head_dim {
+            for r in 0..kv_lora_rank {
+                let val = read_f32_elem(&full_bytes, (row_v0 + dv) * kv_lora_rank + r, dt);
+                write_f32_elem(
+                    &mut w_uv_bytes,
+                    (h * v_head_dim + dv) * kv_lora_rank + r,
+                    dt,
+                    val,
+                );
+            }
+        }
+    }
+
+    let w_uk_t = backend.from_host_bytes(
+        &w_uk_t_bytes,
+        Shape::new(&[local_heads, kv_lora_rank, qk_nope_head_dim])?,
+        dt,
+    )?;
+    let w_uv = backend.from_host_bytes(
+        &w_uv_bytes,
+        Shape::new(&[local_heads, v_head_dim, kv_lora_rank])?,
+        dt,
+    )?;
+    Ok((w_uk_t, w_uv))
+}
 
 /// Multi-Head Latent Attention (MLA) used in DeepSeek-V2/V3/V4, GLM-5, Kimi K2/K3, Mistral-Large-3.
 pub struct MultiHeadLatentAttn {
@@ -24,6 +123,8 @@ pub struct MultiHeadLatentAttn {
     kv_a_proj_with_mqa: Linear,
     kv_a_layernorm: Tensor,
     kv_b_proj: Linear,
+    w_uk_t: Tensor,
+    w_uv: Tensor,
     o_proj: Linear,
     rms_eps: f32,
 }
@@ -119,6 +220,19 @@ impl MultiHeadLatentAttn {
         };
 
         let attn_head_dim = qk_hd.max(v_head_dim);
+        let kv_b_proj = Linear::from_dense(
+            make_col(full_heads * (qk_nope_head_dim + v_head_dim), kv_lora_rank, 5)?,
+            None,
+            ParallelMode::ColumnParallel,
+        )?;
+        let (w_uk_t, w_uv) = extract_absorbed_mla_mats(
+            &kv_b_proj,
+            local_heads,
+            kv_lora_rank,
+            qk_nope_head_dim,
+            v_head_dim,
+            backend,
+        )?;
         Ok(Self {
             local_heads,
             q_lora_rank,
@@ -139,11 +253,9 @@ impl MultiHeadLatentAttn {
                 ParallelMode::Replicated,
             )?,
             kv_a_layernorm: ones(kv_lora_rank)?,
-            kv_b_proj: Linear::from_dense(
-                make_col(full_heads * (qk_nope_head_dim + v_head_dim), kv_lora_rank, 5)?,
-                None,
-                ParallelMode::ColumnParallel,
-            )?,
+            kv_b_proj,
+            w_uk_t,
+            w_uv,
             o_proj: Linear::from_dense(
                 make_row(hidden_size, full_heads * v_head_dim, 6)?,
                 None,
@@ -216,6 +328,14 @@ impl MultiHeadLatentAttn {
             backend,
         )?;
         let qk_hd = qk_nope_head_dim + qk_rope_head_dim;
+        let (w_uk_t, w_uv) = extract_absorbed_mla_mats(
+            &kv_b_proj,
+            local_heads,
+            kv_lora_rank,
+            qk_nope_head_dim,
+            v_head_dim,
+            backend,
+        )?;
         Ok(Self {
             local_heads,
             q_lora_rank,
@@ -233,6 +353,8 @@ impl MultiHeadLatentAttn {
             kv_a_proj_with_mqa,
             kv_a_layernorm,
             kv_b_proj,
+            w_uk_t,
+            w_uv,
             o_proj,
             rms_eps,
         })
@@ -276,146 +398,105 @@ impl MultiHeadLatentAttn {
             qf
         };
 
-        // 2. KV compressed latent + MQA k_pe
+        // 2. KV compressed latent + MQA k_pe (100% device-resident)
         let mut kv_a = b.alloc(Shape::new(&[t, self.kv_lora_rank + self.qk_rope_head_dim])?, dt)?;
         self.kv_a_proj_with_mqa.forward(b, tp_comm, norm_x, &mut kv_a)?;
         let mut c_kv = b.alloc(Shape::new(&[t, self.kv_lora_rank])?, dt)?;
         let mut k_pe = b.alloc(Shape::new(&[t, self.qk_rope_head_dim])?, dt)?;
         let mut dummy_v = b.alloc(Shape::new(&[t, 0])?, dt)?;
-        b.split_qkv(&kv_a, self.kv_lora_rank, self.qk_rope_head_dim, 0, &mut c_kv, &mut k_pe, &mut dummy_v)?;
+        b.split_qkv(
+            &kv_a,
+            self.kv_lora_rank,
+            self.qk_rope_head_dim,
+            0,
+            &mut c_kv,
+            &mut k_pe,
+            &mut dummy_v,
+        )?;
 
         let mut c_kv_norm = b.alloc(Shape::new(&[t, self.kv_lora_rank])?, dt)?;
         b.rmsnorm(&c_kv, &self.kv_a_layernorm, self.rms_eps, 0.0, &mut c_kv_norm)?;
 
-        let kv_b_dim = self.local_heads * (self.qk_nope_head_dim + self.v_head_dim);
-        let mut kv_b = b.alloc(Shape::new(&[t, kv_b_dim])?, dt)?;
-        self.kv_b_proj.forward(b, tp_comm, &c_kv_norm, &mut kv_b)?;
-
-        // 3. Extract q_nope, q_pe, k_nope, v_heads; apply RoPE on q_pe & k_pe; pack into attn_head_dim
-        let qb = b.copy_to_host(&q_full)?;
-        let kvb = b.copy_to_host(&kv_b)?;
-        let mut kpe_b = b.copy_to_host(&k_pe)?;
-
-        let mut qpe_f32 = vec![0.0f32; t * self.local_heads * self.qk_rope_head_dim];
-        let mut q_packed_bytes = vec![0u8; t * self.local_heads * self.attn_head_dim * dt.size_bytes()];
-        let mut k_packed_bytes = vec![0u8; t * self.local_heads * self.attn_head_dim * dt.size_bytes()];
-        let mut v_packed_bytes = vec![0u8; t * self.local_heads * self.attn_head_dim * dt.size_bytes()];
-
-        for ti in 0..t {
-            for h in 0..self.local_heads {
-                let qh_off = (ti * self.local_heads + h) * qk_hd;
-                let dst_off = (ti * self.local_heads + h) * self.attn_head_dim;
-                for d in 0..self.qk_nope_head_dim {
-                    write_f32_elem(&mut q_packed_bytes, dst_off + d, dt, read_f32_elem(&qb, qh_off + d, dt));
-                }
-                for d in 0..self.qk_rope_head_dim {
-                    qpe_f32[(ti * self.local_heads + h) * self.qk_rope_head_dim + d] =
-                        read_f32_elem(&qb, qh_off + self.qk_nope_head_dim + d, dt);
-                }
-
-                let kvh_off = (ti * self.local_heads + h) * (self.qk_nope_head_dim + self.v_head_dim);
-                for d in 0..self.qk_nope_head_dim {
-                    write_f32_elem(&mut k_packed_bytes, dst_off + d, dt, read_f32_elem(&kvb, kvh_off + d, dt));
-                }
-                for d in 0..self.v_head_dim {
-                    write_f32_elem(
-                        &mut v_packed_bytes,
-                        dst_off + d,
-                        dt,
-                        read_f32_elem(&kvb, kvh_off + self.qk_nope_head_dim + d, dt),
-                    );
-                }
-            }
-        }
-
-        // Apply RoPE to q_pe & k_pe on backend via qk_norm_rope (norm=None)
-        let mut qpe_bytes = vec![0u8; qpe_f32.len() * dt.size_bytes()];
-        for (i, &v) in qpe_f32.iter().enumerate() {
-            write_f32_elem(&mut qpe_bytes, i, dt, v);
-        }
-        let mut qpe_t = b.from_host_bytes(&qpe_bytes, Shape::new(&[t, self.local_heads, self.qk_rope_head_dim])?, dt)?;
-        let mut kpe_t = b.from_host_bytes(&kpe_b, Shape::new(&[t, 1, self.qk_rope_head_dim])?, dt)?;
-        b.qk_norm_rope(&mut qpe_t, &mut kpe_t, None, None, pos_t, &self.rope_cfg, self.rms_eps)?;
-        let qpe_rot = b.copy_to_host(&qpe_t)?;
-        kpe_b = b.copy_to_host(&kpe_t)?;
-
-        for ti in 0..t {
-            for h in 0..self.local_heads {
-                let dst_off = (ti * self.local_heads + h) * self.attn_head_dim + self.qk_nope_head_dim;
-                let qp_off = (ti * self.local_heads + h) * self.qk_rope_head_dim;
-                let kp_off = ti * self.qk_rope_head_dim;
-                for d in 0..self.qk_rope_head_dim {
-                    write_f32_elem(&mut q_packed_bytes, dst_off + d, dt, read_f32_elem(&qpe_rot, qp_off + d, dt));
-                    write_f32_elem(&mut k_packed_bytes, dst_off + d, dt, read_f32_elem(&kpe_b, kp_off + d, dt));
-                }
-            }
-        }
-
-        let q_3d = b.from_host_bytes(&q_packed_bytes, Shape::new(&[t, self.local_heads, self.attn_head_dim])?, dt)?;
-        let k_3d = b.from_host_bytes(&k_packed_bytes, Shape::new(&[t, self.local_heads, self.attn_head_dim])?, dt)?;
-        let v_3d = b.from_host_bytes(&v_packed_bytes, Shape::new(&[t, self.local_heads, self.attn_head_dim])?, dt)?;
-
-        b.reshape_and_cache(
-            &k_3d,
-            &v_3d,
-            &mut kv_pool.k_caches[local_l],
-            &mut kv_pool.v_caches[local_l],
-            slot_t,
-            kv_pool.kv_scale,
+        // 3. Split Q into q_nope & q_pe on device, then apply RoPE to q_pe & k_pe on device
+        let q_packed = q_full.view_reshape(&[t * self.local_heads, qk_hd])?;
+        let mut q_nope_2d = b.alloc(Shape::new(&[t * self.local_heads, self.qk_nope_head_dim])?, dt)?;
+        let mut q_pe_2d = b.alloc(Shape::new(&[t * self.local_heads, self.qk_rope_head_dim])?, dt)?;
+        let mut dummy_qv = b.alloc(Shape::new(&[t * self.local_heads, 0])?, dt)?;
+        b.split_qkv(
+            &q_packed,
+            self.qk_nope_head_dim,
+            self.qk_rope_head_dim,
+            0,
+            &mut q_nope_2d,
+            &mut q_pe_2d,
+            &mut dummy_qv,
         )?;
 
-        let attn_out = b.alloc(Shape::new(&[t, self.local_heads, self.attn_head_dim])?, dt)?;
+        let q_nope = q_nope_2d.view_reshape(&[t, self.local_heads, self.qk_nope_head_dim])?;
+        let mut q_pe = q_pe_2d.view_reshape(&[t, self.local_heads, self.qk_rope_head_dim])?;
+        let mut k_pe_3d = k_pe.view_reshape(&[t, 1, self.qk_rope_head_dim])?;
+        b.qk_norm_rope(
+            &mut q_pe,
+            &mut k_pe_3d,
+            None,
+            None,
+            pos_t,
+            &self.rope_cfg,
+            self.rms_eps,
+        )?;
+
+        // 4. Pack [c_kv_norm, k_pe] into paged latent cache & compute absorbed Q = q_nope @ W_UK^T
+        let k_scale = kv_pool.kv_scale.map(|(ks, _)| ks);
+        b.mla_cache_latent(
+            &c_kv_norm,
+            &k_pe,
+            &mut kv_pool.k_caches[local_l],
+            slot_t,
+            k_scale,
+        )?;
+        let mut q_absorbed = b.alloc(Shape::new(&[t, self.local_heads, self.kv_lora_rank])?, dt)?;
+        b.batched_head_matmul(&q_nope, &self.w_uk_t, &mut q_absorbed)?;
+
+        // 5. Absorbed online-softmax attention over latent cache -> expand via W_UV -> o_proj
+        let o_lat = b.alloc(Shape::new(&[t, self.local_heads, self.kv_lora_rank])?, dt)?;
         if let Some((q_starts, seq_lens, p_bt)) = prefill_meta {
-            let qp = q_3d.slice_outer(0, p_toks)?;
-            let mut op = attn_out.slice_outer(0, p_toks)?;
-            b.paged_attention_prefill(
-                &qp,
+            let qa_p = q_absorbed.slice_outer(0, p_toks)?;
+            let qp_p = q_pe.slice_outer(0, p_toks)?;
+            let mut op = o_lat.slice_outer(0, p_toks)?;
+            b.mla_paged_attention(
+                &qa_p,
+                &qp_p,
                 &kv_pool.k_caches[local_l],
-                &kv_pool.v_caches[local_l],
                 p_bt,
                 q_starts,
-                seq_lens,
+                Some(seq_lens),
                 self.attn_scale,
-                None,
-                None,
-                kv_pool.kv_scale,
+                true,
+                k_scale,
                 &mut op,
             )?;
         }
         if let Some((ctx_lens, d_bt)) = decode_meta {
-            let qd = q_3d.slice_outer(p_toks, t)?;
-            let mut od = attn_out.slice_outer(p_toks, t)?;
-            b.paged_attention_decode(
-                &qd,
+            let qa_d = q_absorbed.slice_outer(p_toks, t)?;
+            let qp_d = q_pe.slice_outer(p_toks, t)?;
+            let mut od = o_lat.slice_outer(p_toks, t)?;
+            b.mla_paged_attention(
+                &qa_d,
+                &qp_d,
                 &kv_pool.k_caches[local_l],
-                &kv_pool.v_caches[local_l],
                 d_bt,
                 ctx_lens,
+                None,
                 self.attn_scale,
-                None,
-                None,
-                kv_pool.kv_scale,
+                false,
+                k_scale,
                 &mut od,
             )?;
         }
 
-        // Trim padded v dimension back to [T, local_heads * v_head_dim] if attn_head_dim != v_head_dim
-        let o_in = if self.attn_head_dim == self.v_head_dim {
-            attn_out.view_reshape(&[t, self.local_heads * self.v_head_dim])?
-        } else {
-            let ab = b.copy_to_host(&attn_out)?;
-            let mut trimmed = vec![0u8; t * self.local_heads * self.v_head_dim * dt.size_bytes()];
-            for ti in 0..t {
-                for h in 0..self.local_heads {
-                    let s0 = (ti * self.local_heads + h) * self.attn_head_dim;
-                    let d0 = (ti * self.local_heads + h) * self.v_head_dim;
-                    for d in 0..self.v_head_dim {
-                        write_f32_elem(&mut trimmed, d0 + d, dt, read_f32_elem(&ab, s0 + d, dt));
-                    }
-                }
-            }
-            b.from_host_bytes(&trimmed, Shape::new(&[t, self.local_heads * self.v_head_dim])?, dt)?
-        };
+        let mut o_v = b.alloc(Shape::new(&[t, self.local_heads, self.v_head_dim])?, dt)?;
+        b.batched_head_matmul(&o_lat, &self.w_uv, &mut o_v)?;
+        let o_in = o_v.view_reshape(&[t, self.local_heads * self.v_head_dim])?;
         self.o_proj.forward(b, tp_comm, &o_in, out)
     }
 
@@ -427,6 +508,8 @@ impl MultiHeadLatentAttn {
             + self.kv_a_proj_with_mqa.size_bytes()
             + self.kv_a_layernorm.size_bytes()
             + self.kv_b_proj.size_bytes()
+            + self.w_uk_t.size_bytes()
+            + self.w_uv.size_bytes()
             + self.o_proj.size_bytes()
     }
 }

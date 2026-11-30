@@ -40,6 +40,7 @@ pub struct ActiveSequence {
     pub sampler: SamplerState,
     pub stop_matcher: StopStringMatcher,
     pub guided: Option<GuidedState>,
+    pub pending_forced_tokens: Vec<u32>,
     pub lora_id: Option<u32>,
     pub tx: mpsc::UnboundedSender<StreamDelta>,
     pub admitted_at: std::time::Instant,
@@ -64,6 +65,8 @@ pub struct StepSchedule {
     pub output_seq_ids: Vec<u64>,
     /// Number of prompt tokens advanced for each prefill seq `(seq_id, new_num_computed)`.
     pub prefill_progress: Vec<(u64, usize)>,
+    /// Literal jump-forward tokens `(seq_id, forced_tokens)` popped & processed in KV this step.
+    pub forced_emitted: Vec<(u64, Vec<u32>)>,
 }
 
 /// Iteration-level Continuous Batching + Chunked Prefill Scheduler.
@@ -209,14 +212,81 @@ impl ContinuousScheduler {
             }
         }
 
-        // Reserve decode slots first; preempt lowest-priority (last) sequence on OOM
+        // Reserve decode slots first (or multi-token forced jump-forward chunks); preempt if OOM
         let mut cow_copies = Vec::new();
         let mut scheduled_decodes = Vec::new();
+        let mut scheduled_forced: Vec<(usize, usize, Vec<u32>, Vec<i32>, bool)> = Vec::new();
         for &idx in &decode_indices {
             if token_budget == 0 {
                 break;
             }
             let seq_id = self.running[idx].seq_id;
+            if !self.running[idx].pending_forced_tokens.is_empty() {
+                if token_budget < 2 {
+                    break;
+                }
+                let take_k = self.running[idx]
+                    .pending_forced_tokens
+                    .len()
+                    .min(token_budget - 1);
+                let total_slots_needed = 1 + take_k;
+                let mut oom = false;
+                for _ in 0..total_slots_needed {
+                    if !self.kv_mgr.can_append_slot(seq_id) {
+                        oom = true;
+                        break;
+                    }
+                    // Check sequentially after reserving won't work without checking total free blocks:
+                    break;
+                }
+                let need_blks = {
+                    let st = self.kv_mgr.get_sequence(seq_id).unwrap();
+                    let bs = self.kv_mgr.block_size.max(1);
+                    let cur_cap = st.block_table.len() * bs;
+                    let after = st.context_len + total_slots_needed;
+                    after.saturating_sub(cur_cap).div_ceil(bs)
+                };
+                if oom || self.kv_mgr.stats().available_blocks < need_blks {
+                    if let Some(victim_pos) = (0..self.running.len()).rev().find(|&p| p != idx) {
+                        let victim = self.running.remove(victim_pos);
+                        let evicted_blocks = self.kv_mgr.begin_swap_out_meta(victim.seq_id)?;
+                        executor.swap_out_seq(victim.seq_id, &evicted_blocks)?;
+                        self.swapped.push_back(victim);
+                        return self.schedule_step_inner(executor, false);
+                    } else {
+                        break;
+                    }
+                }
+                let forced: Vec<u32> = self.running[idx]
+                    .pending_forced_tokens
+                    .drain(..take_k)
+                    .collect();
+                let is_final = self.running[idx].pending_forced_tokens.is_empty();
+                let start_pos = self.running[idx].total_len() - 1;
+                let mut all_toks: Vec<u32> = self.running[idx]
+                    .prompt_tokens
+                    .iter()
+                    .chain(&self.running[idx].generated_tokens)
+                    .copied()
+                    .collect();
+                let mut slots = Vec::with_capacity(total_slots_needed);
+                let (sl0, cow0) = self.kv_mgr.append_slot(seq_id, Some(&all_toks))?;
+                if let Some(pair) = cow0 {
+                    cow_copies.push(pair);
+                }
+                slots.push(sl0);
+                for &ft in &forced {
+                    all_toks.push(ft);
+                    let (sl, cow) = self.kv_mgr.append_slot(seq_id, Some(&all_toks))?;
+                    if let Some(pair) = cow {
+                        cow_copies.push(pair);
+                    }
+                    slots.push(sl);
+                }
+                scheduled_forced.push((idx, start_pos, forced, slots, is_final));
+                token_budget -= total_slots_needed;
+                continue;
+            }
             while !self.kv_mgr.can_append_slot(seq_id) {
                 // Preempt another running sequence (prefer latest in running list != idx)
                 if let Some(victim_pos) = (0..self.running.len()).rev().find(|&p| p != idx) {
@@ -273,17 +343,22 @@ impl ContinuousScheduler {
             token_budget -= chunk;
         }
 
-        if scheduled_prefills.is_empty() && scheduled_decodes.is_empty() {
+        if scheduled_prefills.is_empty() && scheduled_decodes.is_empty() && scheduled_forced.is_empty() {
             return Ok(None);
         }
 
-        // Pack Prefill tokens first, then Decode tokens
+        // Pack Prefill & forced multi-token chunks first, then single-token Decode tokens
         let mut input_ids = Vec::new();
         let mut positions = Vec::new();
         let mut slot_mapping = Vec::new();
         let mut any_embeds = false;
         let mut any_3d_pos = false;
         let mut any_lora = false;
+        for &(idx, _, _, _, _) in &scheduled_forced {
+            if self.running[idx].lora_id.is_some() {
+                any_lora = true;
+            }
+        }
         for &(idx, _, _) in &scheduled_prefills {
             if self.running[idx].lora_id.is_some() {
                 any_lora = true;
@@ -363,6 +438,46 @@ impl ContinuousScheduler {
             }
         }
 
+        let mut forced_emitted = Vec::with_capacity(scheduled_forced.len());
+        for (idx, start_pos, forced, slots, is_final) in scheduled_forced {
+            let seq = &self.running[idx];
+            prefill_seq_ids.push(seq.seq_id);
+            let last_tok = *seq
+                .generated_tokens
+                .last()
+                .unwrap_or_else(|| seq.prompt_tokens.last().unwrap());
+            let total_c = slots.len();
+            for ci in 0..total_c {
+                let tid = if ci == 0 { last_tok } else { forced[ci - 1] };
+                let p = start_pos + ci;
+                input_ids.push(tid);
+                positions.push(p as i32);
+                slot_mapping.push(slots[ci]);
+                if let Some(ref mut lv) = lora_ids_vec {
+                    lv.push(seq.lora_id);
+                }
+                if any_3d_pos {
+                    pos_3d_t.push(p as i32);
+                    pos_3d_h.push(p as i32);
+                    pos_3d_w.push(p as i32);
+                }
+            }
+            num_prefill_tokens += total_c;
+            prefill_query_start_loc.push(num_prefill_tokens as i32);
+            prefill_seq_lens.push((start_pos + total_c) as i32);
+
+            let bt = &self.kv_mgr.get_sequence(seq.seq_id).unwrap().block_table;
+            let row: Vec<i32> = bt.iter().map(|&b| b as i32).collect();
+            prefill_max_blocks = prefill_max_blocks.max(row.len());
+            prefill_bt_rows.push(row);
+
+            if is_final {
+                last_token_indices.push(num_prefill_tokens - 1);
+                output_seq_ids.push(seq.seq_id);
+            }
+            forced_emitted.push((seq.seq_id, forced));
+        }
+
         let mut prefill_block_tables = Vec::with_capacity(prefill_bt_rows.len() * prefill_max_blocks);
         for mut row in prefill_bt_rows {
             row.resize(prefill_max_blocks, 0);
@@ -428,6 +543,7 @@ impl ContinuousScheduler {
             batch: ForwardBatch {
                 total_tokens,
                 input_ids,
+                device_input_ids: None,
                 input_embeds_f32: embeds_f32,
                 positions,
                 positions_3d,
@@ -446,9 +562,139 @@ impl ContinuousScheduler {
                 last_token_indices,
                 cow_copies,
                 lora_ids: lora_ids_vec,
+                tree_attn_mask: None,
+                tree_mask_words: 0,
             },
             output_seq_ids,
             prefill_progress,
+            forced_emitted,
+        }))
+    }
+
+    /// Optimistically schedules a 1-step overlapped pure-decode batch using `prev_out_ids`
+    /// already residing on device from the in-flight step covering `prev_seq_ids`.
+    pub fn schedule_overlap_decode_step(
+        &mut self,
+        prev_seq_ids: &[u64],
+        prev_out_ids: rinfer_core::Tensor,
+    ) -> Result<Option<StepSchedule>> {
+        let n = self.running.len();
+        if !self.waiting.is_empty()
+            || !self.swapped.is_empty()
+            || prev_seq_ids.is_empty()
+            || n != prev_seq_ids.len()
+            || self.max_num_batched_tokens < n
+        {
+            return Ok(None);
+        }
+        for (i, seq) in self.running.iter().enumerate() {
+            if seq.seq_id != prev_seq_ids[i]
+                || seq.is_prefilling()
+                || !seq.pending_forced_tokens.is_empty()
+                || seq.generated_tokens.len() + 1 >= seq.params.max_tokens
+                || seq.guided.is_some()
+                || !seq.params.is_gpu_sampleable()
+                || (seq.params.repetition_penalty - 1.0).abs() >= 1e-6
+                || seq.params.frequency_penalty != 0.0
+                || seq.params.presence_penalty != 0.0
+                || !self.kv_mgr.can_append_slot(seq.seq_id)
+            {
+                return Ok(None);
+            }
+        }
+
+        let any_lora = self.running.iter().any(|s| s.lora_id.is_some());
+        let any_3d_pos = self
+            .running
+            .iter()
+            .any(|s| s.multimodal.as_ref().is_some_and(|m| m.positions_3d.is_some()));
+        let mut lora_ids_vec: Option<Vec<Option<u32>>> = if any_lora {
+            Some(Vec::with_capacity(n))
+        } else {
+            None
+        };
+        let mut pos_3d_flat: Option<Vec<i32>> = if any_3d_pos {
+            Some(Vec::with_capacity(3 * n))
+        } else {
+            None
+        };
+
+        let mut positions = Vec::with_capacity(n);
+        let mut slot_mapping = Vec::with_capacity(n);
+        let mut cow_copies = Vec::new();
+        let mut decode_seq_ids = Vec::with_capacity(n);
+        let mut decode_context_lens = Vec::with_capacity(n);
+        let mut decode_bt_rows = Vec::with_capacity(n);
+        let mut decode_max_blocks = 0usize;
+
+        for seq in &self.running {
+            let sid = seq.seq_id;
+            let (slot, cow) = self.kv_mgr.append_slot(sid, None)?;
+            if let Some(pair) = cow {
+                cow_copies.push(pair);
+            }
+            // Prior async step's token is not pushed to `generated_tokens` yet, so its
+            // token position in the KV cache is `seq.total_len()`.
+            let pos = seq.total_len() as i32;
+            positions.push(pos);
+            slot_mapping.push(slot);
+            decode_seq_ids.push(sid);
+            if let Some(ref mut lv) = lora_ids_vec {
+                lv.push(seq.lora_id);
+            }
+            if let Some(ref mut p3d) = pos_3d_flat {
+                p3d.push(pos);
+            }
+            let kv_st = self.kv_mgr.get_sequence(sid).unwrap();
+            decode_context_lens.push(kv_st.context_len as i32);
+            let row: Vec<i32> = kv_st.block_table.iter().map(|&b| b as i32).collect();
+            decode_max_blocks = decode_max_blocks.max(row.len());
+            decode_bt_rows.push(row);
+        }
+
+        let positions_3d = pos_3d_flat.map(|one_axis| {
+            let mut combined = Vec::with_capacity(3 * n);
+            combined.extend_from_slice(&one_axis);
+            combined.extend_from_slice(&one_axis);
+            combined.extend_from_slice(&one_axis);
+            combined
+        });
+
+        let mut decode_block_tables = Vec::with_capacity(n * decode_max_blocks);
+        for mut row in decode_bt_rows {
+            row.resize(decode_max_blocks, 0);
+            decode_block_tables.extend_from_slice(&row);
+        }
+
+        Ok(Some(StepSchedule {
+            batch: ForwardBatch {
+                total_tokens: n,
+                input_ids: vec![0u32; n],
+                device_input_ids: Some(prev_out_ids),
+                input_embeds_f32: None,
+                positions,
+                positions_3d,
+                slot_mapping,
+                num_prefill_tokens: 0,
+                prefill_seq_ids: Vec::new(),
+                prefill_query_start_loc: vec![0],
+                prefill_seq_lens: Vec::new(),
+                prefill_block_tables: Vec::new(),
+                prefill_max_blocks: 0,
+                num_decode_seqs: n,
+                decode_seq_ids: decode_seq_ids.clone(),
+                decode_context_lens,
+                decode_block_tables,
+                decode_max_blocks,
+                last_token_indices: (0..n).collect(),
+                cow_copies,
+                lora_ids: lora_ids_vec,
+                tree_attn_mask: None,
+                tree_mask_words: 0,
+            },
+            output_seq_ids: decode_seq_ids,
+            prefill_progress: Vec::new(),
+            forced_emitted: Vec::new(),
         }))
     }
 }

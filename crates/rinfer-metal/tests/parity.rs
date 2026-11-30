@@ -1326,4 +1326,350 @@ mod metal_parity {
             let _ = std::fs::remove_file(&tmp);
         }
     }
+
+    #[test]
+    fn parity_sampling_penalties_and_bitmask() {
+        let cpu = CpuBackend::new();
+        let mtl = MetalBackend::new(0).unwrap();
+        let b = 2usize;
+        let v = 300usize;
+        let h_stride = 4usize;
+        let mask_words = v.div_ceil(32);
+
+        let logits_data: Vec<f32> = (0..b * v)
+            .map(|i| ((i % 29) as f32 - 14.0) * 0.35)
+            .collect();
+        let h_toks = vec![3u32, 17, 105, u32::MAX, 0, 299, 42, u32::MAX];
+        let h_cnts = vec![2u32, 1, 4, 0, 3, 1, 2, 0];
+        let rep = vec![1.25f32, 1.15f32];
+        let freq = vec![0.3f32, 0.0f32];
+        let pres = vec![0.4f32, 0.5f32];
+
+        let mut bitmask = vec![0u32; b * mask_words];
+        for bi in 0..b {
+            for vi in 0..v {
+                if (vi + bi) % 3 == 0 {
+                    bitmask[bi * mask_words + (vi >> 5)] |= 1u32 << (vi & 31);
+                }
+            }
+        }
+
+        for dt in [DType::F32, DType::F16, DType::BF16] {
+            let mut cl = upload_f32_as(&cpu, &logits_data, &[b, v], dt);
+            let cht = cpu.from_host_bytes(bytemuck::cast_slice(&h_toks), Shape::from_dims(&[b, h_stride]), DType::U32).unwrap();
+            let chc = cpu.from_host_bytes(bytemuck::cast_slice(&h_cnts), Shape::from_dims(&[b, h_stride]), DType::U32).unwrap();
+            let crep = cpu.from_host_bytes(bytemuck::cast_slice(&rep), Shape::from_dims(&[b]), DType::F32).unwrap();
+            let cfreq = cpu.from_host_bytes(bytemuck::cast_slice(&freq), Shape::from_dims(&[b]), DType::F32).unwrap();
+            let cpres = cpu.from_host_bytes(bytemuck::cast_slice(&pres), Shape::from_dims(&[b]), DType::F32).unwrap();
+            let cmask = cpu.from_host_bytes(bytemuck::cast_slice(&bitmask), Shape::from_dims(&[b, mask_words]), DType::U32).unwrap();
+
+            cpu.apply_sampling_penalties(&mut cl, &cht, &chc, &crep, &cfreq, &cpres).unwrap();
+            cpu.apply_token_bitmask(&mut cl, &cmask).unwrap();
+
+            let mut ml = upload_f32_as(&mtl, &logits_data, &[b, v], dt);
+            let mht = mtl.from_host_bytes(bytemuck::cast_slice(&h_toks), Shape::from_dims(&[b, h_stride]), DType::U32).unwrap();
+            let mhc = mtl.from_host_bytes(bytemuck::cast_slice(&h_cnts), Shape::from_dims(&[b, h_stride]), DType::U32).unwrap();
+            let mrep = mtl.from_host_bytes(bytemuck::cast_slice(&rep), Shape::from_dims(&[b]), DType::F32).unwrap();
+            let mfreq = mtl.from_host_bytes(bytemuck::cast_slice(&freq), Shape::from_dims(&[b]), DType::F32).unwrap();
+            let mpres = mtl.from_host_bytes(bytemuck::cast_slice(&pres), Shape::from_dims(&[b]), DType::F32).unwrap();
+            let mmask = mtl.from_host_bytes(bytemuck::cast_slice(&bitmask), Shape::from_dims(&[b, mask_words]), DType::U32).unwrap();
+
+            mtl.apply_sampling_penalties(&mut ml, &mht, &mhc, &mrep, &mfreq, &mpres).unwrap();
+            mtl.apply_token_bitmask(&mut ml, &mmask).unwrap();
+
+            let cb = cpu.copy_to_host(&cl).unwrap();
+            let mb = mtl.copy_to_host(&ml).unwrap();
+            for i in 0..b * v {
+                let cv = read_f32_elem(&cb, i, dt);
+                let mv = read_f32_elem(&mb, i, dt);
+                if cv == f32::NEG_INFINITY {
+                    assert_eq!(mv, f32::NEG_INFINITY, "mask mismatch idx={i} dt={dt}");
+                } else {
+                    let tol = if dt == DType::F32 { 1e-4 } else { 5e-2 };
+                    assert!((cv - mv).abs() < tol, "penalty diff at {i} dt={dt}: cv={cv} mv={mv}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parity_sample_logits_greedy_and_nucleus() {
+        let cpu = CpuBackend::new();
+        let mtl = MetalBackend::new(0).unwrap();
+        let b = 3usize;
+        let v = 1024usize;
+
+        let mut logits_data = vec![-20.0f32; b * v];
+        // Row 0 (greedy): peak at 713
+        logits_data[713] = 5.5;
+        logits_data[100] = 5.2;
+        // Row 1 (top_k=4, top_p=0.95): valid candidates are only [10, 20, 30, 40]
+        logits_data[v + 10] = 6.0;
+        logits_data[v + 20] = 5.5;
+        logits_data[v + 30] = 5.0;
+        logits_data[v + 40] = 4.5;
+        logits_data[v + 50] = 4.0;
+        // Row 2 (min_p=0.25, top_p=0.9): peak at 900, next 901 close, others small
+        logits_data[2 * v + 900] = 8.0;
+        logits_data[2 * v + 901] = 7.6;
+        logits_data[2 * v + 902] = 4.0;
+
+        let temps = vec![0.0f32, 0.8, 1.0];
+        let top_ks = vec![0u32, 4, 0];
+        let top_ps = vec![1.0f32, 0.95, 0.9];
+        let min_ps = vec![0.0f32, 0.0, 0.25];
+
+        let cl = upload_f32_as(&cpu, &logits_data, &[b, v], DType::F32);
+        let ml = upload_f32_as(&mtl, &logits_data, &[b, v], DType::F32);
+
+        for seed_base in [1u64, 42, 999, 1234567] {
+            let seeds = vec![seed_base, seed_base + 1, seed_base + 2];
+            let ct = cpu.from_host_bytes(bytemuck::cast_slice(&temps), Shape::from_dims(&[b]), DType::F32).unwrap();
+            let ck = cpu.from_host_bytes(bytemuck::cast_slice(&top_ks), Shape::from_dims(&[b]), DType::U32).unwrap();
+            let cp = cpu.from_host_bytes(bytemuck::cast_slice(&top_ps), Shape::from_dims(&[b]), DType::F32).unwrap();
+            let cmp = cpu.from_host_bytes(bytemuck::cast_slice(&min_ps), Shape::from_dims(&[b]), DType::F32).unwrap();
+            let cs = cpu.from_host_bytes(bytemuck::cast_slice(&seeds), Shape::from_dims(&[b]), DType::I64).unwrap();
+            let mut co = cpu.alloc_zeros(Shape::from_dims(&[b]), DType::U32).unwrap();
+            cpu.sample_logits(&cl, &ct, &ck, &cp, &cmp, &cs, &mut co).unwrap();
+
+            let mt = mtl.from_host_bytes(bytemuck::cast_slice(&temps), Shape::from_dims(&[b]), DType::F32).unwrap();
+            let mk = mtl.from_host_bytes(bytemuck::cast_slice(&top_ks), Shape::from_dims(&[b]), DType::U32).unwrap();
+            let mp = mtl.from_host_bytes(bytemuck::cast_slice(&top_ps), Shape::from_dims(&[b]), DType::F32).unwrap();
+            let mmp = mtl.from_host_bytes(bytemuck::cast_slice(&min_ps), Shape::from_dims(&[b]), DType::F32).unwrap();
+            let ms = mtl.from_host_bytes(bytemuck::cast_slice(&seeds), Shape::from_dims(&[b]), DType::I64).unwrap();
+            let mut mo = mtl.alloc_zeros(Shape::from_dims(&[b]), DType::U32).unwrap();
+            mtl.sample_logits(&ml, &mt, &mk, &mp, &mmp, &ms, &mut mo).unwrap();
+
+            let co_b = cpu.copy_to_host(&co).unwrap();
+            let mo_b = mtl.copy_to_host(&mo).unwrap();
+            let c_ids: &[u32] = bytemuck::cast_slice(&co_b);
+            let m_ids: &[u32] = bytemuck::cast_slice(&mo_b);
+            assert_eq!(c_ids[0], 713);
+            assert_eq!(m_ids[0], 713);
+            assert!([10, 20, 30, 40].contains(&c_ids[1]), "cpu top_k picked {}", c_ids[1]);
+            assert!([10, 20, 30, 40].contains(&m_ids[1]), "mtl top_k picked {}", m_ids[1]);
+            assert!([900, 901].contains(&c_ids[2]), "cpu min_p picked {}", c_ids[2]);
+            assert!([900, 901].contains(&m_ids[2]), "mtl min_p picked {}", m_ids[2]);
+            assert_eq!(c_ids, m_ids, "CPU and Metal SplitMix64 sampling mismatch for seed_base={seed_base}");
+        }
+    }
+
+    #[test]
+    fn test_metal_async_step_overlap() {
+        let mtl = MetalBackend::new(0).unwrap();
+        assert!(mtl.supports_async_steps());
+        let n = 64usize;
+        let sh = Shape::from_dims(&[2, n]);
+        let a0: Vec<f32> = (0..2 * n).map(|i| i as f32 * 0.25).collect();
+        let b0: Vec<f32> = (0..2 * n).map(|i| i as f32 * 0.5 + 1.0).collect();
+
+        mtl.begin_step().unwrap();
+        let t_a0 = mtl.from_host_bytes(bytemuck::cast_slice(&a0), sh, DType::F32).unwrap();
+        let mut t_o0 = mtl.from_host_bytes(bytemuck::cast_slice(&b0), sh, DType::F32).unwrap();
+        mtl.add_inplace(&mut t_o0, &t_a0).unwrap();
+        let h0 = mtl.commit_step_async().unwrap();
+
+        mtl.begin_step().unwrap();
+        let t_a1 = mtl.from_host_bytes(bytemuck::cast_slice(&a0), sh, DType::F32).unwrap();
+        let mut t_o1 = mtl.alloc_zeros(sh, DType::F32).unwrap();
+        mtl.add_inplace(&mut t_o1, &t_a1).unwrap();
+        mtl.add_inplace(&mut t_o1, &t_a1).unwrap();
+        let h1 = mtl.commit_step_async().unwrap();
+
+        h0.wait().unwrap();
+        let r0_bytes = mtl.copy_to_host_unsynced(&t_o0).unwrap();
+        let r0: &[f32] = bytemuck::cast_slice(&r0_bytes);
+        for i in 0..2 * n {
+            assert!((r0[i] - (a0[i] + b0[i])).abs() < 1e-5);
+        }
+
+        h1.wait().unwrap();
+        let r1_bytes = mtl.copy_to_host_unsynced(&t_o1).unwrap();
+        let r1: &[f32] = bytemuck::cast_slice(&r1_bytes);
+        for i in 0..2 * n {
+            assert!((r1[i] - 2.0 * a0[i]).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn parity_paged_attention_tree_and_compact_kv_slots() {
+        let cpu = CpuBackend::new();
+        let mtl = MetalBackend::new(0).unwrap();
+
+        let num_blocks = 8usize;
+        let block_size = 4usize;
+        let num_q_heads = 4usize;
+        let num_kv_heads = 2usize;
+        let head_dim = 32usize;
+        let prefix_len = 5usize;
+        let n_tree = 6usize;
+        // Branching tree: parents [-1, 0, 0, 1, 2, 3]
+        let parents = [-1i32, 0, 0, 1, 2, 3];
+        let mask_words = n_tree.div_ceil(32);
+        let mut mask = vec![0u32; n_tree * mask_words];
+        for i in 0..n_tree {
+            let mut cur = i as i32;
+            while cur >= 0 {
+                let j = cur as usize;
+                mask[i * mask_words + (j >> 5)] |= 1u32 << (j & 31);
+                cur = parents[j];
+            }
+        }
+        let bt_vals = vec![2i32, 0, 5, 1]; // non-contiguous physical blocks
+
+        for dt in [DType::F32, DType::F16] {
+            let kc_data: Vec<f32> = (0..num_blocks * num_kv_heads * block_size * head_dim)
+                .map(|i| ((i % 23) as f32 - 11.0) * 0.08)
+                .collect();
+            let vc_data: Vec<f32> = (0..num_blocks * num_kv_heads * block_size * head_dim)
+                .map(|i| ((i % 19) as f32 - 9.0) * 0.07)
+                .collect();
+            let q_data: Vec<f32> = (0..n_tree * num_q_heads * head_dim)
+                .map(|i| ((i % 17) as f32 - 8.0) * 0.1)
+                .collect();
+
+            let cq = upload_f32_as(&cpu, &q_data, &[n_tree, num_q_heads, head_dim], dt);
+            let ckc = upload_f32_as(&cpu, &kc_data, &[num_blocks, num_kv_heads, block_size, head_dim], dt);
+            let cvc = upload_f32_as(&cpu, &vc_data, &[num_blocks, num_kv_heads, block_size, head_dim], dt);
+            let cbt = cpu.from_host_bytes(bytemuck::cast_slice(&bt_vals), Shape::from_dims(&[1, bt_vals.len()]), DType::I32).unwrap();
+            let cmask = cpu.from_host_bytes(bytemuck::cast_slice(&mask), Shape::from_dims(&[n_tree, mask_words]), DType::U32).unwrap();
+            let mut cout = cpu.alloc_zeros(Shape::from_dims(&[n_tree, num_q_heads, head_dim]), dt).unwrap();
+            cpu.paged_attention_tree(
+                &cq,
+                &ckc,
+                &cvc,
+                &cbt,
+                prefix_len,
+                &cmask,
+                1.0 / (head_dim as f32).sqrt(),
+                None,
+                None,
+                None,
+                &mut cout,
+            )
+            .unwrap();
+
+            let mq = upload_f32_as(&mtl, &q_data, &[n_tree, num_q_heads, head_dim], dt);
+            let mkc = upload_f32_as(&mtl, &kc_data, &[num_blocks, num_kv_heads, block_size, head_dim], dt);
+            let mvc = upload_f32_as(&mtl, &vc_data, &[num_blocks, num_kv_heads, block_size, head_dim], dt);
+            let mbt = mtl.from_host_bytes(bytemuck::cast_slice(&bt_vals), Shape::from_dims(&[1, bt_vals.len()]), DType::I32).unwrap();
+            let mmask = mtl.from_host_bytes(bytemuck::cast_slice(&mask), Shape::from_dims(&[n_tree, mask_words]), DType::U32).unwrap();
+            let mut mout = mtl.alloc_zeros(Shape::from_dims(&[n_tree, num_q_heads, head_dim]), dt).unwrap();
+            mtl.paged_attention_tree(
+                &mq,
+                &mkc,
+                &mvc,
+                &mbt,
+                prefix_len,
+                &mmask,
+                1.0 / (head_dim as f32).sqrt(),
+                None,
+                None,
+                None,
+                &mut mout,
+            )
+            .unwrap();
+
+            let diff = max_abs_diff(&cpu, &mtl, &cout, &mout);
+            let tol = if dt == DType::F32 { 1e-4 } else { 5e-3 };
+            assert!(diff < tol, "tree attention parity failed dt={dt}: diff={diff}");
+        }
+
+        // Test compact_kv_slots across standard GQA + overlapping slots + MLA placeholder v_cache
+        let kc_data: Vec<f32> = (0..num_blocks * num_kv_heads * block_size * head_dim)
+            .map(|i| i as f32 * 0.01)
+            .collect();
+        let vc_data: Vec<f32> = kc_data.iter().map(|v| -v).collect();
+        let mla_dummy = vec![0.0f32; 1];
+
+        let mut c_k_vec = vec![
+            upload_f32_as(&cpu, &kc_data, &[num_blocks, num_kv_heads, block_size, head_dim], DType::F16),
+            upload_f32_as(&cpu, &kc_data[..num_blocks * block_size * head_dim], &[num_blocks, 1, block_size, head_dim], DType::F16),
+        ];
+        let mut c_v_vec = vec![
+            upload_f32_as(&cpu, &vc_data, &[num_blocks, num_kv_heads, block_size, head_dim], DType::F16),
+            upload_f32_as(&cpu, &mla_dummy, &[1, 1, 1, 1], DType::F16),
+        ];
+        let mut m_k_vec = vec![
+            upload_f32_as(&mtl, &kc_data, &[num_blocks, num_kv_heads, block_size, head_dim], DType::F16),
+            upload_f32_as(&mtl, &kc_data[..num_blocks * block_size * head_dim], &[num_blocks, 1, block_size, head_dim], DType::F16),
+        ];
+        let mut m_v_vec = vec![
+            upload_f32_as(&mtl, &vc_data, &[num_blocks, num_kv_heads, block_size, head_dim], DType::F16),
+            upload_f32_as(&mtl, &mla_dummy, &[1, 1, 1, 1], DType::F16),
+        ];
+        // Overlapping swap/compact: slots [5, 7, 6] -> [6, 5, 7]
+        let src_slots = [5i32, 7, 6];
+        let dst_slots = [6i32, 5, 7];
+        cpu.compact_kv_slots(&mut c_k_vec, &mut c_v_vec, &src_slots, &dst_slots).unwrap();
+        mtl.compact_kv_slots(&mut m_k_vec, &mut m_v_vec, &src_slots, &dst_slots).unwrap();
+        assert_eq!(cpu.copy_to_host(&c_k_vec[0]).unwrap(), mtl.copy_to_host(&m_k_vec[0]).unwrap());
+        assert_eq!(cpu.copy_to_host(&c_v_vec[0]).unwrap(), mtl.copy_to_host(&m_v_vec[0]).unwrap());
+        assert_eq!(cpu.copy_to_host(&c_k_vec[1]).unwrap(), mtl.copy_to_host(&m_k_vec[1]).unwrap());
+    }
+
+    #[test]
+    fn parity_nvfp4_matmul() {
+        let cpu = CpuBackend::new();
+        let mtl = MetalBackend::new(0).unwrap();
+
+        let n = 67usize;
+        let k = 128usize;
+        let tensor_scale = 0.125f32;
+        let qd: Vec<u8> = (0..n * (k / 2)).map(|i| ((i * 29 + 7) & 0xFF) as u8).collect();
+        // Valid positive E4M3 micro-scales (0x38 = 1.0, 0x3C = 1.5, 0x40 = 2.0, 0x34 = 0.75)
+        let valid_e4m3 = [0x34u8, 0x38, 0x3C, 0x40, 0x44];
+        let sc: Vec<u8> = (0..n * (k / 16))
+            .map(|i| valid_e4m3[i % valid_e4m3.len()])
+            .collect();
+
+        let cw = QuantizedTensor::NvFp4 {
+            qdata: cpu
+                .from_host_bytes(&qd, Shape::from_dims(&[n, k / 2]), DType::U8)
+                .unwrap(),
+            block_scales: cpu
+                .from_host_bytes(&sc, Shape::from_dims(&[n, k / 16]), DType::F8E4M3)
+                .unwrap(),
+            tensor_scale,
+            out_features: n,
+            in_features: k,
+        };
+        let mw = QuantizedTensor::NvFp4 {
+            qdata: mtl
+                .from_host_bytes(&qd, Shape::from_dims(&[n, k / 2]), DType::U8)
+                .unwrap(),
+            block_scales: mtl
+                .from_host_bytes(&sc, Shape::from_dims(&[n, k / 16]), DType::F8E4M3)
+                .unwrap(),
+            tensor_scale,
+            out_features: n,
+            in_features: k,
+        };
+
+        for dt in [DType::F32, DType::F16, DType::BF16] {
+            for m in [1usize, 4, 8, 17, 64] {
+                let a_vals: Vec<f32> = (0..m * k)
+                    .map(|i| ((i % 23) as f32 - 11.0) * 0.05)
+                    .collect();
+                let ca = upload_f32_as(&cpu, &a_vals, &[m, k], dt);
+                let ma = upload_f32_as(&mtl, &a_vals, &[m, k], dt);
+                let mut co = cpu.alloc_zeros(Shape::from_dims(&[m, n]), dt).unwrap();
+                let mut mo = mtl.alloc_zeros(Shape::from_dims(&[m, n]), dt).unwrap();
+                cpu.quant_matmul(&ca, &cw, &mut co).unwrap();
+                mtl.quant_matmul(&ma, &mw, &mut mo).unwrap();
+                let diff = max_abs_diff(&cpu, &mtl, &co, &mo);
+                let tol = if dt == DType::F32 {
+                    1e-4
+                } else if dt == DType::F16 {
+                    2e-2
+                } else {
+                    6e-2
+                };
+                assert!(
+                    diff < tol,
+                    "NVFP4 parity mismatch dt={dt} m={m}: diff={diff}"
+                );
+            }
+        }
+    }
 }

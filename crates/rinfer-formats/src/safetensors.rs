@@ -1,6 +1,7 @@
 use memmap2::Mmap;
 use rinfer_core::{
-    ComputeBackend, DType, QuantScheme, QuantizedTensor, Result, RinferError, Shape, Tensor,
+    read_f32_elem, ComputeBackend, DType, QuantScheme, QuantizedTensor, Result, RinferError, Shape,
+    Tensor,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -494,7 +495,92 @@ impl SafetensorsArchive {
             }));
         }
 
-        if method == "mxfp4" || method == "fp4" || method == "nvfp4" {
+        if method == "nvfp4" {
+            let qd_name = if self.contains(&format!("{prefix}.weight")) {
+                format!("{prefix}.weight")
+            } else {
+                format!("{prefix}.weight_packed")
+            };
+            let sc_name = if self.contains(&format!("{prefix}.weight_scale")) {
+                format!("{prefix}.weight_scale")
+            } else {
+                format!("{prefix}.scales")
+            };
+            if !self.contains(&qd_name) || !self.contains(&sc_name) {
+                return Ok(None);
+            }
+            let ts_name = if self.contains(&format!("{prefix}.weight_scale_2")) {
+                Some(format!("{prefix}.weight_scale_2"))
+            } else if self.contains(&format!("{prefix}.tensor_scale")) {
+                Some(format!("{prefix}.tensor_scale"))
+            } else {
+                None
+            };
+            let tensor_scale = if let Some(ref ts_n) = ts_name {
+                let info = self.info(ts_n).unwrap().clone();
+                read_f32_elem(self.raw_bytes(ts_n)?, 0, info.dtype)
+            } else {
+                1.0f32
+            };
+            let qd_info = self.info(&qd_name).unwrap().clone();
+            let sc_info = self.info(&sc_name).unwrap().clone();
+            let n_full = qd_info.shape[0];
+            let k_full = qd_info.shape[1] * 2;
+            let (qdata, block_scales, n_out, k_in) = match tp_dim {
+                Some(0) if tp_size > 1 => {
+                    let shard_n = n_full / tp_size;
+                    let qdata = self.load_tensor_slice(
+                        &qd_name,
+                        0,
+                        tp_rank * shard_n,
+                        (tp_rank + 1) * shard_n,
+                        backend,
+                    )?;
+                    let block_scales = self.load_tensor_slice(
+                        &sc_name,
+                        0,
+                        tp_rank * shard_n,
+                        (tp_rank + 1) * shard_n,
+                        backend,
+                    )?;
+                    (qdata, block_scales, shard_n, k_full)
+                }
+                Some(1) if tp_size > 1 => {
+                    let k2_shard = qd_info.shape[1] / tp_size;
+                    let sc_shard = sc_info.shape[1] / tp_size;
+                    let qdata = self.load_tensor_slice(
+                        &qd_name,
+                        1,
+                        tp_rank * k2_shard,
+                        (tp_rank + 1) * k2_shard,
+                        backend,
+                    )?;
+                    let block_scales = self.load_tensor_slice(
+                        &sc_name,
+                        1,
+                        tp_rank * sc_shard,
+                        (tp_rank + 1) * sc_shard,
+                        backend,
+                    )?;
+                    (qdata, block_scales, n_full, k2_shard * 2)
+                }
+                _ => (
+                    self.load_tensor(&qd_name, backend)?,
+                    self.load_tensor(&sc_name, backend)?,
+                    n_full,
+                    k_full,
+                ),
+            };
+            return Ok(Some(QuantizedTensor::NvFp4 {
+                qdata,
+                block_scales,
+                tensor_scale,
+                out_features: n_out,
+                in_features: k_in,
+            }));
+        }
+
+        if method == "mxfp4" || method == "fp4" {
             let blk_name = if self.contains(&format!("{prefix}.blocks")) {
                 format!("{prefix}.blocks")
             } else {

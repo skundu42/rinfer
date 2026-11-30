@@ -370,6 +370,41 @@ pub fn quant_matmul(a: &Tensor, w: &QuantizedTensor, out: &mut Tensor) -> Result
                 });
             }
         }
+        QuantizedTensor::NvFp4 {
+            qdata,
+            block_scales,
+            tensor_scale,
+            ..
+        } => {
+            let qd_bytes = cpu_bytes(qdata)?;
+            let sc_bytes = cpu_bytes(block_scales)?;
+            let nb = k / 16;
+            let k2 = k / 2;
+            let ts = *tensor_scale;
+            for mi in 0..m {
+                let a_row = &a_f32[mi * k..(mi + 1) * k];
+                let c_row = &mut c_f32[mi * n..(mi + 1) * n];
+                c_row.par_iter_mut().enumerate().for_each(|(ni, dst)| {
+                    let row_qd = &qd_bytes[ni * k2..(ni + 1) * k2];
+                    let row_sc = &sc_bytes[ni * nb..(ni + 1) * nb];
+                    let mut sum = 0.0f32;
+                    for b in 0..nb {
+                        let s = e4m3_to_f32(row_sc[b]) * ts;
+                        let base_b = b * 8;
+                        let base_k = b * 16;
+                        let mut bsum = 0.0f32;
+                        for l in 0..8 {
+                            let byte = row_qd[base_b + l];
+                            let w0 = rinfer_core::FP4_E2M1_LUT[(byte & 0x0F) as usize];
+                            let w1 = rinfer_core::FP4_E2M1_LUT[((byte >> 4) & 0x0F) as usize];
+                            bsum += a_row[base_k + l * 2] * w0 + a_row[base_k + l * 2 + 1] * w1;
+                        }
+                        sum += bsum * s;
+                    }
+                    *dst = sum;
+                });
+            }
+        }
         QuantizedTensor::AffineInt4 {
             qweight,
             scales,
@@ -642,6 +677,44 @@ pub fn quant_embedding_gather(
                         for j in 0..8 {
                             let q = ((word >> (j * 4)) & 0xF) as f32;
                             write_f32_elem(dst, base_k + j, out_dtype, q * s + b);
+                        }
+                    }
+                    Ok(())
+                })
+        }
+        QuantizedTensor::NvFp4 {
+            qdata,
+            block_scales,
+            tensor_scale,
+            ..
+        } => {
+            let qd_bytes = cpu_bytes(qdata)?;
+            let sc_bytes = cpu_bytes(block_scales)?;
+            let nb = hidden / 16;
+            let k2 = hidden / 2;
+            let ts = *tensor_scale;
+            out_bytes
+                .par_chunks_mut(row_out_bytes)
+                .enumerate()
+                .try_for_each(|(ti, dst)| -> Result<()> {
+                    let tid = read_id(ids_bytes, ti, ids_dtype)?;
+                    if tid >= vocab {
+                        return Err(RinferError::InvalidArgument(format!(
+                            "token_id {tid} >= vocab {vocab}"
+                        )));
+                    }
+                    let row_qd = &qd_bytes[tid * k2..(tid + 1) * k2];
+                    let row_sc = &sc_bytes[tid * nb..(tid + 1) * nb];
+                    for b in 0..nb {
+                        let s = e4m3_to_f32(row_sc[b]) * ts;
+                        let base_b = b * 8;
+                        let base_k = b * 16;
+                        for l in 0..8 {
+                            let byte = row_qd[base_b + l];
+                            let w0 = rinfer_core::FP4_E2M1_LUT[(byte & 0x0F) as usize] * s;
+                            let w1 = rinfer_core::FP4_E2M1_LUT[((byte >> 4) & 0x0F) as usize] * s;
+                            write_f32_elem(dst, base_k + l * 2, out_dtype, w0);
+                            write_f32_elem(dst, base_k + l * 2 + 1, out_dtype, w1);
                         }
                     }
                     Ok(())

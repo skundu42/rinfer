@@ -336,6 +336,57 @@ pub fn try_fuse_linears(
                 in_features,
             }
         }
+        QuantScheme::NvFp4 => {
+            let (ts0, sc_dtype) = match &parts[0].weight {
+                WeightKind::Quantized(QuantizedTensor::NvFp4 {
+                    tensor_scale,
+                    block_scales,
+                    ..
+                }) => (*tensor_scale, block_scales.dtype),
+                _ => unreachable!(),
+            };
+            let ts_match = parts.iter().all(|p| match &p.weight {
+                WeightKind::Quantized(QuantizedTensor::NvFp4 {
+                    tensor_scale,
+                    block_scales,
+                    ..
+                }) => (*tensor_scale - ts0).abs() <= 1e-12 && block_scales.dtype == sc_dtype,
+                _ => false,
+            });
+            if !ts_match {
+                return Ok(Err(parts));
+            }
+            let mut qd_bytes = Vec::new();
+            let mut sc_bytes = Vec::new();
+            for p in &parts {
+                if let WeightKind::Quantized(QuantizedTensor::NvFp4 {
+                    qdata,
+                    block_scales,
+                    ..
+                }) = &p.weight
+                {
+                    qd_bytes.extend_from_slice(&backend.copy_to_host(qdata)?);
+                    sc_bytes.extend_from_slice(&backend.copy_to_host(block_scales)?);
+                }
+            }
+            let qdata = backend.from_host_bytes(
+                &qd_bytes,
+                Shape::new(&[total_out, in_features / 2])?,
+                DType::U8,
+            )?;
+            let block_scales = backend.from_host_bytes(
+                &sc_bytes,
+                Shape::new(&[total_out, in_features / 16])?,
+                sc_dtype,
+            )?;
+            QuantizedTensor::NvFp4 {
+                qdata,
+                block_scales,
+                tensor_scale: ts0,
+                out_features: total_out,
+                in_features,
+            }
+        }
         QuantScheme::AwqInt4 => {
             let (gs, sc_dtype) = match &parts[0].weight {
                 WeightKind::Quantized(QuantizedTensor::AwqInt4 {

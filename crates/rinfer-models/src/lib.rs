@@ -1,4 +1,5 @@
 pub mod config;
+pub mod eagle;
 pub mod encoder;
 pub mod linear;
 pub mod linear_attn;
@@ -11,6 +12,7 @@ pub mod traits;
 pub mod transformer;
 
 pub use config::{HiddenAct, LayerKind, ModelConfig, RouterKind};
+pub use eagle::{DraftTree, EagleDraftModel};
 pub use encoder::{
     cosine_similarity, l2_norm_vec, pool_and_normalize, BertEncoderConfig, BertEncoderModel,
     PoolingType,
@@ -22,4 +24,4 @@ pub use traits::{
     AudioEncoder, DiffusionPipeline, EncodedAudio, EncodedVision, ForwardBatch, GeneratedImage,
     ImageGenRequest, TextModel, VisionEncoder,
 };
-pub use transformer::DecoderTransformer;
+pub use transformer::{DecoderTransformer, GpuSampleRequest};

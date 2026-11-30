@@ -106,6 +106,7 @@ pub struct ChatCompletionRequest {
     pub guided_json: Option<serde_json::Value>,
     pub guided_regex: Option<String>,
     pub guided_choice: Option<Vec<String>>,
+    pub guided_grammar: Option<String>,
     pub priority: Option<i32>,
     pub beam_width: Option<usize>,
 }
@@ -135,6 +136,7 @@ pub struct CompletionRequest {
     pub guided_json: Option<serde_json::Value>,
     pub guided_regex: Option<String>,
     pub guided_choice: Option<Vec<String>>,
+    pub guided_grammar: Option<String>,
     pub priority: Option<i32>,
     pub beam_width: Option<usize>,
 }

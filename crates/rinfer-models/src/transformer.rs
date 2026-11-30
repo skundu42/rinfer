@@ -8,11 +8,44 @@ use crate::moe::SparseMoE;
 use crate::traits::{ForwardBatch, TextModel};
 use rinfer_core::{
     read_f32_elem, write_f32_elem, Communicator, ComputeBackend, DType, Result, RinferError,
-    RopeConfig, Shape, SingleDeviceComm, Tensor,
+    RopeConfig, Shape, SingleDeviceComm, StepHandle, Tensor,
 };
 use rinfer_formats::{EitherWeight, LoraTarget, WeightSource};
 use rinfer_kv::{KvBlockPool, KvLayerSpec};
 use std::sync::{Arc, Mutex, RwLock};
+
+/// Batched device-side sampling parameters passed to `DecoderTransformer::forward_sampled*`.
+#[derive(Debug, Clone)]
+pub struct GpuSampleRequest {
+    pub history_tokens: Vec<u32>,
+    pub history_counts: Vec<u32>,
+    pub hist_stride: usize,
+    pub rep_penalties: Vec<f32>,
+    pub freq_penalties: Vec<f32>,
+    pub pres_penalties: Vec<f32>,
+    pub apply_penalties: bool,
+    pub bitmask: Option<Vec<u32>>,
+    pub mask_words: usize,
+    pub temperatures: Vec<f32>,
+    pub top_ks: Vec<u32>,
+    pub top_ps: Vec<f32>,
+    pub min_ps: Vec<f32>,
+    pub seeds: Vec<u64>,
+}
+
+struct ScratchPool {
+    slots: [Option<StepScratchpad>; 2],
+    next_slot: usize,
+}
+
+impl ScratchPool {
+    fn new() -> Self {
+        Self {
+            slots: [None, None],
+            next_slot: 0,
+        }
+    }
+}
 
 struct StepScratchpad {
     cap_t: usize,
@@ -34,6 +67,11 @@ struct StepScratchpad {
     decode_bt_buf: Tensor,
     select_idx_buf: Tensor,
     argmax_ids_buf: Tensor,
+    sample_temps_buf: Tensor,
+    sample_top_ks_buf: Tensor,
+    sample_top_ps_buf: Tensor,
+    sample_min_ps_buf: Tensor,
+    sample_seeds_buf: Tensor,
     norm_buf: Tensor,
     qkv_buf: Tensor,
     q_buf: Tensor,
@@ -87,6 +125,11 @@ impl StepScratchpad {
             decode_bt_buf: b.alloc(Shape::new(&[cap_t * mb])?, DType::I32)?,
             select_idx_buf: b.alloc(Shape::new(&[cap_t])?, DType::U32)?,
             argmax_ids_buf: b.alloc(Shape::new(&[cap_t])?, DType::U32)?,
+            sample_temps_buf: b.alloc(Shape::new(&[cap_t])?, DType::F32)?,
+            sample_top_ks_buf: b.alloc(Shape::new(&[cap_t])?, DType::U32)?,
+            sample_top_ps_buf: b.alloc(Shape::new(&[cap_t])?, DType::F32)?,
+            sample_min_ps_buf: b.alloc(Shape::new(&[cap_t])?, DType::F32)?,
+            sample_seeds_buf: b.alloc(Shape::new(&[cap_t])?, DType::I64)?,
             norm_buf: b.alloc(Shape::new(&[cap_t, h])?, dt)?,
             qkv_buf: b.alloc(Shape::new(&[cap_t, qd + 2 * kvd])?, dt)?,
             q_buf: b.alloc(Shape::new(&[cap_t, qd])?, dt)?,
@@ -213,11 +256,21 @@ pub struct DecoderTransformer {
     final_norm: Option<Tensor>,
     lm_head: Option<Linear>,
     score_head: Option<Linear>,
-    scratch: Mutex<Option<StepScratchpad>>,
+    scratch: Mutex<ScratchPool>,
     pub lora_registry: RwLock<LoraRegistry>,
 }
 
 fn make_synth_tensor(
+    b: &dyn ComputeBackend,
+    rows: usize,
+    cols: usize,
+    salt: u64,
+    dt: DType,
+) -> Result<Tensor> {
+    make_synth_tensor_pub(b, rows, cols, salt, dt)
+}
+
+pub(crate) fn make_synth_tensor_pub(
     b: &dyn ComputeBackend,
     rows: usize,
     cols: usize,
@@ -770,7 +823,7 @@ impl DecoderTransformer {
             final_norm,
             lm_head,
             score_head,
-            scratch: Mutex::new(None),
+            scratch: Mutex::new(ScratchPool::new()),
             lora_registry: RwLock::new(LoraRegistry::new()),
         })
     }
@@ -1129,7 +1182,7 @@ impl DecoderTransformer {
             final_norm,
             lm_head,
             score_head: None,
-            scratch: Mutex::new(None),
+            scratch: Mutex::new(ScratchPool::new()),
             lora_registry: RwLock::new(LoraRegistry::new()),
         })
     }
@@ -1386,19 +1439,48 @@ impl StandardGqaLayer {
             if let Some((q_starts, seq_lens, p_bt)) = prefill_meta {
                 let qp = q_3d.slice_outer(0, p_toks)?;
                 let mut op = attn_3d.slice_outer(0, p_toks)?;
-                b.paged_attention_prefill(
-                    &qp,
-                    &kv_pool.k_caches[local_l],
-                    &kv_pool.v_caches[local_l],
-                    p_bt,
-                    q_starts,
-                    seq_lens,
-                    self.attn_scale,
-                    self.sliding_window,
-                    None,
-                    kv_pool.kv_scale,
-                    &mut op,
-                )?;
+                if let Some(ref tree_mask) = batch.tree_attn_mask {
+                    let mw = batch.tree_mask_words.max(1);
+                    let mask_t = b.from_host_bytes(
+                        bytemuck::cast_slice(tree_mask),
+                        Shape::new(&[p_toks, mw])?,
+                        DType::U32,
+                    )?;
+                    let prefix_len = batch
+                        .prefill_seq_lens
+                        .first()
+                        .copied()
+                        .unwrap_or(p_toks as i32)
+                        .max(0) as usize;
+                    let prefix_len = prefix_len.saturating_sub(p_toks);
+                    b.paged_attention_tree(
+                        &qp,
+                        &kv_pool.k_caches[local_l],
+                        &kv_pool.v_caches[local_l],
+                        p_bt,
+                        prefix_len,
+                        &mask_t,
+                        self.attn_scale,
+                        self.sliding_window,
+                        None,
+                        kv_pool.kv_scale,
+                        &mut op,
+                    )?;
+                } else {
+                    b.paged_attention_prefill(
+                        &qp,
+                        &kv_pool.k_caches[local_l],
+                        &kv_pool.v_caches[local_l],
+                        p_bt,
+                        q_starts,
+                        seq_lens,
+                        self.attn_scale,
+                        self.sliding_window,
+                        None,
+                        kv_pool.kv_scale,
+                        &mut op,
+                    )?;
+                }
             }
             if let Some((ctx_lens, d_bt)) = decode_meta {
                 let qd = q_3d.slice_outer(p_toks, t)?;
@@ -1665,6 +1747,7 @@ fn run_dense_mlp(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ForwardOutMode {
     Logits,
+    LogitsAndHidden,
     AllHiddenF32,
     ScoreF32,
 }
@@ -1684,13 +1767,21 @@ impl DecoderTransformer {
             && batch.last_token_indices.iter().enumerate().all(|(i, &x)| i == x)
             && self.config.logit_softcap.is_none_or(|c| c <= 0.0)
             && self.layers.iter().all(|l| {
-                matches!(
-                    &l.token_mixer,
-                    TokenMixer::StandardGqa(g)
-                        if g.attn_temp_tuning.is_none()
+                let tok_ok = match &l.token_mixer {
+                    TokenMixer::StandardGqa(g) => {
+                        g.attn_temp_tuning.is_none()
                             && g.attention_sinks.is_none()
                             && g.q_gate_proj.is_none()
-                ) && matches!(&l.channel_mixer, ChannelMixer::DenseMlp(_))
+                    }
+                    TokenMixer::Mla(_) => true,
+                    _ => false,
+                };
+                let ch_ok = match &l.channel_mixer {
+                    ChannelMixer::DenseMlp(_) => true,
+                    ChannelMixer::SparseMoE(m) => m.is_fully_device_resident(),
+                    _ => false,
+                };
+                tok_ok && ch_ok
             })
     }
 
@@ -1698,9 +1789,9 @@ impl DecoderTransformer {
         &self,
         batch: &ForwardBatch,
         kv_pool: &mut KvBlockPool,
-    ) -> Result<Option<Tensor>> {
-        let (logits_opt, _) = self.forward_core_dt(batch, kv_pool, ForwardOutMode::Logits)?;
-        Ok(logits_opt)
+    ) -> Result<(Option<Tensor>, usize)> {
+        let (logits_opt, _, slot) = self.forward_core_dt(batch, kv_pool, ForwardOutMode::Logits)?;
+        Ok((logits_opt, slot))
     }
 
     fn forward_core_dt(
@@ -1708,14 +1799,14 @@ impl DecoderTransformer {
         batch: &ForwardBatch,
         kv_pool: &mut KvBlockPool,
         mode: ForwardOutMode,
-    ) -> Result<(Option<Tensor>, Option<Vec<f32>>)> {
+    ) -> Result<(Option<Tensor>, Option<Vec<f32>>, usize)> {
         let t = batch.total_tokens;
         let h = self.config.hidden_size;
         let dt = self.config.compute_dtype;
         let b = self.backend.as_ref();
 
         if t == 0 {
-            return Ok((None, None));
+            return Ok((None, None, 0));
         }
 
         let p_toks = batch.num_prefill_tokens;
@@ -1727,7 +1818,9 @@ impl DecoderTransformer {
         let mut scratch_guard = self.scratch.lock().map_err(|_| {
             RinferError::BackendError("transformer scratchpad mutex poisoned".into())
         })?;
-        let need_realloc = match scratch_guard.as_ref() {
+        let slot = scratch_guard.next_slot & 1;
+        scratch_guard.next_slot = slot ^ 1;
+        let need_realloc = match scratch_guard.slots[slot].as_ref() {
             Some(s) => !s.matches(
                 t,
                 req_blocks,
@@ -1741,12 +1834,12 @@ impl DecoderTransformer {
             None => true,
         };
         if need_realloc {
-            if scratch_guard.is_some() {
+            if scratch_guard.slots[slot].is_some() {
                 b.clear_captured_graphs();
             }
             let cap_t = t.max(16);
             let mb_cap = req_blocks.max(16);
-            *scratch_guard = Some(StepScratchpad::new(
+            scratch_guard.slots[slot] = Some(StepScratchpad::new(
                 b,
                 cap_t,
                 mb_cap,
@@ -1758,7 +1851,7 @@ impl DecoderTransformer {
                 dt,
             )?);
         }
-        let sp = scratch_guard.as_ref().unwrap();
+        let sp = scratch_guard.slots[slot].as_ref().unwrap();
 
         b.begin_step()?;
 
@@ -1767,7 +1860,11 @@ impl DecoderTransformer {
         let mut ids_t_pre = None;
         if self.pp_comm.rank() == 0 && batch.input_embeds_f32.is_none() {
             let mut ids_t = sp.ids_buf.slice_outer(0, t)?;
-            b.write_host_bytes(&mut ids_t, bytemuck::cast_slice(&batch.input_ids))?;
+            if let Some(ref dev_ids) = batch.device_input_ids {
+                b.copy_tensor(dev_ids, &mut ids_t)?;
+            } else {
+                b.write_host_bytes_unsynced(&mut ids_t, bytemuck::cast_slice(&batch.input_ids))?;
+            }
             ids_t_pre = Some(ids_t);
         }
 
@@ -1775,23 +1872,23 @@ impl DecoderTransformer {
             b.from_host_bytes(bytemuck::cast_slice(p3d), Shape::new(&[3, t])?, DType::I32)?
         } else {
             let mut pt = sp.pos_buf.slice_outer(0, t)?;
-            b.write_host_bytes(&mut pt, bytemuck::cast_slice(&batch.positions))?;
+            b.write_host_bytes_unsynced(&mut pt, bytemuck::cast_slice(&batch.positions))?;
             pt
         };
         let mut slot_t = sp.slot_buf.slice_outer(0, t)?;
-        b.write_host_bytes(&mut slot_t, bytemuck::cast_slice(&batch.slot_mapping))?;
+        b.write_host_bytes_unsynced(&mut slot_t, bytemuck::cast_slice(&batch.slot_mapping))?;
 
         let prefill_meta = if p_toks > 0 {
             let num_p_seqs = batch.prefill_seq_lens.len();
             let p_mb = batch.prefill_max_blocks.max(1);
             let mut qs_t = sp.prefill_q_starts_buf.slice_outer(0, num_p_seqs + 1)?;
-            b.write_host_bytes(&mut qs_t, bytemuck::cast_slice(&batch.prefill_query_start_loc))?;
+            b.write_host_bytes_unsynced(&mut qs_t, bytemuck::cast_slice(&batch.prefill_query_start_loc))?;
             let mut sl_t = sp.prefill_seq_lens_buf.slice_outer(0, num_p_seqs)?;
-            b.write_host_bytes(&mut sl_t, bytemuck::cast_slice(&batch.prefill_seq_lens))?;
+            b.write_host_bytes_unsynced(&mut sl_t, bytemuck::cast_slice(&batch.prefill_seq_lens))?;
             let bt_needed = num_p_seqs * p_mb;
             let mut p_bt_flat = sp.prefill_bt_buf.slice_outer(0, bt_needed)?;
             if !batch.prefill_block_tables.is_empty() {
-                b.write_host_bytes(&mut p_bt_flat, bytemuck::cast_slice(&batch.prefill_block_tables))?;
+                b.write_host_bytes_unsynced(&mut p_bt_flat, bytemuck::cast_slice(&batch.prefill_block_tables))?;
             }
             let p_bt_2d = p_bt_flat.view_reshape(&[num_p_seqs, p_mb])?;
             Some((qs_t, sl_t, p_bt_2d))
@@ -1801,11 +1898,11 @@ impl DecoderTransformer {
 
         let decode_meta = if d_seqs > 0 {
             let mut ctx_t = sp.decode_ctx_lens_buf.slice_outer(0, d_seqs)?;
-            b.write_host_bytes(&mut ctx_t, bytemuck::cast_slice(&batch.decode_context_lens))?;
+            b.write_host_bytes_unsynced(&mut ctx_t, bytemuck::cast_slice(&batch.decode_context_lens))?;
             let bt_needed = d_seqs * d_max_blocks;
             let mut bt_flat = sp.decode_bt_buf.slice_outer(0, bt_needed)?;
             if !batch.decode_block_tables.is_empty() {
-                b.write_host_bytes(&mut bt_flat, bytemuck::cast_slice(&batch.decode_block_tables))?;
+                b.write_host_bytes_unsynced(&mut bt_flat, bytemuck::cast_slice(&batch.decode_block_tables))?;
             }
             let bt_2d = bt_flat.view_reshape(&[d_seqs, d_max_blocks])?;
             Some((ctx_t, bt_2d))
@@ -1819,6 +1916,7 @@ impl DecoderTransformer {
             k ^= (d_max_blocks as u64).wrapping_shl(16);
             k ^= (kv_pool.dtype as u64).wrapping_shl(40);
             k ^= (sp.cap_t as u64).wrapping_shl(48);
+            k ^= (slot as u64).wrapping_shl(56);
             Some(k)
         } else {
             None
@@ -1828,7 +1926,7 @@ impl DecoderTransformer {
             if b.has_captured_graph(gk) {
                 b.replay_graph(gk)?;
                 let logits_out = sp.logits_buf.slice_outer(0, d_seqs)?;
-                return Ok((Some(logits_out), None));
+                return Ok((Some(logits_out), None, slot));
             }
             b.begin_graph_capture()?;
         }
@@ -2094,7 +2192,7 @@ impl DecoderTransformer {
             }
             self.pp_comm.send(b, &hidden, self.pp_comm.rank() + 1)?;
             b.end_step_and_sync()?;
-            return Ok((None, None));
+            return Ok((None, None, slot));
         }
 
         let norm = self.final_norm.as_ref().unwrap();
@@ -2119,7 +2217,7 @@ impl DecoderTransformer {
             };
             b.end_step_and_sync()?;
             let bytes = b.copy_to_host(&out_f32)?;
-            return Ok((None, Some(bytemuck::cast_slice(&bytes).to_vec())));
+            return Ok((None, Some(bytemuck::cast_slice(&bytes).to_vec()), slot));
         }
 
         let num_out = batch.last_token_indices.len();
@@ -2128,7 +2226,7 @@ impl DecoderTransformer {
                 b.add_inplace(&mut hidden, &proj_out)?;
             }
             b.end_step_and_sync()?;
-            return Ok((None, None));
+            return Ok((None, None, slot));
         }
 
         let is_identity_all = num_out == t
@@ -2159,7 +2257,7 @@ impl DecoderTransformer {
             }
             let idx_u32: Vec<u32> = batch.last_token_indices.iter().map(|&i| i as u32).collect();
             let mut idx_t = sp.select_idx_buf.slice_outer(0, num_out)?;
-            b.write_host_bytes(&mut idx_t, bytemuck::cast_slice(&idx_u32))?;
+            b.write_host_bytes_unsynced(&mut idx_t, bytemuck::cast_slice(&idx_u32))?;
             let mut sel = sp.norm_buf.slice_outer(0, num_out)?;
             b.select_rows(&hidden, &idx_t, &mut sel)?;
             b.rmsnorm(
@@ -2174,7 +2272,7 @@ impl DecoderTransformer {
         if mode == ForwardOutMode::ScoreF32 {
             let Some(score_head) = &self.score_head else {
                 b.end_step_and_sync()?;
-                return Ok((None, None));
+                return Ok((None, None, slot));
             };
             let out_dim = score_head.out_features;
             let mut score_dt = b.alloc(Shape::new(&[num_out, out_dim])?, dt)?;
@@ -2188,7 +2286,7 @@ impl DecoderTransformer {
             };
             b.end_step_and_sync()?;
             let bytes = b.copy_to_host(&out_f32)?;
-            return Ok((None, Some(bytemuck::cast_slice(&bytes).to_vec())));
+            return Ok((None, Some(bytemuck::cast_slice(&bytes).to_vec()), slot));
         }
 
         let lm_head = self
@@ -2216,19 +2314,62 @@ impl DecoderTransformer {
                 b.copy_tensor(&capped, &mut logits_dt)?;
             }
         }
-        Ok((Some(logits_dt), None))
+        if mode == ForwardOutMode::LogitsAndHidden {
+            let hidden_f32_t = if dt == DType::F32 {
+                normed_last
+            } else {
+                let mut f = b.alloc(Shape::new(&[num_out, h])?, DType::F32)?;
+                b.cast_dtype(&normed_last, &mut f)?;
+                f
+            };
+            b.end_step_and_sync()?;
+            let h_bytes = b.copy_to_host(&hidden_f32_t)?;
+            return Ok((Some(logits_dt), Some(bytemuck::cast_slice(&h_bytes).to_vec()), slot));
+        }
+        Ok((Some(logits_dt), None, slot))
     }
 
     pub fn release_scratchpad_buffers(&self) {
         if let Ok(mut g) = self.scratch.lock() {
-            *g = None;
+            g.slots = [None, None];
+            g.next_slot = 0;
         }
         self.backend.clear_captured_graphs();
     }
 
+    /// Forward pass returning BOTH `[num_out * vocab_size]` logits and `[num_out * hidden_size]` F32 hidden states.
+    pub fn forward_logits_and_hidden(
+        &self,
+        batch: &ForwardBatch,
+        kv_pool: &mut KvBlockPool,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let (logits_opt, hidden_opt, _) =
+            self.forward_core_dt(batch, kv_pool, ForwardOutMode::LogitsAndHidden)?;
+        let Some(logits_dt) = logits_opt else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        let b = self.backend.as_ref();
+        let dt = self.config.compute_dtype;
+        let num_out = logits_dt.shape.dim(0)?;
+        let logits_f32 = if dt == DType::F32 {
+            logits_dt
+        } else {
+            b.begin_step()?;
+            let mut f = b.alloc(Shape::new(&[num_out, self.config.vocab_size])?, DType::F32)?;
+            b.cast_dtype(&logits_dt, &mut f)?;
+            b.end_step_and_sync()?;
+            f
+        };
+        let l_bytes = b.copy_to_host(&logits_f32)?;
+        Ok((
+            bytemuck::cast_slice(&l_bytes).to_vec(),
+            hidden_opt.unwrap_or_default(),
+        ))
+    }
+
     /// Greedy-fast forward pass computing on-device `argmax_rows` without F32 cast or full-vocab host transfer.
     pub fn forward_greedy(&self, batch: &ForwardBatch, kv_pool: &mut KvBlockPool) -> Result<Vec<u32>> {
-        let Some(logits_dt) = self.forward_logits_dt(batch, kv_pool)? else {
+        let (Some(logits_dt), slot) = self.forward_logits_dt(batch, kv_pool)? else {
             return Ok(Vec::new());
         };
         let b = self.backend.as_ref();
@@ -2237,7 +2378,7 @@ impl DecoderTransformer {
             let guard = self.scratch.lock().map_err(|_| {
                 RinferError::BackendError("transformer scratchpad mutex poisoned".into())
             })?;
-            match guard.as_ref() {
+            match guard.slots[slot].as_ref() {
                 Some(sp) if sp.cap_t >= num_out => sp.argmax_ids_buf.slice_outer(0, num_out)?,
                 _ => b.alloc(Shape::new(&[num_out])?, DType::U32)?,
             }
@@ -2245,6 +2386,118 @@ impl DecoderTransformer {
         b.argmax_rows(&logits_dt, &mut out_ids)?;
         b.end_step_and_sync()?;
         let bytes = b.copy_to_host(&out_ids)?;
+        Ok(bytemuck::cast_slice(&bytes).to_vec())
+    }
+
+    /// Runs a forward pass followed by GPU-side sampling in the same step and commits asynchronously.
+    pub fn forward_sampled_async(
+        &self,
+        batch: &ForwardBatch,
+        kv_pool: &mut KvBlockPool,
+        sample_req: &GpuSampleRequest,
+    ) -> Result<(Option<Tensor>, Box<dyn StepHandle>)> {
+        let b = self.backend.as_ref();
+        let (logits_opt, slot) = self.forward_logits_dt(batch, kv_pool)?;
+        let Some(mut logits_dt) = logits_opt else {
+            let h = b.commit_step_async()?;
+            return Ok((None, h));
+        };
+        let num_out = logits_dt.shape.dim(0)?;
+
+        if sample_req.apply_penalties && sample_req.hist_stride > 0 {
+            let ht = b.from_host_bytes(
+                bytemuck::cast_slice(&sample_req.history_tokens),
+                Shape::new(&[num_out, sample_req.hist_stride])?,
+                DType::U32,
+            )?;
+            let hc = b.from_host_bytes(
+                bytemuck::cast_slice(&sample_req.history_counts),
+                Shape::new(&[num_out, sample_req.hist_stride])?,
+                DType::U32,
+            )?;
+            let rep = b.from_host_bytes(
+                bytemuck::cast_slice(&sample_req.rep_penalties),
+                Shape::new(&[num_out])?,
+                DType::F32,
+            )?;
+            let freq = b.from_host_bytes(
+                bytemuck::cast_slice(&sample_req.freq_penalties),
+                Shape::new(&[num_out])?,
+                DType::F32,
+            )?;
+            let pres = b.from_host_bytes(
+                bytemuck::cast_slice(&sample_req.pres_penalties),
+                Shape::new(&[num_out])?,
+                DType::F32,
+            )?;
+            b.apply_sampling_penalties(&mut logits_dt, &ht, &hc, &rep, &freq, &pres)?;
+        }
+
+        if let Some(mask) = &sample_req.bitmask {
+            let mask_t = b.from_host_bytes(
+                bytemuck::cast_slice(mask),
+                Shape::new(&[num_out, sample_req.mask_words])?,
+                DType::U32,
+            )?;
+            b.apply_token_bitmask(&mut logits_dt, &mask_t)?;
+        }
+
+        let (mut temps_t, mut tks_t, mut tps_t, mut mps_t, mut seeds_t, mut out_ids) = {
+            let guard = self.scratch.lock().map_err(|_| {
+                RinferError::BackendError("transformer scratchpad mutex poisoned".into())
+            })?;
+            match guard.slots[slot].as_ref() {
+                Some(sp) if sp.cap_t >= num_out => (
+                    sp.sample_temps_buf.slice_outer(0, num_out)?,
+                    sp.sample_top_ks_buf.slice_outer(0, num_out)?,
+                    sp.sample_top_ps_buf.slice_outer(0, num_out)?,
+                    sp.sample_min_ps_buf.slice_outer(0, num_out)?,
+                    sp.sample_seeds_buf.slice_outer(0, num_out)?,
+                    sp.argmax_ids_buf.slice_outer(0, num_out)?,
+                ),
+                _ => (
+                    b.alloc(Shape::new(&[num_out])?, DType::F32)?,
+                    b.alloc(Shape::new(&[num_out])?, DType::U32)?,
+                    b.alloc(Shape::new(&[num_out])?, DType::F32)?,
+                    b.alloc(Shape::new(&[num_out])?, DType::F32)?,
+                    b.alloc(Shape::new(&[num_out])?, DType::I64)?,
+                    b.alloc(Shape::new(&[num_out])?, DType::U32)?,
+                ),
+            }
+        };
+
+        b.write_host_bytes_unsynced(&mut temps_t, bytemuck::cast_slice(&sample_req.temperatures))?;
+        b.write_host_bytes_unsynced(&mut tks_t, bytemuck::cast_slice(&sample_req.top_ks))?;
+        b.write_host_bytes_unsynced(&mut tps_t, bytemuck::cast_slice(&sample_req.top_ps))?;
+        b.write_host_bytes_unsynced(&mut mps_t, bytemuck::cast_slice(&sample_req.min_ps))?;
+        b.write_host_bytes_unsynced(&mut seeds_t, bytemuck::cast_slice(&sample_req.seeds))?;
+
+        b.sample_logits(
+            &logits_dt,
+            &temps_t,
+            &tks_t,
+            &tps_t,
+            &mps_t,
+            &seeds_t,
+            &mut out_ids,
+        )?;
+        let handle = b.commit_step_async()?;
+        Ok((Some(out_ids), handle))
+    }
+
+    /// Runs a synchronous GPU-sampled forward pass and returns sampled token IDs.
+    pub fn forward_sampled(
+        &self,
+        batch: &ForwardBatch,
+        kv_pool: &mut KvBlockPool,
+        sample_req: &GpuSampleRequest,
+    ) -> Result<Vec<u32>> {
+        let (out_opt, handle) = self.forward_sampled_async(batch, kv_pool, sample_req)?;
+        handle.wait()?;
+        let Some(out_ids) = out_opt else {
+            return Ok(Vec::new());
+        };
+        let bytes = self.backend.copy_to_host_unsynced(&out_ids)?;
         Ok(bytemuck::cast_slice(&bytes).to_vec())
     }
 }
@@ -2265,7 +2518,7 @@ impl TextModel for DecoderTransformer {
     fn forward(&self, batch: &ForwardBatch, kv_pool: &mut KvBlockPool) -> Result<Tensor> {
         let b = self.backend.as_ref();
         let dt = self.config.compute_dtype;
-        let Some(logits_dt) = self.forward_logits_dt(batch, kv_pool)? else {
+        let (Some(logits_dt), _) = self.forward_logits_dt(batch, kv_pool)? else {
             return b.alloc_zeros(Shape::new(&[0, self.config.vocab_size])?, DType::F32);
         };
         let num_out = logits_dt.shape.dim(0)?;
@@ -2355,7 +2608,7 @@ impl TextModel for DecoderTransformer {
     }
 
     fn forward_hidden_states(&self, batch: &ForwardBatch, kv_pool: &mut KvBlockPool) -> Result<Vec<f32>> {
-        let (_, hidden_opt) = self.forward_core_dt(batch, kv_pool, ForwardOutMode::AllHiddenF32)?;
+        let (_, hidden_opt, _) = self.forward_core_dt(batch, kv_pool, ForwardOutMode::AllHiddenF32)?;
         Ok(hidden_opt.unwrap_or_default())
     }
 
@@ -2363,7 +2616,7 @@ impl TextModel for DecoderTransformer {
         if self.score_head.is_none() {
             return Ok(None);
         }
-        let (_, score_opt) = self.forward_core_dt(batch, kv_pool, ForwardOutMode::ScoreF32)?;
+        let (_, score_opt, _) = self.forward_core_dt(batch, kv_pool, ForwardOutMode::ScoreF32)?;
         Ok(score_opt)
     }
 }

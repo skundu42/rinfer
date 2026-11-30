@@ -310,6 +310,40 @@ mod cuda_parity {
         gpu.quant_matmul(&ga, &gw_mx, &mut go).unwrap();
         assert!(max_abs_diff(&cpu, &gpu, &co, &go) < 1e-3);
 
+        // NVFP4 (m=1 decode and m=16 prefill)
+        let nv_qd: Vec<u8> = (0..n * (k / 2)).map(|i| ((i * 29 + 7) & 0xFF) as u8).collect();
+        let valid_e4m3 = [0x34u8, 0x38, 0x3C, 0x40, 0x44];
+        let nv_sc: Vec<u8> = (0..n * (k / 16))
+            .map(|i| valid_e4m3[i % valid_e4m3.len()])
+            .collect();
+        let tensor_scale = 0.125f32;
+        let cw_nv = QuantizedTensor::NvFp4 {
+            qdata: cpu.from_host_bytes(&nv_qd, Shape::from_dims(&[n, k / 2]), DType::U8).unwrap(),
+            block_scales: cpu.from_host_bytes(&nv_sc, Shape::from_dims(&[n, k / 16]), DType::F8E4M3).unwrap(),
+            tensor_scale,
+            out_features: n,
+            in_features: k,
+        };
+        let gw_nv = QuantizedTensor::NvFp4 {
+            qdata: gpu.from_host_bytes(&nv_qd, Shape::from_dims(&[n, k / 2]), DType::U8).unwrap(),
+            block_scales: gpu.from_host_bytes(&nv_sc, Shape::from_dims(&[n, k / 16]), DType::F8E4M3).unwrap(),
+            tensor_scale,
+            out_features: n,
+            in_features: k,
+        };
+        cpu.quant_matmul(&ca, &cw_nv, &mut co).unwrap();
+        gpu.quant_matmul(&ga, &gw_nv, &mut go).unwrap();
+        assert!(max_abs_diff(&cpu, &gpu, &co, &go) < 1e-3);
+        let m16 = 16usize;
+        let a16_vals: Vec<f32> = (0..m16 * k).map(|i| ((i % 23) as f32 - 11.0) * 0.05).collect();
+        let ca16 = cpu.from_host_bytes(bytemuck::cast_slice(&a16_vals), Shape::from_dims(&[m16, k]), DType::F32).unwrap();
+        let ga16 = gpu.from_host_bytes(bytemuck::cast_slice(&a16_vals), Shape::from_dims(&[m16, k]), DType::F32).unwrap();
+        let mut co16 = cpu.alloc_zeros(Shape::from_dims(&[m16, n]), DType::F32).unwrap();
+        let mut go16 = gpu.alloc_zeros(Shape::from_dims(&[m16, n]), DType::F32).unwrap();
+        cpu.quant_matmul(&ca16, &cw_nv, &mut co16).unwrap();
+        gpu.quant_matmul(&ga16, &gw_nv, &mut go16).unwrap();
+        assert!(max_abs_diff(&cpu, &gpu, &co16, &go16) < 2e-2);
+
         // Q6_K + quant_embedding_gather
         let mut q6k_bytes = Vec::with_capacity(n * 210);
         for ni in 0..n {

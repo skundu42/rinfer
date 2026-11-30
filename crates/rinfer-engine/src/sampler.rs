@@ -39,6 +39,8 @@ pub struct SamplingParams {
     #[serde(default)]
     pub guided_choice: Option<Vec<String>>,
     #[serde(default)]
+    pub guided_grammar: Option<String>,
+    #[serde(default)]
     pub priority: i32,
     #[serde(default)]
     pub lora_name: Option<String>,
@@ -71,6 +73,7 @@ impl Default for SamplingParams {
             guided_json: None,
             guided_regex: None,
             guided_choice: None,
+            guided_grammar: None,
             priority: 0,
             lora_name: None,
             beam_width: 1,
@@ -90,6 +93,14 @@ impl SamplingParams {
             && self.guided_json.is_none()
             && self.guided_regex.is_none()
             && self.guided_choice.is_none()
+            && self.guided_grammar.is_none()
+            && self.beam_width <= 1
+    }
+
+    pub fn is_gpu_sampleable(&self) -> bool {
+        self.logit_bias.is_empty()
+            && !self.logprobs
+            && self.top_logprobs == 0
             && self.beam_width <= 1
     }
 }

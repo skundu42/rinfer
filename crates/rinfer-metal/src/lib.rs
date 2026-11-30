@@ -3,12 +3,40 @@ pub mod context;
 #[cfg(target_os = "macos")]
 mod backend_impl {
     use crate::context::{mtl_buf_of, set_bytes, set_tensor, MetalBuffer, MetalContext};
-    use objc2_metal::{MTLComputeCommandEncoder, MTLDevice, MTLSize};
+    use objc2::rc::Retained;
+    use objc2::runtime::ProtocolObject;
+    use objc2_metal::{MTLCommandBuffer, MTLComputeCommandEncoder, MTLDevice, MTLSize};
     use rinfer_core::{
         ComputeBackend, Conv2dParams, DType, DeviceBuffer, DeviceId, QuantizedTensor, Result,
-        RinferError, RopeConfig, RopeScaling, RopeStyle, Shape, Tensor,
+        RinferError, RopeConfig, RopeScaling, RopeStyle, Shape, StepHandle, SyncStepHandle,
+        Tensor,
     };
     use std::sync::Arc;
+
+    struct MetalStepHandle {
+        cb: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+        gen: u64,
+        ctx: Arc<MetalContext>,
+    }
+
+    unsafe impl Send for MetalStepHandle {}
+
+    impl StepHandle for MetalStepHandle {
+        fn wait(mut self: Box<Self>) -> Result<()> {
+            if let Some(cb) = self.cb.take() {
+                self.ctx.finish_async_step(cb, self.gen)?;
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for MetalStepHandle {
+        fn drop(&mut self) {
+            if let Some(cb) = self.cb.take() {
+                let _ = self.ctx.finish_async_step(cb, self.gen);
+            }
+        }
+    }
 
     #[inline]
     fn dtype_code(dt: DType) -> Result<i32> {
@@ -47,6 +75,17 @@ mod backend_impl {
         scale_elems: u32,
         a_dtype: i32,
         scale_dtype: i32,
+        out_dtype: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NvFp4Params {
+        m: u32,
+        n: u32,
+        k: u32,
+        tensor_scale: f32,
+        a_dtype: i32,
         out_dtype: i32,
     }
 
@@ -254,6 +293,217 @@ mod backend_impl {
         oh: u32,
         ow: u32,
         in_dtype: i32,
+        out_dtype: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SamplingPenaltyParams {
+        batch_size: u32,
+        vocab_size: u32,
+        hist_stride: u32,
+        logits_dtype: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct TokenBitmaskParams {
+        batch_size: u32,
+        vocab_size: u32,
+        mask_words: u32,
+        logits_dtype: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SampleLogitsParams {
+        batch_size: u32,
+        vocab_size: u32,
+        logits_dtype: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct PagedAttnTreeParams {
+        n_tree: u32,
+        prefix_len: u32,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        block_size: u32,
+        mask_words: u32,
+        sliding_window: u32,
+        scale: f32,
+        logit_softcap: f32,
+        k_scale: f32,
+        v_scale: f32,
+        q_dtype: i32,
+        kv_dtype: i32,
+        out_dtype: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct KvSlotTransferParams {
+        num_slots: u32,
+        num_kv_heads: u32,
+        block_size: u32,
+        row_bytes: u32,
+        dir: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MlaCacheParams {
+        num_tokens: u32,
+        r: u32,
+        d_rope: u32,
+        block_size: u32,
+        inv_scale: f32,
+        c_dtype: i32,
+        p_dtype: i32,
+        lc_dtype: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MlaAttnParams {
+        num_seqs: u32,
+        num_heads: u32,
+        r: u32,
+        d_rope: u32,
+        block_size: u32,
+        max_num_blocks: u32,
+        is_prefill: u32,
+        scale: f32,
+        k_scale: f32,
+        qa_dtype: i32,
+        qp_dtype: i32,
+        lc_dtype: i32,
+        out_dtype: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct BatchedHeadMatmulParams {
+        t: u32,
+        h: u32,
+        d_in: u32,
+        d_out: u32,
+        a_dtype: i32,
+        w_dtype: i32,
+        out_dtype: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MoeRouteParams {
+        t: u32,
+        ne: u32,
+        top_k: u32,
+        is_sigmoid: u32,
+        norm_topk_prob: u32,
+        has_bias: u32,
+        scaling_factor: f32,
+        logits_dtype: i32,
+        bias_dtype: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MoeGroupedGemmParams {
+        t: u32,
+        top_k: u32,
+        e_local: u32,
+        ep_start: u32,
+        n: u32,
+        k: u32,
+        is_first_stage: u32,
+        x_dtype: i32,
+        w_dtype: i32,
+        out_dtype: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SiluClampedParams {
+        rows: u32,
+        inter: u32,
+        limit: f32,
+        in_dtype: i32,
+        out_dtype: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MoeWeightedReduceParams {
+        t: u32,
+        top_k: u32,
+        hidden: u32,
+        ep_start: u32,
+        ep_end: u32,
+        src_dtype: i32,
+        out_dtype: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SigmoidGateAddParams {
+        t: u32,
+        hidden: u32,
+        src_dtype: i32,
+        gate_dtype: i32,
+        dst_dtype: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ConvSiluStepParams {
+        s: u32,
+        in_stride: u32,
+        in_col_offset: u32,
+        conv_dim: u32,
+        d_conv: u32,
+        in_dtype: i32,
+        cw_dtype: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Mamba2SsmParams {
+        s: u32,
+        in_dim: u32,
+        num_heads: u32,
+        head_dim: u32,
+        d_state: u32,
+        n_groups: u32,
+        conv_dim: u32,
+        proj_dtype: i32,
+        out_dtype: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct GdnRecurrentParams {
+        s: u32,
+        num_k_heads: u32,
+        num_v_heads: u32,
+        k_head_dim: u32,
+        v_head_dim: u32,
+        conv_dim: u32,
+        z_dtype: i32,
+        a_dtype: i32,
+        b_dtype: i32,
+        out_dtype: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct LightningLinearParams {
+        s: u32,
+        num_heads: u32,
+        head_dim: u32,
+        qkvg_dtype: i32,
         out_dtype: i32,
     }
 
@@ -476,6 +726,21 @@ mod backend_impl {
             self.ctx.end_step_and_sync()
         }
 
+        fn supports_async_steps(&self) -> bool {
+            true
+        }
+
+        fn commit_step_async(&self) -> Result<Box<dyn StepHandle>> {
+            match self.ctx.commit_step_async()? {
+                Some((cb, gen)) => Ok(Box::new(MetalStepHandle {
+                    cb: Some(cb),
+                    gen,
+                    ctx: Arc::clone(&self.ctx),
+                })),
+                None => Ok(Box::new(SyncStepHandle)),
+            }
+        }
+
         fn alloc(&self, shape: Shape, dtype: DType) -> Result<Tensor> {
             let len_bytes = shape.numel() * dtype.size_bytes();
             let buf = MetalBuffer::alloc(
@@ -554,6 +819,21 @@ mod backend_impl {
                 ));
             }
             self.ctx.sync_if_needed()?;
+            let (mb, off) = mtl_buf_of(tensor)?;
+            let len = tensor.size_bytes();
+            let mut out = vec![0u8; len];
+            unsafe {
+                std::ptr::copy_nonoverlapping(mb.contents_ptr().add(off), out.as_mut_ptr(), len);
+            }
+            Ok(out)
+        }
+
+        fn copy_to_host_unsynced(&self, tensor: &Tensor) -> Result<Vec<u8>> {
+            if !tensor.is_contiguous() {
+                return Err(RinferError::ShapeMismatch(
+                    "copy_to_host_unsynced requires contiguous tensor".into(),
+                ));
+            }
             let (mb, off) = mtl_buf_of(tensor)?;
             let len = tensor.size_bytes();
             let mut out = vec![0u8; len];
@@ -1318,6 +1598,54 @@ mod backend_impl {
                         let _ = set_tensor(enc, a, 0);
                         let _ = set_tensor(enc, blocks, 1);
                         let _ = set_tensor(enc, scales, 2);
+                        let _ = set_tensor(enc, out, 3);
+                        set_bytes(enc, &p, 4);
+                    })
+                }
+                QuantizedTensor::NvFp4 {
+                    qdata,
+                    block_scales,
+                    tensor_scale,
+                    ..
+                } => {
+                    let p = NvFp4Params {
+                        m: m as u32,
+                        n: n as u32,
+                        k: k as u32,
+                        tensor_scale: *tensor_scale,
+                        a_dtype: dtype_code(a.dtype)?,
+                        out_dtype: dtype_code(out.dtype)?,
+                    };
+                    let (kname, grid, tg) = if same_typed_m1 && (k % 16) == 0 {
+                        let kn = match a.dtype {
+                            DType::F16 => "quant_matmul_nvfp4_m1_f16_r4",
+                            DType::BF16 => "quant_matmul_nvfp4_m1_bf16_r4",
+                            _ => "quant_matmul_nvfp4_m1_f32_r4",
+                        };
+                        (kn, mtl_size(n.div_ceil(8), 1, 1), mtl_size(32, 2, 1))
+                    } else if m <= 4 && (k % 16) == 0 {
+                        let kn = if a.dtype == DType::F16 && out.dtype == DType::F16 {
+                            "quant_matmul_nvfp4_b4_f16"
+                        } else {
+                            "quant_matmul_nvfp4_batched_4"
+                        };
+                        (kn, mtl_size(n.div_ceil(4), 1, 1), tg_generic)
+                    } else if m <= 8 && (k % 16) == 0 {
+                        ("quant_matmul_nvfp4_batched_8", mtl_size(n.div_ceil(4), 1, 1), tg_generic)
+                    } else if m > 8 && (k % 32) == 0 {
+                        let kn = match a.dtype {
+                            DType::F16 => "quant_gemm_nvfp4_f16",
+                            DType::BF16 => "quant_gemm_nvfp4_bf16",
+                            _ => "quant_gemm_nvfp4_f32",
+                        };
+                        (kn, grid_gemm, tg_gemm)
+                    } else {
+                        ("quant_matmul_nvfp4", grid_generic, tg_generic)
+                    };
+                    self.ctx.dispatch(kname, grid, tg, |enc| unsafe {
+                        let _ = set_tensor(enc, a, 0);
+                        let _ = set_tensor(enc, qdata, 1);
+                        let _ = set_tensor(enc, block_scales, 2);
                         let _ = set_tensor(enc, out, 3);
                         set_bytes(enc, &p, 4);
                     })
@@ -2337,38 +2665,48 @@ mod backend_impl {
                 Shape::from_dims(&[block_pairs.len(), 2]),
                 DType::U32,
             )?;
+            let max_blk = block_pairs
+                .iter()
+                .flat_map(|&(s, d)| [s, d])
+                .max()
+                .unwrap_or(0) as usize;
             for (kc, vc) in k_caches.iter_mut().zip(v_caches.iter_mut()) {
-                let num_blocks = kc.shape.dim(0)?;
-                let block_bytes = (kc.numel() / num_blocks) * kc.dtype.size_bytes();
-                let p = CopyBlocksParams {
-                    num_pairs: block_pairs.len() as u32,
-                    block_bytes: block_bytes as u32,
-                };
-                self.ctx.dispatch(
-                    "copy_blocks",
-                    mtl_size(block_bytes.div_ceil(256), block_pairs.len(), 1),
-                    mtl_size(256, 1, 1),
-                    |enc| unsafe {
-                        let _ = set_tensor(enc, kc, 0);
-                        let _ = set_tensor(enc, &pairs_t, 1);
-                        set_bytes(enc, &p, 2);
-                    },
-                )?;
-                let v_block_bytes = (vc.numel() / num_blocks) * vc.dtype.size_bytes();
-                let pv = CopyBlocksParams {
-                    num_pairs: block_pairs.len() as u32,
-                    block_bytes: v_block_bytes as u32,
-                };
-                self.ctx.dispatch(
-                    "copy_blocks",
-                    mtl_size(v_block_bytes.div_ceil(256), block_pairs.len(), 1),
-                    mtl_size(256, 1, 1),
-                    |enc| unsafe {
-                        let _ = set_tensor(enc, vc, 0);
-                        let _ = set_tensor(enc, &pairs_t, 1);
-                        set_bytes(enc, &pv, 2);
-                    },
-                )?;
+                let k_blocks = kc.shape.dim(0)?;
+                if k_blocks > max_blk {
+                    let block_bytes = (kc.numel() / k_blocks) * kc.dtype.size_bytes();
+                    let p = CopyBlocksParams {
+                        num_pairs: block_pairs.len() as u32,
+                        block_bytes: block_bytes as u32,
+                    };
+                    self.ctx.dispatch(
+                        "copy_blocks",
+                        mtl_size(block_bytes.div_ceil(256), block_pairs.len(), 1),
+                        mtl_size(256, 1, 1),
+                        |enc| unsafe {
+                            let _ = set_tensor(enc, kc, 0);
+                            let _ = set_tensor(enc, &pairs_t, 1);
+                            set_bytes(enc, &p, 2);
+                        },
+                    )?;
+                }
+                let v_blocks = vc.shape.dim(0)?;
+                if v_blocks > max_blk {
+                    let v_block_bytes = (vc.numel() / v_blocks) * vc.dtype.size_bytes();
+                    let pv = CopyBlocksParams {
+                        num_pairs: block_pairs.len() as u32,
+                        block_bytes: v_block_bytes as u32,
+                    };
+                    self.ctx.dispatch(
+                        "copy_blocks",
+                        mtl_size(v_block_bytes.div_ceil(256), block_pairs.len(), 1),
+                        mtl_size(256, 1, 1),
+                        |enc| unsafe {
+                            let _ = set_tensor(enc, vc, 0);
+                            let _ = set_tensor(enc, &pairs_t, 1);
+                            set_bytes(enc, &pv, 2);
+                        },
+                    )?;
+                }
             }
             Ok(())
         }
@@ -2689,6 +3027,29 @@ mod backend_impl {
             Ok(())
         }
 
+        fn write_host_bytes_unsynced(&self, dst: &mut Tensor, bytes: &[u8]) -> Result<()> {
+            if !dst.is_contiguous() {
+                return Err(RinferError::ShapeMismatch(
+                    "write_host_bytes_unsynced requires contiguous tensor".into(),
+                ));
+            }
+            let (mb, off) = mtl_buf_of(dst)?;
+            if bytes.len() > dst.size_bytes() {
+                return Err(RinferError::ShapeMismatch(format!(
+                    "write_host_bytes_unsynced len {} > dst len {}",
+                    bytes.len(),
+                    dst.size_bytes()
+                )));
+            }
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), mb.contents_ptr().add(off), bytes.len());
+            }
+            Ok(())
+        }
+
         fn zero_fill(&self, tensor: &mut Tensor) -> Result<()> {
             let len = tensor.size_bytes();
             if len == 0 {
@@ -2830,6 +3191,759 @@ mod backend_impl {
                     set_bytes(enc, &p, 5);
                 },
             )
+        }
+
+        fn batched_head_matmul(&self, a: &Tensor, w: &Tensor, out: &mut Tensor) -> Result<()> {
+            let t = a.shape.dim(0)?;
+            let h = a.shape.dim(1)?;
+            let d_in = a.shape.dim(2)?;
+            let d_out = w.shape.dim(1)?;
+            if t == 0 || h == 0 || d_out == 0 {
+                return Ok(());
+            }
+            let p = BatchedHeadMatmulParams {
+                t: t as u32,
+                h: h as u32,
+                d_in: d_in as u32,
+                d_out: d_out as u32,
+                a_dtype: dtype_code(a.dtype)?,
+                w_dtype: dtype_code(w.dtype)?,
+                out_dtype: dtype_code(out.dtype)?,
+            };
+            self.ctx.dispatch(
+                "batched_head_matmul_kernel",
+                mtl_size(d_out.div_ceil(8), t * h, 1),
+                mtl_size(32, 8, 1),
+                |enc| unsafe {
+                    let _ = set_tensor(enc, a, 0);
+                    let _ = set_tensor(enc, w, 1);
+                    let _ = set_tensor(enc, out, 2);
+                    set_bytes(enc, &p, 3);
+                },
+            )
+        }
+
+        fn mla_cache_latent(
+            &self,
+            c_kv_norm: &Tensor,
+            k_pe: &Tensor,
+            latent_cache: &mut Tensor,
+            slot_mapping: &Tensor,
+            kv_scale: Option<f32>,
+        ) -> Result<()> {
+            let num_tokens = c_kv_norm.shape.dim(0)?;
+            if num_tokens == 0 {
+                return Ok(());
+            }
+            let r = c_kv_norm.shape.dim(1)?;
+            let d_rope = k_pe.shape.dim(1)?;
+            let block_size = latent_cache.shape.dim(2)?;
+            let p = MlaCacheParams {
+                num_tokens: num_tokens as u32,
+                r: r as u32,
+                d_rope: d_rope as u32,
+                block_size: block_size as u32,
+                inv_scale: 1.0f32 / kv_scale.unwrap_or(1.0),
+                c_dtype: dtype_code(c_kv_norm.dtype)?,
+                p_dtype: dtype_code(k_pe.dtype)?,
+                lc_dtype: dtype_code(latent_cache.dtype)?,
+            };
+            self.ctx.dispatch(
+                "mla_cache_latent_kernel",
+                mtl_size(num_tokens, 1, 1),
+                mtl_size(256, 1, 1),
+                |enc| unsafe {
+                    let _ = set_tensor(enc, c_kv_norm, 0);
+                    let _ = set_tensor(enc, k_pe, 1);
+                    let _ = set_tensor(enc, latent_cache, 2);
+                    let _ = set_tensor(enc, slot_mapping, 3);
+                    set_bytes(enc, &p, 4);
+                },
+            )
+        }
+
+        fn mla_paged_attention(
+            &self,
+            q_absorbed: &Tensor,
+            q_pe: &Tensor,
+            latent_cache: &Tensor,
+            block_tables: &Tensor,
+            seq_meta_a: &Tensor,
+            seq_meta_b: Option<&Tensor>,
+            scale: f32,
+            is_prefill: bool,
+            kv_scale: Option<f32>,
+            out_lat: &mut Tensor,
+        ) -> Result<()> {
+            let total_q = q_absorbed.shape.dim(0)?;
+            if total_q == 0 {
+                return Ok(());
+            }
+            let num_heads = q_absorbed.shape.dim(1)?;
+            let r = q_absorbed.shape.dim(2)?;
+            let d_rope = q_pe.shape.dim(2)?;
+            let block_size = latent_cache.shape.dim(2)?;
+            let max_num_blocks = block_tables.shape.dim(1)?;
+            let num_seqs = if is_prefill {
+                seq_meta_b
+                    .ok_or_else(|| {
+                        RinferError::InvalidArgument(
+                            "mla_paged_attention prefill requires seq_lens".into(),
+                        )
+                    })?
+                    .numel()
+            } else {
+                total_q
+            };
+            let meta_b_buf = seq_meta_b.unwrap_or(seq_meta_a);
+            let p = MlaAttnParams {
+                num_seqs: num_seqs as u32,
+                num_heads: num_heads as u32,
+                r: r as u32,
+                d_rope: d_rope as u32,
+                block_size: block_size as u32,
+                max_num_blocks: max_num_blocks as u32,
+                is_prefill: u32::from(is_prefill),
+                scale,
+                k_scale: kv_scale.unwrap_or(1.0),
+                qa_dtype: dtype_code(q_absorbed.dtype)?,
+                qp_dtype: dtype_code(q_pe.dtype)?,
+                lc_dtype: dtype_code(latent_cache.dtype)?,
+                out_dtype: dtype_code(out_lat.dtype)?,
+            };
+            self.ctx.dispatch(
+                "mla_paged_attention_kernel",
+                mtl_size(num_heads, total_q, 1),
+                mtl_size(128, 1, 1),
+                |enc| unsafe {
+                    let _ = set_tensor(enc, q_absorbed, 0);
+                    let _ = set_tensor(enc, q_pe, 1);
+                    let _ = set_tensor(enc, latent_cache, 2);
+                    let _ = set_tensor(enc, block_tables, 3);
+                    let _ = set_tensor(enc, seq_meta_a, 4);
+                    let _ = set_tensor(enc, meta_b_buf, 5);
+                    let _ = set_tensor(enc, out_lat, 6);
+                    set_bytes(enc, &p, 7);
+                },
+            )
+        }
+
+        fn moe_topk_route(
+            &self,
+            logits: &Tensor,
+            correction_bias: Option<&Tensor>,
+            top_k: usize,
+            is_sigmoid: bool,
+            norm_topk_prob: bool,
+            scaling_factor: f32,
+            out_expert_ids: &mut Tensor,
+            out_weights: &mut Tensor,
+        ) -> Result<()> {
+            let t = logits.shape.dim(0)?;
+            let ne = logits.shape.dim(1)?;
+            if t == 0 || ne == 0 {
+                return Ok(());
+            }
+            let bias_buf = correction_bias.unwrap_or(logits);
+            let p = MoeRouteParams {
+                t: t as u32,
+                ne: ne as u32,
+                top_k: top_k as u32,
+                is_sigmoid: u32::from(is_sigmoid),
+                norm_topk_prob: u32::from(norm_topk_prob),
+                has_bias: u32::from(correction_bias.is_some()),
+                scaling_factor,
+                logits_dtype: dtype_code(logits.dtype)?,
+                bias_dtype: dtype_code(bias_buf.dtype)?,
+            };
+            self.ctx.dispatch(
+                "moe_topk_route_kernel",
+                mtl_size(t, 1, 1),
+                mtl_size(64, 1, 1),
+                |enc| unsafe {
+                    let _ = set_tensor(enc, logits, 0);
+                    let _ = set_tensor(enc, bias_buf, 1);
+                    let _ = set_tensor(enc, out_expert_ids, 2);
+                    let _ = set_tensor(enc, out_weights, 3);
+                    set_bytes(enc, &p, 4);
+                },
+            )
+        }
+
+        fn moe_grouped_gemm(
+            &self,
+            x: &Tensor,
+            w_experts: &Tensor,
+            expert_ids: &Tensor,
+            ep_start: usize,
+            is_first_stage: bool,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let t = expert_ids.shape.dim(0)?;
+            let top_k = expert_ids.shape.dim(1)?;
+            let e_local = w_experts.shape.dim(0)?;
+            let n = w_experts.shape.dim(1)?;
+            let k = w_experts.shape.dim(2)?;
+            let slots = t * top_k;
+            if slots == 0 || n == 0 {
+                return Ok(());
+            }
+            let p = MoeGroupedGemmParams {
+                t: t as u32,
+                top_k: top_k as u32,
+                e_local: e_local as u32,
+                ep_start: ep_start as u32,
+                n: n as u32,
+                k: k as u32,
+                is_first_stage: u32::from(is_first_stage),
+                x_dtype: dtype_code(x.dtype)?,
+                w_dtype: dtype_code(w_experts.dtype)?,
+                out_dtype: dtype_code(out.dtype)?,
+            };
+            self.ctx.dispatch(
+                "moe_grouped_gemm_kernel",
+                mtl_size(n.div_ceil(8), slots, 1),
+                mtl_size(32, 8, 1),
+                |enc| unsafe {
+                    let _ = set_tensor(enc, x, 0);
+                    let _ = set_tensor(enc, w_experts, 1);
+                    let _ = set_tensor(enc, expert_ids, 2);
+                    let _ = set_tensor(enc, out, 3);
+                    set_bytes(enc, &p, 4);
+                },
+            )
+        }
+
+        fn silu_mul_clamped(&self, gate_up: &Tensor, limit: f32, out: &mut Tensor) -> Result<()> {
+            let rows = gate_up.shape.dim(0)?;
+            let inter = out.shape.dim(1)?;
+            if rows == 0 || inter == 0 {
+                return Ok(());
+            }
+            let p = SiluClampedParams {
+                rows: rows as u32,
+                inter: inter as u32,
+                limit,
+                in_dtype: dtype_code(gate_up.dtype)?,
+                out_dtype: dtype_code(out.dtype)?,
+            };
+            self.ctx.dispatch(
+                "silu_mul_clamped_kernel",
+                mtl_size(inter.div_ceil(16), rows.div_ceil(16), 1),
+                mtl_size(16, 16, 1),
+                |enc| unsafe {
+                    let _ = set_tensor(enc, gate_up, 0);
+                    let _ = set_tensor(enc, out, 1);
+                    set_bytes(enc, &p, 2);
+                },
+            )
+        }
+
+        fn moe_weighted_reduce(
+            &self,
+            expert_outs: &Tensor,
+            weights: &Tensor,
+            expert_ids: &Tensor,
+            ep_start: usize,
+            ep_end: usize,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let t = weights.shape.dim(0)?;
+            let top_k = weights.shape.dim(1)?;
+            let hidden = out.shape.dim(1)?;
+            if t == 0 || hidden == 0 {
+                return Ok(());
+            }
+            let p = MoeWeightedReduceParams {
+                t: t as u32,
+                top_k: top_k as u32,
+                hidden: hidden as u32,
+                ep_start: ep_start as u32,
+                ep_end: ep_end as u32,
+                src_dtype: dtype_code(expert_outs.dtype)?,
+                out_dtype: dtype_code(out.dtype)?,
+            };
+            self.ctx.dispatch(
+                "moe_weighted_reduce_kernel",
+                mtl_size(hidden.div_ceil(16), t.div_ceil(16), 1),
+                mtl_size(16, 16, 1),
+                |enc| unsafe {
+                    let _ = set_tensor(enc, expert_outs, 0);
+                    let _ = set_tensor(enc, weights, 1);
+                    let _ = set_tensor(enc, expert_ids, 2);
+                    let _ = set_tensor(enc, out, 3);
+                    set_bytes(enc, &p, 4);
+                },
+            )
+        }
+
+        fn sigmoid_gate_add(&self, src: &Tensor, gate_logits: &Tensor, dst: &mut Tensor) -> Result<()> {
+            let t = src.shape.dim(0)?;
+            let hidden = src.shape.dim(1)?;
+            if t == 0 || hidden == 0 {
+                return Ok(());
+            }
+            let p = SigmoidGateAddParams {
+                t: t as u32,
+                hidden: hidden as u32,
+                src_dtype: dtype_code(src.dtype)?,
+                gate_dtype: dtype_code(gate_logits.dtype)?,
+                dst_dtype: dtype_code(dst.dtype)?,
+            };
+            self.ctx.dispatch(
+                "sigmoid_gate_add_kernel",
+                mtl_size(hidden.div_ceil(16), t.div_ceil(16), 1),
+                mtl_size(16, 16, 1),
+                |enc| unsafe {
+                    let _ = set_tensor(enc, src, 0);
+                    let _ = set_tensor(enc, gate_logits, 1);
+                    let _ = set_tensor(enc, dst, 2);
+                    set_bytes(enc, &p, 3);
+                },
+            )
+        }
+
+        fn mamba2_ssd_step(
+            &self,
+            proj: &Tensor,
+            conv_w: &Tensor,
+            a_log: &Tensor,
+            d_skip: &Tensor,
+            dt_bias: &Tensor,
+            norm_w: &Tensor,
+            conv_state: &mut Tensor,
+            ssm_state: &mut Tensor,
+            num_heads: usize,
+            head_dim: usize,
+            d_state: usize,
+            d_conv: usize,
+            n_groups: usize,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let s = proj.shape.dim(0)?;
+            let in_dim = proj.shape.dim(1)?;
+            if s == 0 {
+                return Ok(());
+            }
+            let d_inner = num_heads * head_dim;
+            let d_bc = n_groups * d_state;
+            let conv_dim = d_inner + 2 * d_bc;
+            let conv_out = self.alloc(Shape::new(&[s, conv_dim])?, DType::F32)?;
+            let cp = ConvSiluStepParams {
+                s: s as u32,
+                in_stride: in_dim as u32,
+                in_col_offset: d_inner as u32,
+                conv_dim: conv_dim as u32,
+                d_conv: d_conv as u32,
+                in_dtype: dtype_code(proj.dtype)?,
+                cw_dtype: dtype_code(conv_w.dtype)?,
+            };
+            self.ctx.dispatch(
+                "conv1d_silu_step_kernel",
+                mtl_size(conv_dim.div_ceil(64), 1, 1),
+                mtl_size(64, 1, 1),
+                |enc| unsafe {
+                    let _ = set_tensor(enc, proj, 0);
+                    let _ = set_tensor(enc, conv_w, 1);
+                    let _ = set_tensor(enc, conv_state, 2);
+                    let _ = set_tensor(enc, &conv_out, 3);
+                    set_bytes(enc, &cp, 4);
+                },
+            )?;
+            let mut y_tmp = self.alloc(out.shape, DType::F32)?;
+            let sp = Mamba2SsmParams {
+                s: s as u32,
+                in_dim: in_dim as u32,
+                num_heads: num_heads as u32,
+                head_dim: head_dim as u32,
+                d_state: d_state as u32,
+                n_groups: n_groups as u32,
+                conv_dim: conv_dim as u32,
+                proj_dtype: dtype_code(proj.dtype)?,
+                out_dtype: dtype_code(DType::F32)?,
+            };
+            self.ctx.dispatch(
+                "mamba2_ssm_heads_kernel",
+                mtl_size(num_heads, 1, 1),
+                mtl_size(32, 1, 1),
+                |enc| unsafe {
+                    let _ = set_tensor(enc, proj, 0);
+                    let _ = set_tensor(enc, &conv_out, 1);
+                    let _ = set_tensor(enc, a_log, 2);
+                    let _ = set_tensor(enc, d_skip, 3);
+                    let _ = set_tensor(enc, dt_bias, 4);
+                    let _ = set_tensor(enc, ssm_state, 5);
+                    let _ = set_tensor(enc, &mut y_tmp, 6);
+                    set_bytes(enc, &sp, 7);
+                },
+            )?;
+            self.rmsnorm(&y_tmp, norm_w, 1e-6, 0.0, out)
+        }
+
+        fn gated_deltanet_step(
+            &self,
+            qkv: &Tensor,
+            z: &Tensor,
+            a: &Tensor,
+            b_in: &Tensor,
+            conv_w: &Tensor,
+            a_log: &Tensor,
+            dt_bias: &Tensor,
+            norm_w: &Tensor,
+            conv_state: &mut Tensor,
+            s_state: &mut Tensor,
+            num_k_heads: usize,
+            num_v_heads: usize,
+            k_head_dim: usize,
+            v_head_dim: usize,
+            conv_kernel_size: usize,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let s = qkv.shape.dim(0)?;
+            if s == 0 {
+                return Ok(());
+            }
+            let key_dim = num_k_heads * k_head_dim;
+            let val_dim = num_v_heads * v_head_dim;
+            let conv_dim = 2 * key_dim + val_dim;
+            let conv_out = self.alloc(Shape::new(&[s, conv_dim])?, DType::F32)?;
+            let cp = ConvSiluStepParams {
+                s: s as u32,
+                in_stride: conv_dim as u32,
+                in_col_offset: 0u32,
+                conv_dim: conv_dim as u32,
+                d_conv: conv_kernel_size as u32,
+                in_dtype: dtype_code(qkv.dtype)?,
+                cw_dtype: dtype_code(conv_w.dtype)?,
+            };
+            self.ctx.dispatch(
+                "conv1d_silu_step_kernel",
+                mtl_size(conv_dim.div_ceil(64), 1, 1),
+                mtl_size(64, 1, 1),
+                |enc| unsafe {
+                    let _ = set_tensor(enc, qkv, 0);
+                    let _ = set_tensor(enc, conv_w, 1);
+                    let _ = set_tensor(enc, conv_state, 2);
+                    let _ = set_tensor(enc, &conv_out, 3);
+                    set_bytes(enc, &cp, 4);
+                },
+            )?;
+            let gp = GdnRecurrentParams {
+                s: s as u32,
+                num_k_heads: num_k_heads as u32,
+                num_v_heads: num_v_heads as u32,
+                k_head_dim: k_head_dim as u32,
+                v_head_dim: v_head_dim as u32,
+                conv_dim: conv_dim as u32,
+                z_dtype: dtype_code(z.dtype)?,
+                a_dtype: dtype_code(a.dtype)?,
+                b_dtype: dtype_code(b_in.dtype)?,
+                out_dtype: dtype_code(out.dtype)?,
+            };
+            self.ctx.dispatch(
+                "gdn_recurrent_kernel",
+                mtl_size(num_v_heads, 1, 1),
+                mtl_size(32, 1, 1),
+                |enc| unsafe {
+                    let _ = set_tensor(enc, &conv_out, 0);
+                    let _ = set_tensor(enc, z, 1);
+                    let _ = set_tensor(enc, a, 2);
+                    let _ = set_tensor(enc, b_in, 3);
+                    let _ = set_tensor(enc, a_log, 4);
+                    let _ = set_tensor(enc, dt_bias, 5);
+                    let _ = set_tensor(enc, norm_w, 6);
+                    let _ = set_tensor(enc, s_state, 7);
+                    let _ = set_tensor(enc, out, 8);
+                    set_bytes(enc, &gp, 9);
+                },
+            )
+        }
+
+        fn lightning_linear_attn_step(
+            &self,
+            qkvg: &Tensor,
+            slopes: &Tensor,
+            norm_w: &Tensor,
+            s_state: &mut Tensor,
+            num_heads: usize,
+            head_dim: usize,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let s = qkvg.shape.dim(0)?;
+            if s == 0 {
+                return Ok(());
+            }
+            let lp = LightningLinearParams {
+                s: s as u32,
+                num_heads: num_heads as u32,
+                head_dim: head_dim as u32,
+                qkvg_dtype: dtype_code(qkvg.dtype)?,
+                out_dtype: dtype_code(out.dtype)?,
+            };
+            self.ctx.dispatch(
+                "lightning_linear_attn_kernel",
+                mtl_size(num_heads, 1, 1),
+                mtl_size(32, 1, 1),
+                |enc| unsafe {
+                    let _ = set_tensor(enc, qkvg, 0);
+                    let _ = set_tensor(enc, slopes, 1);
+                    let _ = set_tensor(enc, norm_w, 2);
+                    let _ = set_tensor(enc, s_state, 3);
+                    let _ = set_tensor(enc, out, 4);
+                    set_bytes(enc, &lp, 5);
+                },
+            )
+        }
+
+        fn apply_sampling_penalties(
+            &self,
+            logits: &mut Tensor,
+            history_tokens: &Tensor,
+            history_counts: &Tensor,
+            rep_penalties: &Tensor,
+            freq_penalties: &Tensor,
+            pres_penalties: &Tensor,
+        ) -> Result<()> {
+            let b = logits.shape.dim(0)?;
+            let v = logits.shape.dim(1)?;
+            let hist_stride = history_tokens.shape.dim(1)?;
+            if b == 0 || v == 0 || hist_stride == 0 {
+                return Ok(());
+            }
+            let p = SamplingPenaltyParams {
+                batch_size: b as u32,
+                vocab_size: v as u32,
+                hist_stride: hist_stride as u32,
+                logits_dtype: dtype_code(logits.dtype)?,
+            };
+            self.ctx.dispatch(
+                "apply_sampling_penalties_kernel",
+                mtl_size(b, 1, 1),
+                mtl_size(256, 1, 1),
+                |enc| unsafe {
+                    let _ = set_tensor(enc, logits, 0);
+                    let _ = set_tensor(enc, history_tokens, 1);
+                    let _ = set_tensor(enc, history_counts, 2);
+                    let _ = set_tensor(enc, rep_penalties, 3);
+                    let _ = set_tensor(enc, freq_penalties, 4);
+                    let _ = set_tensor(enc, pres_penalties, 5);
+                    set_bytes(enc, &p, 6);
+                },
+            )
+        }
+
+        fn apply_token_bitmask(&self, logits: &mut Tensor, bitmask: &Tensor) -> Result<()> {
+            let b = logits.shape.dim(0)?;
+            let v = logits.shape.dim(1)?;
+            let mask_words = bitmask.shape.dim(1)?;
+            if b == 0 || v == 0 {
+                return Ok(());
+            }
+            let p = TokenBitmaskParams {
+                batch_size: b as u32,
+                vocab_size: v as u32,
+                mask_words: mask_words as u32,
+                logits_dtype: dtype_code(logits.dtype)?,
+            };
+            self.ctx.dispatch(
+                "apply_token_bitmask_kernel",
+                mtl_size(v.div_ceil(256), b, 1),
+                mtl_size(256, 1, 1),
+                |enc| unsafe {
+                    let _ = set_tensor(enc, logits, 0);
+                    let _ = set_tensor(enc, bitmask, 1);
+                    set_bytes(enc, &p, 2);
+                },
+            )
+        }
+
+        fn sample_logits(
+            &self,
+            logits: &Tensor,
+            temperatures: &Tensor,
+            top_ks: &Tensor,
+            top_ps: &Tensor,
+            min_ps: &Tensor,
+            seeds: &Tensor,
+            out_tokens: &mut Tensor,
+        ) -> Result<()> {
+            let b = logits.shape.dim(0)?;
+            let v = logits.shape.dim(1)?;
+            if b == 0 || v == 0 {
+                return Ok(());
+            }
+            let p = SampleLogitsParams {
+                batch_size: b as u32,
+                vocab_size: v as u32,
+                logits_dtype: dtype_code(logits.dtype)?,
+            };
+            self.ctx.dispatch(
+                "sample_logits_kernel",
+                mtl_size(b, 1, 1),
+                mtl_size(256, 1, 1),
+                |enc| unsafe {
+                    let _ = set_tensor(enc, logits, 0);
+                    let _ = set_tensor(enc, temperatures, 1);
+                    let _ = set_tensor(enc, top_ks, 2);
+                    let _ = set_tensor(enc, top_ps, 3);
+                    let _ = set_tensor(enc, min_ps, 4);
+                    let _ = set_tensor(enc, seeds, 5);
+                    let _ = set_tensor(enc, out_tokens, 6);
+                    set_bytes(enc, &p, 7);
+                },
+            )
+        }
+
+        fn paged_attention_tree(
+            &self,
+            q: &Tensor,
+            k_cache: &Tensor,
+            v_cache: &Tensor,
+            block_tables: &Tensor,
+            prefix_len: usize,
+            tree_mask: &Tensor,
+            scale: f32,
+            sliding_window: Option<usize>,
+            logit_softcap: Option<f32>,
+            kv_scale: Option<(f32, f32)>,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let n_tree = q.shape.dim(0)?;
+            if n_tree == 0 {
+                return Ok(());
+            }
+            let num_q_heads = q.shape.dim(1)?;
+            let head_dim = q.shape.dim(2)?;
+            let num_kv_heads = k_cache.shape.dim(1)?;
+            let block_size = k_cache.shape.dim(2)?;
+            let mask_words = tree_mask.shape.dim(1)?;
+            let (ks, vs) = kv_scale.unwrap_or((1.0, 1.0));
+            let p = PagedAttnTreeParams {
+                n_tree: n_tree as u32,
+                prefix_len: prefix_len as u32,
+                num_q_heads: num_q_heads as u32,
+                num_kv_heads: num_kv_heads as u32,
+                head_dim: head_dim as u32,
+                block_size: block_size as u32,
+                mask_words: mask_words as u32,
+                sliding_window: sliding_window.unwrap_or(0) as u32,
+                scale,
+                logit_softcap: logit_softcap.unwrap_or(0.0),
+                k_scale: ks,
+                v_scale: vs,
+                q_dtype: dtype_code(q.dtype)?,
+                kv_dtype: dtype_code(k_cache.dtype)?,
+                out_dtype: dtype_code(out.dtype)?,
+            };
+            self.ctx.dispatch(
+                "paged_attention_tree_kernel",
+                mtl_size(num_q_heads, n_tree, 1),
+                mtl_size(32, 1, 1),
+                |enc| unsafe {
+                    let _ = set_tensor(enc, q, 0);
+                    let _ = set_tensor(enc, k_cache, 1);
+                    let _ = set_tensor(enc, v_cache, 2);
+                    let _ = set_tensor(enc, block_tables, 3);
+                    let _ = set_tensor(enc, tree_mask, 4);
+                    let _ = set_tensor(enc, out, 5);
+                    set_bytes(enc, &p, 6);
+                },
+            )
+        }
+
+        fn compact_kv_slots(
+            &self,
+            k_caches: &mut [Tensor],
+            v_caches: &mut [Tensor],
+            src_slots: &[i32],
+            dst_slots: &[i32],
+        ) -> Result<()> {
+            if src_slots.len() != dst_slots.len() {
+                return Err(RinferError::InvalidArgument(
+                    "compact_kv_slots src/dst len mismatch".into(),
+                ));
+            }
+            let n = src_slots.len();
+            if n == 0 {
+                return Ok(());
+            }
+            let src_t = self.from_host_bytes(
+                bytemuck::cast_slice(src_slots),
+                Shape::from_dims(&[n]),
+                DType::I32,
+            )?;
+            let dst_t = self.from_host_bytes(
+                bytemuck::cast_slice(dst_slots),
+                Shape::from_dims(&[n]),
+                DType::I32,
+            )?;
+
+            let mut max_bytes = 0usize;
+            for cache in k_caches.iter().chain(v_caches.iter()) {
+                let hkv = cache.shape.dim(1)?;
+                let hd = cache.shape.dim(3)?;
+                let rb = hd * cache.dtype.size_bytes();
+                max_bytes = max_bytes.max(n * hkv * rb);
+            }
+            if max_bytes == 0 {
+                return Ok(());
+            }
+            let staging = self.alloc(Shape::from_dims(&[max_bytes]), DType::U8)?;
+
+            let run_one = |cache: &mut Tensor| -> Result<()> {
+                let num_blocks = cache.shape.dim(0)?;
+                let num_kv_heads = cache.shape.dim(1)?;
+                let block_size = cache.shape.dim(2)?;
+                let head_dim = cache.shape.dim(3)?;
+                let row_bytes = head_dim * cache.dtype.size_bytes();
+                let max_blk = src_slots
+                    .iter()
+                    .chain(dst_slots.iter())
+                    .filter(|&&s| s >= 0)
+                    .map(|&s| (s as usize) / block_size)
+                    .max()
+                    .unwrap_or(0);
+                if max_blk >= num_blocks {
+                    return Ok(());
+                }
+                let p_gather = KvSlotTransferParams {
+                    num_slots: n as u32,
+                    num_kv_heads: num_kv_heads as u32,
+                    block_size: block_size as u32,
+                    row_bytes: row_bytes as u32,
+                    dir: 0,
+                };
+                self.ctx.dispatch(
+                    "kv_slot_transfer_kernel",
+                    mtl_size(n, num_kv_heads, 1),
+                    mtl_size(128, 1, 1),
+                    |enc| unsafe {
+                        let _ = set_tensor(enc, cache, 0);
+                        let _ = set_tensor(enc, &staging, 1);
+                        let _ = set_tensor(enc, &src_t, 2);
+                        set_bytes(enc, &p_gather, 3);
+                    },
+                )?;
+                let p_scatter = KvSlotTransferParams { dir: 1, ..p_gather };
+                self.ctx.dispatch(
+                    "kv_slot_transfer_kernel",
+                    mtl_size(n, num_kv_heads, 1),
+                    mtl_size(128, 1, 1),
+                    |enc| unsafe {
+                        let _ = set_tensor(enc, cache, 0);
+                        let _ = set_tensor(enc, &staging, 1);
+                        let _ = set_tensor(enc, &dst_t, 2);
+                        set_bytes(enc, &p_scatter, 3);
+                    },
+                )
+            };
+            for kc in k_caches.iter_mut() {
+                run_one(kc)?;
+            }
+            for vc in v_caches.iter_mut() {
+                run_one(vc)?;
+            }
+            Ok(())
         }
     }
 }

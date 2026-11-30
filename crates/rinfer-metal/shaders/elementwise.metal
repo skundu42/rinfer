@@ -1416,3 +1416,1034 @@ kernel void scatter_add_weighted_kernel(
     float cur = load_elem(Dst, d_idx, p.dst_dtype);
     store_elem(Dst, d_idx, p.dst_dtype, cur + w * s);
 }
+
+// ============================================================================
+// Phase 1: Batched Head Matmul, MoE Routing/Grouped GEMM/Reduce, Mamba-2 & Linear Attn
+// ============================================================================
+
+struct BatchedHeadMatmulParams {
+    uint t;
+    uint h;
+    uint d_in;
+    uint d_out;
+    int a_dtype;
+    int w_dtype;
+    int out_dtype;
+};
+
+// Grid: (d_out.div_ceil(8), t * h, 1), TG: (32, 8, 1)
+kernel void batched_head_matmul_kernel(
+    device const uchar* A [[buffer(0)]],
+    device const uchar* W [[buffer(1)]],
+    device uchar* Out [[buffer(2)]],
+    constant BatchedHeadMatmulParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    uint o = tgid.x * 8u + tid.y;
+    uint th = tgid.y;
+    if (o >= p.d_out || th >= p.t * p.h) return;
+    uint hi = th % p.h;
+    uint a_base = th * p.d_in;
+    uint w_base = (hi * p.d_out + o) * p.d_in;
+    float acc = 0.0f;
+    for (uint i = tid.x; i < p.d_in; i += 32u) {
+        acc += load_elem(A, a_base + i, p.a_dtype) * load_elem(W, w_base + i, p.w_dtype);
+    }
+    float tot = simd_sum(acc);
+    if (tid.x == 0u) {
+        store_elem(Out, th * p.d_out + o, p.out_dtype, tot);
+    }
+}
+
+struct MoeRouteParams {
+    uint t;
+    uint ne;
+    uint top_k;
+    uint is_sigmoid;
+    uint norm_topk_prob;
+    uint has_bias;
+    float scaling_factor;
+    int logits_dtype;
+    int bias_dtype;
+};
+
+// Grid: (t, 1, 1), TG: (64, 1, 1)
+kernel void moe_topk_route_kernel(
+    device const uchar* Logits [[buffer(0)]],
+    device const uchar* Bias [[buffer(1)]],
+    device uint* OutIds [[buffer(2)]],
+    device float* OutWeights [[buffer(3)]],
+    constant MoeRouteParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint ti = tgid;
+    if (ti >= p.t || p.ne == 0u) return;
+
+    threadgroup float scores[512];
+    threadgroup float sel_scores[512];
+    uint n = min(p.ne, 512u);
+    uint base = ti * p.ne;
+
+    float local_max = -INFINITY;
+    for (uint e = tid; e < n; e += 64u) {
+        float v = load_elem(Logits, base + e, p.logits_dtype);
+        scores[e] = v;
+        if (v > local_max) local_max = v;
+    }
+    threadgroup float s_max[2];
+    float mv = simd_max(local_max);
+    if ((tid & 31u) == 0u) s_max[tid >> 5] = mv;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float row_max = max(s_max[0], s_max[1]);
+
+    float local_sum = 0.0f;
+    if (p.is_sigmoid != 0u) {
+        for (uint e = tid; e < n; e += 64u) {
+            float sc = 1.0f / (1.0f + exp(-scores[e]));
+            scores[e] = sc;
+        }
+    } else {
+        for (uint e = tid; e < n; e += 64u) {
+            float ev = exp(scores[e] - row_max);
+            scores[e] = ev;
+            local_sum += ev;
+        }
+    }
+    threadgroup float s_sum[2];
+    float sm = simd_sum(local_sum);
+    if ((tid & 31u) == 0u) s_sum[tid >> 5] = sm;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_sum = 1.0f / max(s_sum[0] + s_sum[1], 1e-12f);
+
+    for (uint e = tid; e < n; e += 64u) {
+        float prob = (p.is_sigmoid != 0u) ? scores[e] : (scores[e] * inv_sum);
+        scores[e] = prob;
+        float corr = (p.has_bias != 0u) ? load_elem(Bias, e, p.bias_dtype) : 0.0f;
+        sel_scores[e] = prob + corr;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        float w_sum = 0.0f;
+        for (uint k = 0u; k < p.top_k; k++) {
+            float best_sel = -INFINITY;
+            uint best_e = 0u;
+            for (uint e = 0u; e < n; e++) {
+                float sv = sel_scores[e];
+                if (sv > best_sel) {
+                    best_sel = sv;
+                    best_e = e;
+                }
+            }
+            float rw = scores[best_e];
+            OutIds[ti * p.top_k + k] = best_e;
+            OutWeights[ti * p.top_k + k] = rw;
+            w_sum += rw;
+            sel_scores[best_e] = -INFINITY;
+        }
+        float norm_inv = (p.norm_topk_prob != 0u) ? (1.0f / max(w_sum, 1e-12f)) : 1.0f;
+        for (uint k = 0u; k < p.top_k; k++) {
+            OutWeights[ti * p.top_k + k] *= norm_inv * p.scaling_factor;
+        }
+    }
+}
+
+struct MoeGroupedGemmParams {
+    uint t;
+    uint top_k;
+    uint e_local;
+    uint ep_start;
+    uint n;
+    uint k;
+    uint is_first_stage;
+    int x_dtype;
+    int w_dtype;
+    int out_dtype;
+};
+
+// Grid: (n.div_ceil(8), t * top_k, 1), TG: (32, 8, 1)
+kernel void moe_grouped_gemm_kernel(
+    device const uchar* X [[buffer(0)]],
+    device const uchar* W [[buffer(1)]],
+    device const uint* ExpertIds [[buffer(2)]],
+    device uchar* Out [[buffer(3)]],
+    constant MoeGroupedGemmParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    uint col = tgid.x * 8u + tid.y;
+    uint slot = tgid.y;
+    if (col >= p.n || slot >= p.t * p.top_k) return;
+
+    uint eid = ExpertIds[slot];
+    if (eid < p.ep_start || eid >= p.ep_start + p.e_local) {
+        if (tid.x == 0u) {
+            store_elem(Out, slot * p.n + col, p.out_dtype, 0.0f);
+        }
+        return;
+    }
+    uint local_e = eid - p.ep_start;
+    uint x_row = (p.is_first_stage != 0u) ? (slot / p.top_k) : slot;
+    uint x_base = x_row * p.k;
+    uint w_base = (local_e * p.n + col) * p.k;
+
+    float acc = 0.0f;
+    for (uint ki = tid.x; ki < p.k; ki += 32u) {
+        acc += load_elem(X, x_base + ki, p.x_dtype) * load_elem(W, w_base + ki, p.w_dtype);
+    }
+    float tot = simd_sum(acc);
+    if (tid.x == 0u) {
+        store_elem(Out, slot * p.n + col, p.out_dtype, tot);
+    }
+}
+
+struct SiluClampedParams {
+    uint rows;
+    uint inter;
+    float limit;
+    int in_dtype;
+    int out_dtype;
+};
+
+kernel void silu_mul_clamped_kernel(
+    device const uchar* GateUp [[buffer(0)]],
+    device uchar* Out [[buffer(1)]],
+    constant SiluClampedParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint col = gid.x;
+    uint row = gid.y;
+    if (row >= p.rows || col >= p.inter) return;
+    uint base = row * 2u * p.inter;
+    float gv = min(load_elem(GateUp, base + col, p.in_dtype), p.limit);
+    float uv = clamp(load_elem(GateUp, base + p.inter + col, p.in_dtype), -p.limit, p.limit);
+    float sg = gv / (1.0f + exp(-gv));
+    store_elem(Out, row * p.inter + col, p.out_dtype, sg * (uv + 1.0f));
+}
+
+struct MoeWeightedReduceParams {
+    uint t;
+    uint top_k;
+    uint hidden;
+    uint ep_start;
+    uint ep_end;
+    int src_dtype;
+    int out_dtype;
+};
+
+kernel void moe_weighted_reduce_kernel(
+    device const uchar* Src [[buffer(0)]],
+    device const float* Weights [[buffer(1)]],
+    device const uint* ExpertIds [[buffer(2)]],
+    device uchar* Out [[buffer(3)]],
+    constant MoeWeightedReduceParams& p [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint hi = gid.x;
+    uint ti = gid.y;
+    if (ti >= p.t || hi >= p.hidden) return;
+    float acc = 0.0f;
+    for (uint k = 0u; k < p.top_k; k++) {
+        uint slot = ti * p.top_k + k;
+        uint eid = ExpertIds[slot];
+        if (eid >= p.ep_start && eid < p.ep_end) {
+            acc += Weights[slot] * load_elem(Src, slot * p.hidden + hi, p.src_dtype);
+        }
+    }
+    store_elem(Out, ti * p.hidden + hi, p.out_dtype, acc);
+}
+
+struct SigmoidGateAddParams {
+    uint t;
+    uint hidden;
+    int src_dtype;
+    int gate_dtype;
+    int dst_dtype;
+};
+
+kernel void sigmoid_gate_add_kernel(
+    device const uchar* Src [[buffer(0)]],
+    device const uchar* Gate [[buffer(1)]],
+    device uchar* Dst [[buffer(2)]],
+    constant SigmoidGateAddParams& p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint hi = gid.x;
+    uint ti = gid.y;
+    if (ti >= p.t || hi >= p.hidden) return;
+    float gv = load_elem(Gate, ti, p.gate_dtype);
+    float gw = 1.0f / (1.0f + exp(-gv));
+    uint idx = ti * p.hidden + hi;
+    float cur = load_elem(Dst, idx, p.dst_dtype);
+    float sv = load_elem(Src, idx, p.src_dtype);
+    store_elem(Dst, idx, p.dst_dtype, cur + gw * sv);
+}
+
+struct ConvSiluStepParams {
+    uint s;
+    uint in_stride;
+    uint in_col_offset;
+    uint conv_dim;
+    uint d_conv;
+    int in_dtype;
+    int cw_dtype;
+};
+
+kernel void conv1d_silu_step_kernel(
+    device const uchar* In [[buffer(0)]],
+    device const uchar* ConvW [[buffer(1)]],
+    device float* ConvState [[buffer(2)]],
+    device float* ConvOut [[buffer(3)]],
+    constant ConvSiluStepParams& p [[buffer(4)]],
+    uint c [[thread_position_in_grid]]
+) {
+    if (c >= p.conv_dim) return;
+    uint hist = (p.d_conv > 0u) ? (p.d_conv - 1u) : 0u;
+    float state_local[8];
+    uint state_base = c * max(hist, 1u);
+    for (uint k = 0u; k < hist && k < 8u; k++) {
+        state_local[k] = ConvState[state_base + k];
+    }
+    uint w_base = c * p.d_conv;
+    float w_local[9];
+    for (uint k = 0u; k < p.d_conv && k < 9u; k++) {
+        w_local[k] = load_elem(ConvW, w_base + k, p.cw_dtype);
+    }
+
+    for (uint ti = 0u; ti < p.s; ti++) {
+        float xc = load_elem(In, ti * p.in_stride + p.in_col_offset + c, p.in_dtype);
+        float acc = 0.0f;
+        for (uint k = 0u; k < hist && k < 8u; k++) {
+            acc += state_local[k] * w_local[k];
+        }
+        acc += xc * w_local[hist];
+        ConvOut[ti * p.conv_dim + c] = acc / (1.0f + exp(-acc));
+        if (hist > 0u) {
+            for (uint k = 0u; k + 1u < hist && k < 7u; k++) {
+                state_local[k] = state_local[k + 1u];
+            }
+            state_local[hist - 1u] = xc;
+        }
+    }
+    for (uint k = 0u; k < hist && k < 8u; k++) {
+        ConvState[state_base + k] = state_local[k];
+    }
+}
+
+struct Mamba2SsmParams {
+    uint s;
+    uint in_dim;
+    uint num_heads;
+    uint head_dim;
+    uint d_state;
+    uint n_groups;
+    uint conv_dim;
+    int proj_dtype;
+    int out_dtype;
+};
+
+// Grid: (num_heads, 1, 1), TG: (32, 1, 1)
+kernel void mamba2_ssm_heads_kernel(
+    device const uchar* Proj [[buffer(0)]],
+    device const float* ConvOut [[buffer(1)]],
+    device const float* ALog [[buffer(2)]],
+    device const float* DSkip [[buffer(3)]],
+    device const float* DtBias [[buffer(4)]],
+    device float* SsmState [[buffer(5)]],
+    device uchar* Out [[buffer(6)]],
+    constant Mamba2SsmParams& p [[buffer(7)]],
+    uint h [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    if (h >= p.num_heads) return;
+    uint d_inner = p.num_heads * p.head_dim;
+    uint d_bc = p.n_groups * p.d_state;
+    uint grp = h * p.n_groups / max(p.num_heads, 1u);
+    float neg_exp_a = -exp(ALog[h]);
+    float d_val = DSkip[h];
+    float dt_b = DtBias[h];
+    uint st_head_base = h * p.head_dim * p.d_state;
+
+    for (uint ti = 0u; ti < p.s; ti++) {
+        uint base = ti * p.in_dim;
+        uint co_base = ti * p.conv_dim;
+        float dt_raw = load_elem(Proj, base + d_inner + p.conv_dim + h, p.proj_dtype);
+        float dt_x = dt_raw + dt_b;
+        float dt_val = (dt_x > 20.0f) ? dt_x : log(1.0f + exp(dt_x));
+        float da = exp(neg_exp_a * dt_val);
+
+        for (uint pv = lane; pv < p.head_dim; pv += 32u) {
+            float xp = ConvOut[co_base + h * p.head_dim + pv];
+            float y_acc = d_val * xp;
+            uint row_base = st_head_base + pv * p.d_state;
+            for (uint si = 0u; si < p.d_state; si++) {
+                float b_s = ConvOut[co_base + d_inner + grp * p.d_state + si];
+                float c_s = ConvOut[co_base + d_inner + d_bc + grp * p.d_state + si];
+                float ns = da * SsmState[row_base + si] + dt_val * b_s * xp;
+                SsmState[row_base + si] = ns;
+                y_acc += ns * c_s;
+            }
+            float zv = load_elem(Proj, base + h * p.head_dim + pv, p.proj_dtype);
+            float z_silu = zv / (1.0f + exp(-zv));
+            store_elem(Out, ti * d_inner + h * p.head_dim + pv, p.out_dtype, y_acc * z_silu);
+        }
+    }
+}
+
+struct GdnRecurrentParams {
+    uint s;
+    uint num_k_heads;
+    uint num_v_heads;
+    uint k_head_dim;
+    uint v_head_dim;
+    uint conv_dim;
+    int z_dtype;
+    int a_dtype;
+    int b_dtype;
+    int out_dtype;
+};
+
+// Grid: (num_v_heads, 1, 1), TG: (32, 1, 1)
+kernel void gdn_recurrent_kernel(
+    device const float* ConvOut [[buffer(0)]],
+    device const uchar* Z [[buffer(1)]],
+    device const uchar* A [[buffer(2)]],
+    device const uchar* B [[buffer(3)]],
+    device const float* ALog [[buffer(4)]],
+    device const float* DtBias [[buffer(5)]],
+    device const float* NormW [[buffer(6)]],
+    device float* SState [[buffer(7)]],
+    device uchar* Out [[buffer(8)]],
+    constant GdnRecurrentParams& p [[buffer(9)]],
+    uint vh [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    if (vh >= p.num_v_heads) return;
+    uint key_dim = p.num_k_heads * p.k_head_dim;
+    uint val_dim = p.num_v_heads * p.v_head_dim;
+    uint kh = vh * p.num_k_heads / max(p.num_v_heads, 1u);
+    float scale = 1.0f / sqrt(float(p.k_head_dim));
+    float neg_exp_a = -exp(ALog[vh]);
+    float dt_b = DtBias[vh];
+    uint s_base = vh * p.k_head_dim * p.v_head_dim;
+
+    threadgroup float tg_q[256];
+    threadgroup float tg_k[256];
+
+    for (uint ti = 0u; ti < p.s; ti++) {
+        uint co_base = ti * p.conv_dim;
+        float q_ss = 0.0f;
+        float k_ss = 0.0f;
+        for (uint kd = lane; kd < p.k_head_dim; kd += 32u) {
+            float qv = ConvOut[co_base + kh * p.k_head_dim + kd];
+            float kv = ConvOut[co_base + key_dim + kh * p.k_head_dim + kd];
+            tg_q[kd] = qv;
+            tg_k[kd] = kv;
+            q_ss += qv * qv;
+            k_ss += kv * kv;
+        }
+        q_ss = simd_sum(q_ss) + 1e-12f;
+        k_ss = simd_sum(k_ss) + 1e-12f;
+        float q_inv = scale / sqrt(q_ss);
+        float k_inv = 1.0f / sqrt(k_ss);
+        for (uint kd = lane; kd < p.k_head_dim; kd += 32u) {
+            tg_q[kd] *= q_inv;
+            tg_k[kd] *= k_inv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float av = load_elem(A, ti * p.num_v_heads + vh, p.a_dtype);
+        float bv = load_elem(B, ti * p.num_v_heads + vh, p.b_dtype);
+        float sp_x = av + dt_b;
+        float dt_val = (sp_x > 20.0f) ? sp_x : log(1.0f + exp(sp_x));
+        float g = exp(neg_exp_a * dt_val);
+        float beta = 1.0f / (1.0f + exp(-bv));
+
+        float o_col[8];
+        float o_ss = 0.0f;
+        uint n_v = (p.v_head_dim + 31u) >> 5;
+        if (n_v > 8u) n_v = 8u;
+
+        for (uint iv = 0u; iv < n_v; iv++) {
+            uint vd = lane + iv * 32u;
+            if (vd < p.v_head_dim) {
+                float pred = 0.0f;
+                for (uint kd = 0u; kd < p.k_head_dim; kd++) {
+                    uint idx = s_base + kd * p.v_head_dim + vd;
+                    float sv = SState[idx] * g;
+                    SState[idx] = sv;
+                    pred += sv * tg_k[kd];
+                }
+                float delta = beta * (ConvOut[co_base + 2u * key_dim + vh * p.v_head_dim + vd] - pred);
+                float ov = 0.0f;
+                for (uint kd = 0u; kd < p.k_head_dim; kd++) {
+                    uint idx = s_base + kd * p.v_head_dim + vd;
+                    float nv = SState[idx] + tg_k[kd] * delta;
+                    SState[idx] = nv;
+                    ov += nv * tg_q[kd];
+                }
+                o_col[iv] = ov;
+                o_ss += ov * ov;
+            } else {
+                o_col[iv] = 0.0f;
+            }
+        }
+        o_ss = simd_sum(o_ss);
+        float rms_inv = 1.0f / sqrt(o_ss / float(p.v_head_dim) + 1e-6f);
+        uint dst_base = ti * val_dim + vh * p.v_head_dim;
+        for (uint iv = 0u; iv < n_v; iv++) {
+            uint vd = lane + iv * 32u;
+            if (vd < p.v_head_dim) {
+                float zv = load_elem(Z, dst_base + vd, p.z_dtype);
+                float z_silu = zv / (1.0f + exp(-zv));
+                float gated = (o_col[iv] * rms_inv * NormW[vd]) * z_silu;
+                store_elem(Out, dst_base + vd, p.out_dtype, gated);
+            }
+        }
+    }
+}
+
+struct LightningLinearParams {
+    uint s;
+    uint num_heads;
+    uint head_dim;
+    int qkvg_dtype;
+    int out_dtype;
+};
+
+// Grid: (num_heads, 1, 1), TG: (32, 1, 1)
+kernel void lightning_linear_attn_kernel(
+    device const uchar* Qkvg [[buffer(0)]],
+    device const float* Slopes [[buffer(1)]],
+    device const float* NormW [[buffer(2)]],
+    device float* SState [[buffer(3)]],
+    device uchar* Out [[buffer(4)]],
+    constant LightningLinearParams& p [[buffer(5)]],
+    uint h [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    if (h >= p.num_heads) return;
+    uint dim = p.num_heads * p.head_dim;
+    uint ho = h * p.head_dim;
+    float decay = exp(-Slopes[h]);
+    float scale = 1.0f / sqrt(float(p.head_dim));
+    uint s_base = h * p.head_dim * p.head_dim;
+    threadgroup float tg_k[256];
+    threadgroup float tg_q[256];
+
+    for (uint ti = 0u; ti < p.s; ti++) {
+        uint base = ti * 4u * dim;
+        for (uint kd = lane; kd < p.head_dim; kd += 32u) {
+            float kv = load_elem(Qkvg, base + dim + ho + kd, p.qkvg_dtype);
+            float qv = load_elem(Qkvg, base + ho + kd, p.qkvg_dtype);
+            tg_k[kd] = kv / (1.0f + exp(-kv));
+            tg_q[kd] = (qv / (1.0f + exp(-qv))) * scale;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float o_col[8];
+        float o_ss = 0.0f;
+        uint n_v = (p.head_dim + 31u) >> 5;
+        if (n_v > 8u) n_v = 8u;
+
+        for (uint iv = 0u; iv < n_v; iv++) {
+            uint vd = lane + iv * 32u;
+            if (vd < p.head_dim) {
+                float vv = load_elem(Qkvg, base + 2u * dim + ho + vd, p.qkvg_dtype);
+                float ov = 0.0f;
+                for (uint kd = 0u; kd < p.head_dim; kd++) {
+                    uint idx = s_base + kd * p.head_dim + vd;
+                    float nv = decay * SState[idx] + tg_k[kd] * vv;
+                    SState[idx] = nv;
+                    ov += nv * tg_q[kd];
+                }
+                o_col[iv] = ov;
+                o_ss += ov * ov;
+            } else {
+                o_col[iv] = 0.0f;
+            }
+        }
+        o_ss = simd_sum(o_ss);
+        float inv = 1.0f / sqrt(o_ss / float(p.head_dim) + 1e-6f);
+        for (uint iv = 0u; iv < n_v; iv++) {
+            uint vd = lane + iv * 32u;
+            if (vd < p.head_dim) {
+                float gv = load_elem(Qkvg, base + 3u * dim + ho + vd, p.qkvg_dtype);
+                float g_sig = 1.0f / (1.0f + exp(-gv));
+                store_elem(Out, ti * dim + ho + vd, p.out_dtype, o_col[iv] * inv * NormW[vd] * g_sig);
+            }
+        }
+    }
+}
+
+struct SamplingPenaltyParams {
+    uint batch_size;
+    uint vocab_size;
+    uint hist_stride;
+    int logits_dtype;
+};
+
+// Grid: (batch_size, 1, 1), TG: (256, 1, 1)
+kernel void apply_sampling_penalties_kernel(
+    device uchar* Logits [[buffer(0)]],
+    device const uint* HistTokens [[buffer(1)]],
+    device const uint* HistCounts [[buffer(2)]],
+    device const float* RepPenalties [[buffer(3)]],
+    device const float* FreqPenalties [[buffer(4)]],
+    device const float* PresPenalties [[buffer(5)]],
+    constant SamplingPenaltyParams& p [[buffer(6)]],
+    uint b [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (b >= p.batch_size) return;
+    float rep = RepPenalties[b];
+    float freq = FreqPenalties[b];
+    float pres = PresPenalties[b];
+    bool apply_rep = abs(rep - 1.0f) >= 1e-6f;
+    if (!apply_rep && freq == 0.0f && pres == 0.0f) return;
+
+    uint hbase = b * p.hist_stride;
+    uint lbase = b * p.vocab_size;
+    for (uint i = tid; i < p.hist_stride; i += 256u) {
+        uint cnt = HistCounts[hbase + i];
+        if (cnt == 0u) continue;
+        uint tok = HistTokens[hbase + i];
+        if (tok >= p.vocab_size) continue;
+        float v = load_elem(Logits, lbase + tok, p.logits_dtype);
+        if (apply_rep) {
+            v = (v > 0.0f) ? (v / rep) : (v * rep);
+        }
+        v -= freq * float(cnt) + pres;
+        store_elem(Logits, lbase + tok, p.logits_dtype, v);
+    }
+}
+
+struct TokenBitmaskParams {
+    uint batch_size;
+    uint vocab_size;
+    uint mask_words;
+    int logits_dtype;
+};
+
+// Grid: (ceil(vocab_size / 256), batch_size, 1), TG: (256, 1, 1)
+kernel void apply_token_bitmask_kernel(
+    device uchar* Logits [[buffer(0)]],
+    device const uint* Bitmask [[buffer(1)]],
+    constant TokenBitmaskParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint v = gid.x;
+    uint b = gid.y;
+    if (b >= p.batch_size || v >= p.vocab_size) return;
+    uint w = Bitmask[b * p.mask_words + (v >> 5)];
+    if (((w >> (v & 31u)) & 1u) == 0u) {
+        store_elem(Logits, b * p.vocab_size + v, p.logits_dtype, -INFINITY);
+    }
+}
+
+struct SampleLogitsParams {
+    uint batch_size;
+    uint vocab_size;
+    int logits_dtype;
+};
+
+inline uint float_to_ord(float x) {
+    if (!isfinite(x)) return (x > 0.0f && !isnan(x)) ? 0xFFFFFFFFu : 0u;
+    uint u = as_type<uint>(x);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+inline float splitmix64_f32_metal(ulong x) {
+    x += 0x9E3779B97F4A7C15UL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9UL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBUL;
+    x ^= x >> 31;
+    return float(uint(x >> 40)) * (1.0f / 16777216.0f);
+}
+
+// Grid: (batch_size, 1, 1), TG: (256, 1, 1)
+kernel void sample_logits_kernel(
+    device const uchar* Logits [[buffer(0)]],
+    device const float* Temps [[buffer(1)]],
+    device const uint* TopKs [[buffer(2)]],
+    device const float* TopPs [[buffer(3)]],
+    device const float* MinPs [[buffer(4)]],
+    device const ulong* Seeds [[buffer(5)]],
+    device uint* OutTokens [[buffer(6)]],
+    constant SampleLogitsParams& p [[buffer(7)]],
+    uint b [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (b >= p.batch_size) return;
+    uint row_off = b * p.vocab_size;
+
+    threadgroup float warp_max_v[8];
+    threadgroup uint warp_max_i[8];
+    threadgroup atomic_uint hist[256];
+    threadgroup uint scan_sum_u[8];
+    threadgroup uint scan_excl_u[8];
+    threadgroup float scan_sum_f[8];
+    threadgroup float scan_excl_f[8];
+    threadgroup uint sh_prefix;
+    threadgroup uint sh_rem;
+    threadgroup uint sh_last_cnt;
+    threadgroup uint sh_tie_v;
+    threadgroup uint sh_picked;
+    threadgroup float sh_scalar;
+
+    // 1. Parallel argmax (shared by greedy and stochastic scaled max)
+    float local_max = -INFINITY;
+    uint local_idx = 0u;
+    for (uint v = tid; v < p.vocab_size; v += 256u) {
+        float val = load_elem(Logits, row_off + v, p.logits_dtype);
+        if (val > local_max || (val == local_max && v < local_idx)) {
+            local_max = val;
+            local_idx = v;
+        }
+    }
+    for (ushort off = 16; off > 0; off >>= 1) {
+        float ov = simd_shuffle_down(local_max, off);
+        uint oi = simd_shuffle_down(local_idx, off);
+        if (ov > local_max || (ov == local_max && oi < local_idx)) {
+            local_max = ov;
+            local_idx = oi;
+        }
+    }
+    if ((tid & 31u) == 0u) {
+        warp_max_v[tid >> 5] = local_max;
+        warp_max_i[tid >> 5] = local_idx;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        float mv = (tid < 8u) ? warp_max_v[tid] : -INFINITY;
+        uint mi = (tid < 8u) ? warp_max_i[tid] : 0u;
+        for (ushort off = 4; off > 0; off >>= 1) {
+            float ov = simd_shuffle_down(mv, off);
+            uint oi = simd_shuffle_down(mi, off);
+            if (ov > mv || (ov == mv && oi < mi)) {
+                mv = ov;
+                mi = oi;
+            }
+        }
+        if (tid == 0u) {
+            sh_scalar = mv;
+            sh_picked = mi;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float max_val = sh_scalar;
+    uint max_idx = sh_picked;
+    float temp = Temps[b];
+    if (temp <= 0.0f || !isfinite(max_val)) {
+        if (tid == 0u) OutTokens[b] = max_idx;
+        return;
+    }
+
+    float inv_temp = 1.0f / max(temp, 1e-5f);
+    float scaled_max = max_val * inv_temp;
+    uint top_k = TopKs[b];
+    float top_p = TopPs[b];
+    float min_p = MinPs[b];
+
+    // 2. Top-K threshold via 4-pass 8-bit radix histogram
+    uint top_k_ord = 1u;
+    uint top_k_max_v = 0xFFFFFFFFu;
+    if (top_k > 0u && top_k < p.vocab_size) {
+        if (tid == 0u) {
+            sh_prefix = 0u;
+            sh_rem = top_k;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 0u; s < 4u; s++) {
+            uint shift = 24u - s * 8u;
+            uint pref = sh_prefix;
+            atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint v = tid; v < p.vocab_size; v += 256u) {
+                float l = load_elem(Logits, row_off + v, p.logits_dtype) * inv_temp;
+                uint ord = float_to_ord(l);
+                if (s == 0u || (ord >> (shift + 8u)) == pref) {
+                    atomic_fetch_add_explicit(&hist[(ord >> shift) & 0xFFu], 1u, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                uint rem = sh_rem;
+                uint chosen = 0u;
+                for (int bin = 255; bin >= 0; bin--) {
+                    uint c = atomic_load_explicit(&hist[bin], memory_order_relaxed);
+                    if (c < rem) {
+                        rem -= c;
+                    } else {
+                        chosen = uint(bin);
+                        sh_last_cnt = c;
+                        break;
+                    }
+                }
+                sh_prefix = (pref << 8u) | chosen;
+                sh_rem = rem;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        top_k_ord = max(sh_prefix, 1u);
+        uint rem = sh_rem;
+        uint last_cnt = sh_last_cnt;
+        if (last_cnt > rem && top_k_ord > 1u) {
+            if (tid == 0u) sh_tie_v = 0xFFFFFFFFu;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint seen = 0u;
+            for (uint base = 0u; base < p.vocab_size; base += 256u) {
+                uint v = base + tid;
+                uint is_tie = 0u;
+                if (v < p.vocab_size) {
+                    float l = load_elem(Logits, row_off + v, p.logits_dtype) * inv_temp;
+                    is_tie = (float_to_ord(l) == top_k_ord) ? 1u : 0u;
+                }
+                uint ws = simd_prefix_inclusive_sum(is_tie);
+                if ((tid & 31u) == 31u) scan_sum_u[tid >> 5] = ws;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid < 32u) {
+                    uint w = (tid < 8u) ? scan_sum_u[tid] : 0u;
+                    uint ex = simd_prefix_exclusive_sum(w);
+                    if (tid < 8u) scan_excl_u[tid] = ex;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                uint idx = seen + ws + scan_excl_u[tid >> 5];
+                if (is_tie != 0u && idx == rem) {
+                    sh_tie_v = v;
+                }
+                uint step_tot = scan_excl_u[7] + scan_sum_u[7];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sh_tie_v != 0xFFFFFFFFu) {
+                    top_k_max_v = sh_tie_v;
+                    break;
+                }
+                seen += step_tot;
+            }
+        }
+    }
+
+    // 3. Min-P cutoff
+    uint min_p_ord = 1u;
+    if (min_p > 0.0f) {
+        min_p_ord = max(float_to_ord(scaled_max + log(min_p)), 1u);
+    }
+    uint base_ord = max(top_k_ord, min_p_ord);
+    uint base_max_v = (base_ord == top_k_ord) ? top_k_max_v : 0xFFFFFFFFu;
+
+    // 4. Sum kept exponentials
+    float lsum = 0.0f;
+    for (uint v = tid; v < p.vocab_size; v += 256u) {
+        float l = load_elem(Logits, row_off + v, p.logits_dtype) * inv_temp;
+        uint ord = float_to_ord(l);
+        if (ord > base_ord || (ord == base_ord && v <= base_max_v)) {
+            lsum += exp(l - scaled_max);
+        }
+    }
+    lsum = simd_sum(lsum);
+    if ((tid & 31u) == 0u) scan_sum_f[tid >> 5] = lsum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        float s = (tid < 8u) ? scan_sum_f[tid] : 0.0f;
+        s = simd_sum(s);
+        if (tid == 0u) sh_scalar = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sum_exp = sh_scalar;
+    if (sum_exp <= 0.0f || !isfinite(sum_exp)) {
+        if (tid == 0u) OutTokens[b] = max_idx;
+        return;
+    }
+
+    // 5. Top-P cutoff via 4-pass 8-bit fixed-point probability radix histogram
+    uint final_ord = base_ord;
+    uint final_max_v = base_max_v;
+    float kept_sum = sum_exp;
+    if (top_p > 0.0f && top_p < 1.0f) {
+        float scale_q = float(1u << 28) / max(sum_exp, 1e-12f);
+        if (tid == 0u) {
+            sh_prefix = 0u;
+            sh_rem = 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 0u; s < 4u; s++) {
+            uint shift = 24u - s * 8u;
+            uint pref = sh_prefix;
+            atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint v = tid; v < p.vocab_size; v += 256u) {
+                float l = load_elem(Logits, row_off + v, p.logits_dtype) * inv_temp;
+                uint ord = float_to_ord(l);
+                if (ord > base_ord || (ord == base_ord && v <= base_max_v)) {
+                    if (s == 0u || (ord >> (shift + 8u)) == pref) {
+                        uint q = uint(exp(l - scaled_max) * scale_q + 0.5f);
+                        atomic_fetch_add_explicit(&hist[(ord >> shift) & 0xFFu], max(q, 1u), memory_order_relaxed);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                uint rem = sh_rem;
+                if (s == 0u) {
+                    uint tot_q = 0u;
+                    for (int bin = 0; bin < 256; bin++) {
+                        tot_q += atomic_load_explicit(&hist[bin], memory_order_relaxed);
+                    }
+                    rem = max(uint(ceil(top_p * float(tot_q))), 1u);
+                }
+                uint chosen = 0u;
+                uint last_q = 1u;
+                for (int bin = 255; bin >= 0; bin--) {
+                    uint qv = atomic_load_explicit(&hist[bin], memory_order_relaxed);
+                    if (qv < rem) {
+                        rem -= qv;
+                    } else {
+                        chosen = uint(bin);
+                        last_q = qv;
+                        break;
+                    }
+                }
+                sh_prefix = (pref << 8u) | chosen;
+                sh_rem = rem;
+                sh_last_cnt = last_q;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        uint top_p_ord = max(sh_prefix, base_ord);
+        if (top_p_ord > base_ord) {
+            final_ord = top_p_ord;
+            final_max_v = 0xFFFFFFFFu;
+        }
+        // Handle ties at final_ord
+        uint rem_q = sh_rem;
+        uint last_q = sh_last_cnt;
+        if (last_q > rem_q && top_p_ord > 1u) {
+            // Count how many tokens have ord == final_ord to derive tie count
+            uint lcnt = 0u;
+            for (uint v = tid; v < p.vocab_size; v += 256u) {
+                float l = load_elem(Logits, row_off + v, p.logits_dtype) * inv_temp;
+                uint ord = float_to_ord(l);
+                if (ord == final_ord && v <= final_max_v) lcnt++;
+            }
+            lcnt = simd_sum(lcnt);
+            if ((tid & 31u) == 0u) scan_sum_u[tid >> 5] = lcnt;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid < 32u) {
+                uint w = (tid < 8u) ? scan_sum_u[tid] : 0u;
+                uint tot = simd_sum(w);
+                if (tid == 0u) sh_last_cnt = tot;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint n_ties = sh_last_cnt;
+            if (n_ties > 1u) {
+                uint per_q = max(last_q / n_ties, 1u);
+                uint keep_ties = max((rem_q + per_q - 1u) / per_q, 1u);
+                if (keep_ties < n_ties) {
+                    if (tid == 0u) sh_tie_v = 0xFFFFFFFFu;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    uint seen = 0u;
+                    for (uint base = 0u; base < p.vocab_size; base += 256u) {
+                        uint v = base + tid;
+                        uint is_tie = 0u;
+                        if (v < p.vocab_size && v <= final_max_v) {
+                            float l = load_elem(Logits, row_off + v, p.logits_dtype) * inv_temp;
+                            is_tie = (float_to_ord(l) == final_ord) ? 1u : 0u;
+                        }
+                        uint ws = simd_prefix_inclusive_sum(is_tie);
+                        if ((tid & 31u) == 31u) scan_sum_u[tid >> 5] = ws;
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        if (tid < 32u) {
+                            uint w = (tid < 8u) ? scan_sum_u[tid] : 0u;
+                            uint ex = simd_prefix_exclusive_sum(w);
+                            if (tid < 8u) scan_excl_u[tid] = ex;
+                        }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        uint idx = seen + ws + scan_excl_u[tid >> 5];
+                        if (is_tie != 0u && idx == keep_ties) {
+                            sh_tie_v = v;
+                        }
+                        uint step_tot = scan_excl_u[7] + scan_sum_u[7];
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        if (sh_tie_v != 0xFFFFFFFFu) {
+                            final_max_v = sh_tie_v;
+                            break;
+                        }
+                        seen += step_tot;
+                    }
+                }
+            }
+        }
+        float ks = 0.0f;
+        for (uint v = tid; v < p.vocab_size; v += 256u) {
+            float l = load_elem(Logits, row_off + v, p.logits_dtype) * inv_temp;
+            uint ord = float_to_ord(l);
+            if (ord > final_ord || (ord == final_ord && v <= final_max_v)) {
+                ks += exp(l - scaled_max);
+            }
+        }
+        ks = simd_sum(ks);
+        if ((tid & 31u) == 0u) scan_sum_f[tid >> 5] = ks;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 32u) {
+            float s = (tid < 8u) ? scan_sum_f[tid] : 0.0f;
+            s = simd_sum(s);
+            if (tid == 0u) sh_scalar = s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        kept_sum = max(sh_scalar, 1e-12f);
+    }
+
+    // 6. Parallel multinomial draw via 256-wide chunk prefix scan
+    float target = splitmix64_f32_metal(Seeds[b]) * kept_sum;
+    if (tid == 0u) sh_picked = max_idx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float running = 0.0f;
+    for (uint base = 0u; base < p.vocab_size; base += 256u) {
+        uint v = base + tid;
+        float pv = 0.0f;
+        if (v < p.vocab_size) {
+            float l = load_elem(Logits, row_off + v, p.logits_dtype) * inv_temp;
+            uint ord = float_to_ord(l);
+            if (ord > final_ord || (ord == final_ord && v <= final_max_v)) {
+                pv = exp(l - scaled_max);
+            }
+        }
+        float ws = simd_prefix_inclusive_sum(pv);
+        if ((tid & 31u) == 31u) scan_sum_f[tid >> 5] = ws;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 32u) {
+            float w = (tid < 8u) ? scan_sum_f[tid] : 0.0f;
+            float ex = simd_prefix_exclusive_sum(w);
+            if (tid < 8u) scan_excl_f[tid] = ex;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float chunk_tot = scan_excl_f[7] + scan_sum_f[7];
+        if (running + chunk_tot >= target) {
+            float inc = running + ws + scan_excl_f[tid >> 5];
+            float prev = inc - pv;
+            uint crossed = (pv > 0.0f && prev <= target && inc >= target) ? v : 0xFFFFFFFFu;
+            for (ushort off = 16; off > 0; off >>= 1) {
+                crossed = min(crossed, simd_shuffle_down(crossed, off));
+            }
+            if ((tid & 31u) == 0u) scan_sum_u[tid >> 5] = crossed;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                uint best = 0xFFFFFFFFu;
+                for (uint w = 0u; w < 8u; w++) {
+                    best = min(best, scan_sum_u[w]);
+                }
+                if (best != 0xFFFFFFFFu) sh_picked = best;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            break;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        running += chunk_tot;
+    }
+    if (tid == 0u) {
+        OutTokens[b] = sh_picked;
+    }
+}

@@ -322,7 +322,14 @@ impl ModelConfig {
         let mut specs = Vec::with_capacity(end_layer.saturating_sub(start_layer));
         for g in start_layer..end_layer {
             let kind = self.effective_layer_kind(g);
-            if !kind.is_attention() && kind != LayerKind::MultiHeadLatentAttn {
+            if kind == LayerKind::MultiHeadLatentAttn {
+                specs.push(KvLayerSpec::MlaLatent {
+                    kv_lora_rank: self.kv_lora_rank.unwrap_or(512),
+                    qk_rope_head_dim: self.qk_rope_head_dim,
+                });
+                continue;
+            }
+            if !kind.is_attention() {
                 specs.push(KvLayerSpec::None);
                 continue;
             }

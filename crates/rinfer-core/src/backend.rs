@@ -65,6 +65,21 @@ impl Default for Conv2dParams {
     }
 }
 
+/// Synchronization handle returned by `ComputeBackend::commit_step_async`.
+pub trait StepHandle: Send {
+    /// Blocks the host until all asynchronous work committed in this step has completed.
+    fn wait(self: Box<Self>) -> Result<()>;
+}
+
+/// Immediate synchronous handle used by backends without async step overlap.
+pub struct SyncStepHandle;
+
+impl StepHandle for SyncStepHandle {
+    fn wait(self: Box<Self>) -> Result<()> {
+        Ok(())
+    }
+}
+
 /// Core hardware abstraction implemented by CPU, Metal, and CUDA backends.
 pub trait ComputeBackend: Send + Sync {
     fn as_any(&self) -> &dyn std::any::Any;
@@ -78,6 +93,17 @@ pub trait ComputeBackend: Send + Sync {
 
     /// Flushes and synchronizes the current step and drains deferred buffer frees.
     fn end_step_and_sync(&self) -> Result<()>;
+
+    /// Returns true if the backend supports non-blocking `commit_step_async`.
+    fn supports_async_steps(&self) -> bool {
+        false
+    }
+
+    /// Commits the current step without blocking the host, returning a handle to wait on later.
+    fn commit_step_async(&self) -> Result<Box<dyn StepHandle>> {
+        self.end_step_and_sync()?;
+        Ok(Box::new(SyncStepHandle))
+    }
 
     // ---- Memory operations ----
     fn alloc(&self, shape: Shape, dtype: DType) -> Result<Tensor>;
@@ -323,6 +349,18 @@ pub trait ComputeBackend: Send + Sync {
     /// Writes `bytes` in place into an existing contiguous device tensor without reallocating.
     fn write_host_bytes(&self, dst: &mut Tensor, bytes: &[u8]) -> Result<()>;
 
+    /// Writes `bytes` in place without synchronizing unrelated in-flight async work.
+    /// Callers must ensure `dst` is not read by an earlier in-flight GPU step.
+    fn write_host_bytes_unsynced(&self, dst: &mut Tensor, bytes: &[u8]) -> Result<()> {
+        self.write_host_bytes(dst, bytes)
+    }
+
+    /// Copies tensor data to host without forcing synchronization on unrelated async steps.
+    /// Callers must wait on the owning `StepHandle` before invoking this.
+    fn copy_to_host_unsynced(&self, tensor: &Tensor) -> Result<Vec<u8>> {
+        self.copy_to_host(tensor)
+    }
+
     /// Zeroes `tensor` storage in place on device.
     fn zero_fill(&self, tensor: &mut Tensor) -> Result<()>;
 
@@ -371,4 +409,195 @@ pub trait ComputeBackend: Send + Sync {
         false
     }
     fn clear_captured_graphs(&self) {}
+
+    // ---- GPU-Resident MLA, MoE & Hybrid Linear/SSM Extensions ----
+
+    /// Batched per-head projection: `a [T, H, D_in] @ w [H, D_out, D_in]^T -> out [T, H, D_out]`.
+    fn batched_head_matmul(&self, a: &Tensor, w: &Tensor, out: &mut Tensor) -> Result<()>;
+
+    /// Packs `c_kv_norm [T, R]` and `k_pe [T, D_rope]` into `latent_cache [num_blocks, 1, block_size, R + D_rope]`.
+    fn mla_cache_latent(
+        &self,
+        c_kv_norm: &Tensor,
+        k_pe: &Tensor,
+        latent_cache: &mut Tensor,
+        slot_mapping: &Tensor,
+        kv_scale: Option<f32>,
+    ) -> Result<()>;
+
+    /// Absorbed Multi-Head Latent Attention directly over paged `latent_cache`.
+    /// When `is_prefill == true`, `seq_meta_a` is `query_start_loc` and `seq_meta_b` is `Some(seq_lens)`.
+    /// When `is_prefill == false`, `seq_meta_a` is `context_lens` and `seq_meta_b` is `None`.
+    #[allow(clippy::too_many_arguments)]
+    fn mla_paged_attention(
+        &self,
+        q_absorbed: &Tensor,
+        q_pe: &Tensor,
+        latent_cache: &Tensor,
+        block_tables: &Tensor,
+        seq_meta_a: &Tensor,
+        seq_meta_b: Option<&Tensor>,
+        scale: f32,
+        is_prefill: bool,
+        kv_scale: Option<f32>,
+        out_lat: &mut Tensor,
+    ) -> Result<()>;
+
+    /// Top-K MoE routing on device: `logits [T, E]` -> `out_expert_ids [T, top_k]` (U32), `out_weights [T, top_k]` (F32).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_topk_route(
+        &self,
+        logits: &Tensor,
+        correction_bias: Option<&Tensor>,
+        top_k: usize,
+        is_sigmoid: bool,
+        norm_topk_prob: bool,
+        scaling_factor: f32,
+        out_expert_ids: &mut Tensor,
+        out_weights: &mut Tensor,
+    ) -> Result<()>;
+
+    /// Grouped MoE GEMM over stacked `[E_local, N, K]` weights -> `out [T * top_k, N]`.
+    fn moe_grouped_gemm(
+        &self,
+        x: &Tensor,
+        w_experts: &Tensor,
+        expert_ids: &Tensor,
+        ep_start: usize,
+        is_first_stage: bool,
+        out: &mut Tensor,
+    ) -> Result<()>;
+
+    /// Clamped SwiGLU for GPT-OSS MoE: `out = silu(min(g, limit)) * (clamp(u, -limit, limit) + 1.0)`.
+    fn silu_mul_clamped(&self, gate_up: &Tensor, limit: f32, out: &mut Tensor) -> Result<()>;
+
+    /// Weighted reduction across top-k expert outputs: `expert_outs [T * top_k, H]` -> `out [T, H]`.
+    fn moe_weighted_reduce(
+        &self,
+        expert_outs: &Tensor,
+        weights: &Tensor,
+        expert_ids: &Tensor,
+        ep_start: usize,
+        ep_end: usize,
+        out: &mut Tensor,
+    ) -> Result<()>;
+
+    /// Computes `dst[t, h] += sigmoid(gate_logits[t, 0]) * src[t, h]`.
+    fn sigmoid_gate_add(&self, src: &Tensor, gate_logits: &Tensor, dst: &mut Tensor) -> Result<()>;
+
+    /// GPU/device-resident Mamba-2 SSD step across a contiguous sequence token range `proj [S, ...]`.
+    #[allow(clippy::too_many_arguments)]
+    fn mamba2_ssd_step(
+        &self,
+        proj: &Tensor,
+        conv_w: &Tensor,
+        a_log: &Tensor,
+        d_skip: &Tensor,
+        dt_bias: &Tensor,
+        norm_w: &Tensor,
+        conv_state: &mut Tensor,
+        ssm_state: &mut Tensor,
+        num_heads: usize,
+        head_dim: usize,
+        d_state: usize,
+        d_conv: usize,
+        n_groups: usize,
+        out: &mut Tensor,
+    ) -> Result<()>;
+
+    /// GPU/device-resident Gated DeltaNet step across a contiguous sequence token range.
+    #[allow(clippy::too_many_arguments)]
+    fn gated_deltanet_step(
+        &self,
+        qkv: &Tensor,
+        z: &Tensor,
+        a: &Tensor,
+        b_in: &Tensor,
+        conv_w: &Tensor,
+        a_log: &Tensor,
+        dt_bias: &Tensor,
+        norm_w: &Tensor,
+        conv_state: &mut Tensor,
+        s_state: &mut Tensor,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        k_head_dim: usize,
+        v_head_dim: usize,
+        conv_kernel_size: usize,
+        out: &mut Tensor,
+    ) -> Result<()>;
+
+    /// GPU/device-resident Lightning Linear Attention step across a contiguous sequence token range.
+    #[allow(clippy::too_many_arguments)]
+    fn lightning_linear_attn_step(
+        &self,
+        qkvg: &Tensor,
+        slopes: &Tensor,
+        norm_w: &Tensor,
+        s_state: &mut Tensor,
+        num_heads: usize,
+        head_dim: usize,
+        out: &mut Tensor,
+    ) -> Result<()>;
+
+    // ---- GPU-side sampling operations ----
+    /// Applies per-sequence repetition, frequency, and presence penalties in-place on `logits [B, V]`.
+    /// `history_tokens` `[B, H]` U32 and `history_counts` `[B, H]` U32 hold deduplicated per-sequence
+    /// token IDs and their occurrence counts (unused slots have `count == 0` or `tok >= V`).
+    /// `rep_penalties`, `freq_penalties`, and `pres_penalties` are `[B]` F32.
+    fn apply_sampling_penalties(
+        &self,
+        logits: &mut Tensor,
+        history_tokens: &Tensor,
+        history_counts: &Tensor,
+        rep_penalties: &Tensor,
+        freq_penalties: &Tensor,
+        pres_penalties: &Tensor,
+    ) -> Result<()>;
+
+    /// Masks disallowed token logits in-place to `-inf` using `bitmask [B, ceil(V / 32)]` U32.
+    fn apply_token_bitmask(&self, logits: &mut Tensor, bitmask: &Tensor) -> Result<()>;
+
+    /// Samples one token ID per row from `logits [B, V]` into `out_tokens [B]` U32 on device.
+    /// `temperatures` `[B]` F32 (`<= 0` greedy), `top_ks` `[B]` U32 (`0` off),
+    /// `top_ps` `[B]` F32 (`>= 1` or `<= 0` off), `min_ps` `[B]` F32 (`<= 0` off),
+    /// `seeds` `[B]` U64.
+    #[allow(clippy::too_many_arguments)]
+    fn sample_logits(
+        &self,
+        logits: &Tensor,
+        temperatures: &Tensor,
+        top_ks: &Tensor,
+        top_ps: &Tensor,
+        min_ps: &Tensor,
+        seeds: &Tensor,
+        out_tokens: &mut Tensor,
+    ) -> Result<()>;
+
+    // ---- Tree speculative attention & KV slot compaction ----
+    /// Tree-masked PagedAttention for speculative verification (`q [N, H_q, D]`, `tree_mask [N, mask_words]` U32).
+    #[allow(clippy::too_many_arguments)]
+    fn paged_attention_tree(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        block_tables: &Tensor,
+        prefix_len: usize,
+        tree_mask: &Tensor,
+        scale: f32,
+        sliding_window: Option<usize>,
+        logit_softcap: Option<f32>,
+        kv_scale: Option<(f32, f32)>,
+        out: &mut Tensor,
+    ) -> Result<()>;
+
+    /// Compacts KV cache slots across all layers (`src_slots[i]` -> `dst_slots[i]`).
+    fn compact_kv_slots(
+        &self,
+        k_caches: &mut [Tensor],
+        v_caches: &mut [Tensor],
+        src_slots: &[i32],
+        dst_slots: &[i32],
+    ) -> Result<()>;
 }

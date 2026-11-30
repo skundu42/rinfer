@@ -991,3 +991,756 @@ pub fn argmax_rows(logits: &Tensor, out_ids: &mut Tensor) -> Result<()> {
     });
     Ok(())
 }
+
+/// `a [T, H, D_in]`, `w [H, D_out, D_in]` -> `out [T, H, D_out]`
+pub fn batched_head_matmul(a: &Tensor, w: &Tensor, out: &mut Tensor) -> Result<()> {
+    let t = a.shape.dim(0)?;
+    let h = a.shape.dim(1)?;
+    let d_in = a.shape.dim(2)?;
+    let d_out = w.shape.dim(1)?;
+    if w.shape.as_slice() != [h, d_out, d_in] || out.shape.as_slice() != [t, h, d_out] {
+        return Err(RinferError::ShapeMismatch(
+            "batched_head_matmul shape mismatch".into(),
+        ));
+    }
+    if t == 0 {
+        return Ok(());
+    }
+    let ab = cpu_bytes(a)?;
+    let wb = cpu_bytes(w)?;
+    let adt = a.dtype;
+    let wdt = w.dtype;
+    let odt = out.dtype;
+    let ob = cpu_bytes_mut(out)?;
+    let row_b = d_out * odt.size_bytes();
+
+    ob.par_chunks_mut(row_b).enumerate().for_each(|(th, dst)| {
+        let ti = th / h;
+        let hi = th % h;
+        let a_base = (ti * h + hi) * d_in;
+        let w_head = hi * d_out * d_in;
+        for o in 0..d_out {
+            let w_base = w_head + o * d_in;
+            let mut acc = 0.0f32;
+            for i in 0..d_in {
+                acc += read_f32_elem(ab, a_base + i, adt) * read_f32_elem(wb, w_base + i, wdt);
+            }
+            write_f32_elem(dst, o, odt, acc);
+        }
+    });
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn moe_topk_route(
+    logits: &Tensor,
+    correction_bias: Option<&Tensor>,
+    top_k: usize,
+    is_sigmoid: bool,
+    norm_topk_prob: bool,
+    scaling_factor: f32,
+    out_expert_ids: &mut Tensor,
+    out_weights: &mut Tensor,
+) -> Result<()> {
+    let t = logits.shape.dim(0)?;
+    let ne = logits.shape.dim(1)?;
+    let lb = cpu_bytes(logits)?;
+    let ldt = logits.dtype;
+    let cb = match correction_bias {
+        Some(c) => Some((cpu_bytes(c)?, c.dtype)),
+        None => None,
+    };
+    let mut ids = vec![0u32; t * top_k];
+    let mut wts = vec![0.0f32; t * top_k];
+    for ti in 0..t {
+        let mut scores = Vec::with_capacity(ne);
+        if is_sigmoid {
+            for e in 0..ne {
+                let v = read_f32_elem(lb, ti * ne + e, ldt);
+                scores.push(1.0 / (1.0 + (-v).exp()));
+            }
+        } else {
+            let mut max_v = f32::NEG_INFINITY;
+            for e in 0..ne {
+                let v = read_f32_elem(lb, ti * ne + e, ldt);
+                if v > max_v {
+                    max_v = v;
+                }
+                scores.push(v);
+            }
+            let mut sum_e = 0.0f32;
+            for s in &mut scores {
+                *s = (*s - max_v).exp();
+                sum_e += *s;
+            }
+            let inv = 1.0 / sum_e.max(1e-12);
+            for s in &mut scores {
+                *s *= inv;
+            }
+        }
+        let mut ranked: Vec<(usize, f32, f32)> = (0..ne)
+            .map(|e| {
+                let corr = cb.map_or(0.0, |(b, dt)| read_f32_elem(b, e, dt));
+                (e, scores[e] + corr, scores[e])
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        ranked.truncate(top_k);
+        let w_sum: f32 = ranked.iter().map(|r| r.2).sum::<f32>().max(1e-12);
+        for (ki, (e, _, rw)) in ranked.into_iter().enumerate() {
+            ids[ti * top_k + ki] = e as u32;
+            wts[ti * top_k + ki] = (if norm_topk_prob { rw / w_sum } else { rw }) * scaling_factor;
+        }
+    }
+    cpu_bytes_mut(out_expert_ids)?.copy_from_slice(bytemuck::cast_slice(&ids));
+    cpu_bytes_mut(out_weights)?.copy_from_slice(bytemuck::cast_slice(&wts));
+    Ok(())
+}
+
+pub fn moe_grouped_gemm(
+    x: &Tensor,
+    w_experts: &Tensor,
+    expert_ids: &Tensor,
+    ep_start: usize,
+    is_first_stage: bool,
+    out: &mut Tensor,
+) -> Result<()> {
+    let t = expert_ids.shape.dim(0)?;
+    let top_k = expert_ids.shape.dim(1)?;
+    let e_local = w_experts.shape.dim(0)?;
+    let n = w_experts.shape.dim(1)?;
+    let k = w_experts.shape.dim(2)?;
+    let xb = cpu_bytes(x)?;
+    let wb = cpu_bytes(w_experts)?;
+    let eb = cpu_bytes(expert_ids)?;
+    let e_u32: &[u32] = bytemuck::cast_slice(eb);
+    let xdt = x.dtype;
+    let wdt = w_experts.dtype;
+    let odt = out.dtype;
+    let ob = cpu_bytes_mut(out)?;
+    let row_b = n * odt.size_bytes();
+
+    ob.par_chunks_mut(row_b).enumerate().for_each(|(slot, dst)| {
+        let eid = e_u32[slot] as usize;
+        if eid < ep_start || eid >= ep_start + e_local {
+            for ni in 0..n {
+                write_f32_elem(dst, ni, odt, 0.0);
+            }
+            return;
+        }
+        let local_e = eid - ep_start;
+        let x_row = if is_first_stage { slot / top_k } else { slot };
+        let x_base = x_row * k;
+        let w_ebase = local_e * n * k;
+        for ni in 0..n {
+            let w_base = w_ebase + ni * k;
+            let mut acc = 0.0f32;
+            for ki in 0..k {
+                acc += read_f32_elem(xb, x_base + ki, xdt) * read_f32_elem(wb, w_base + ki, wdt);
+            }
+            write_f32_elem(dst, ni, odt, acc);
+        }
+    });
+    let _ = t;
+    Ok(())
+}
+
+pub fn silu_mul_clamped(gate_up: &Tensor, limit: f32, out: &mut Tensor) -> Result<()> {
+    let rows = gate_up.shape.dim(0)?;
+    let inter = out.shape.dim(1)?;
+    let gb = cpu_bytes(gate_up)?;
+    let dt = gate_up.dtype;
+    let odt = out.dtype;
+    let ob = cpu_bytes_mut(out)?;
+    let row_b = inter * odt.size_bytes();
+    ob.par_chunks_mut(row_b).enumerate().for_each(|(r, dst)| {
+        let base = r * 2 * inter;
+        for i in 0..inter {
+            let gv = read_f32_elem(gb, base + i, dt).min(limit);
+            let uv = read_f32_elem(gb, base + inter + i, dt).clamp(-limit, limit);
+            let sg = gv / (1.0 + (-gv).exp());
+            write_f32_elem(dst, i, odt, sg * (uv + 1.0));
+        }
+    });
+    let _ = rows;
+    Ok(())
+}
+
+pub fn moe_weighted_reduce(
+    expert_outs: &Tensor,
+    weights: &Tensor,
+    expert_ids: &Tensor,
+    ep_start: usize,
+    ep_end: usize,
+    out: &mut Tensor,
+) -> Result<()> {
+    let t = weights.shape.dim(0)?;
+    let top_k = weights.shape.dim(1)?;
+    let h = out.shape.dim(1)?;
+    let sb = cpu_bytes(expert_outs)?;
+    let wb = cpu_bytes(weights)?;
+    let eb = cpu_bytes(expert_ids)?;
+    let w_f32: &[f32] = bytemuck::cast_slice(wb);
+    let e_u32: &[u32] = bytemuck::cast_slice(eb);
+    let sdt = expert_outs.dtype;
+    let odt = out.dtype;
+    let ob = cpu_bytes_mut(out)?;
+    let row_b = h * odt.size_bytes();
+    ob.par_chunks_mut(row_b).enumerate().for_each(|(ti, dst)| {
+        for hi in 0..h {
+            let mut acc = 0.0f32;
+            for ki in 0..top_k {
+                let slot = ti * top_k + ki;
+                let eid = e_u32[slot] as usize;
+                if eid >= ep_start && eid < ep_end {
+                    acc += w_f32[slot] * read_f32_elem(sb, slot * h + hi, sdt);
+                }
+            }
+            write_f32_elem(dst, hi, odt, acc);
+        }
+    });
+    let _ = t;
+    Ok(())
+}
+
+pub fn sigmoid_gate_add(src: &Tensor, gate_logits: &Tensor, dst: &mut Tensor) -> Result<()> {
+    let t = src.shape.dim(0)?;
+    let h = src.shape.dim(1)?;
+    let sb = cpu_bytes(src)?;
+    let gb = cpu_bytes(gate_logits)?;
+    let sdt = src.dtype;
+    let gdt = gate_logits.dtype;
+    let ddt = dst.dtype;
+    let db = cpu_bytes_mut(dst)?;
+    let row_b = h * ddt.size_bytes();
+    db.par_chunks_mut(row_b).enumerate().for_each(|(ti, row)| {
+        let gv = read_f32_elem(gb, ti, gdt);
+        let gw = 1.0f32 / (1.0 + (-gv).exp());
+        let base = ti * h;
+        for hi in 0..h {
+            let cur = read_f32_elem(row, hi, ddt);
+            let sv = read_f32_elem(sb, base + hi, sdt);
+            write_f32_elem(row, hi, ddt, cur + gw * sv);
+        }
+    });
+    let _ = t;
+    Ok(())
+}
+
+#[inline]
+fn softplus_f32(x: f32) -> f32 {
+    if x > 20.0 {
+        x
+    } else {
+        (1.0 + x.exp()).ln()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn mamba2_ssd_step(
+    proj: &Tensor,
+    conv_w: &Tensor,
+    a_log: &Tensor,
+    d_skip: &Tensor,
+    dt_bias: &Tensor,
+    norm_w: &Tensor,
+    conv_state: &mut Tensor,
+    ssm_state: &mut Tensor,
+    num_heads: usize,
+    head_dim: usize,
+    d_state: usize,
+    d_conv: usize,
+    n_groups: usize,
+    out: &mut Tensor,
+) -> Result<()> {
+    let s = proj.shape.dim(0)?;
+    let in_dim = proj.shape.dim(1)?;
+    let d_inner = num_heads * head_dim;
+    let d_bc = n_groups * d_state;
+    let conv_dim = d_inner + 2 * d_bc;
+    let hist = d_conv.saturating_sub(1);
+    let pdt = proj.dtype;
+    let odt = out.dtype;
+
+    let pb = cpu_bytes(proj)?;
+    let cw: Vec<f32> = {
+        let b = cpu_bytes(conv_w)?;
+        (0..conv_w.numel()).map(|i| read_f32_elem(b, i, conv_w.dtype)).collect()
+    };
+    let al: Vec<f32> = {
+        let b = cpu_bytes(a_log)?;
+        (0..a_log.numel()).map(|i| read_f32_elem(b, i, a_log.dtype)).collect()
+    };
+    let ds: Vec<f32> = {
+        let b = cpu_bytes(d_skip)?;
+        (0..d_skip.numel()).map(|i| read_f32_elem(b, i, d_skip.dtype)).collect()
+    };
+    let dtb: Vec<f32> = {
+        let b = cpu_bytes(dt_bias)?;
+        (0..dt_bias.numel()).map(|i| read_f32_elem(b, i, dt_bias.dtype)).collect()
+    };
+    let nw: Vec<f32> = {
+        let b = cpu_bytes(norm_w)?;
+        (0..norm_w.numel()).map(|i| read_f32_elem(b, i, norm_w.dtype)).collect()
+    };
+
+    let cs_f32: &mut [f32] = bytemuck::cast_slice_mut(cpu_bytes_mut(conv_state)?);
+    let sm_f32: &mut [f32] = bytemuck::cast_slice_mut(cpu_bytes_mut(ssm_state)?);
+    let ob = cpu_bytes_mut(out)?;
+
+    let mut conv_out = vec![0.0f32; conv_dim];
+    let mut y_buf = vec![0.0f32; d_inner];
+
+    for ti in 0..s {
+        let base = ti * in_dim;
+        for c in 0..conv_dim {
+            let xc = read_f32_elem(pb, base + d_inner + c, pdt);
+            let w_row = &cw[c * d_conv..(c + 1) * d_conv];
+            let s_row = &mut cs_f32[c * hist.max(1)..c * hist.max(1) + hist];
+            let mut acc = 0.0f32;
+            for k in 0..hist {
+                acc += s_row[k] * w_row[k];
+            }
+            acc += xc * w_row[hist];
+            conv_out[c] = acc / (1.0 + (-acc).exp());
+            if hist > 0 {
+                s_row.copy_within(1..hist, 0);
+                s_row[hist - 1] = xc;
+            }
+        }
+        let x_sl = &conv_out[0..d_inner];
+        let b_sl = &conv_out[d_inner..d_inner + d_bc];
+        let c_sl = &conv_out[d_inner + d_bc..];
+
+        y_buf.fill(0.0);
+        for h in 0..num_heads {
+            let grp = h * n_groups / num_heads.max(1);
+            let dt_raw = read_f32_elem(pb, base + d_inner + conv_dim + h, pdt);
+            let dt_val = softplus_f32(dt_raw + dtb[h]);
+            let da = (-al[h].exp() * dt_val).exp();
+            let b_vec = &b_sl[grp * d_state..(grp + 1) * d_state];
+            let c_vec = &c_sl[grp * d_state..(grp + 1) * d_state];
+            let st_mat = &mut sm_f32[h * head_dim * d_state..(h + 1) * head_dim * d_state];
+            for p in 0..head_dim {
+                let xp = x_sl[h * head_dim + p];
+                let row = &mut st_mat[p * d_state..(p + 1) * d_state];
+                let mut y_acc = ds[h] * xp;
+                for si in 0..d_state {
+                    let ns = da * row[si] + dt_val * b_vec[si] * xp;
+                    row[si] = ns;
+                    y_acc += ns * c_vec[si];
+                }
+                let zv = read_f32_elem(pb, base + h * head_dim + p, pdt);
+                let z_silu = zv / (1.0 + (-zv).exp());
+                y_buf[h * head_dim + p] = y_acc * z_silu;
+            }
+        }
+        let ss: f32 = y_buf.iter().map(|&v| v * v).sum();
+        let inv = 1.0f32 / (ss / (d_inner as f32) + 1e-6).sqrt();
+        for i in 0..d_inner {
+            write_f32_elem(ob, ti * d_inner + i, odt, y_buf[i] * inv * nw[i]);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gated_deltanet_step(
+    qkv: &Tensor,
+    z: &Tensor,
+    a: &Tensor,
+    b_in: &Tensor,
+    conv_w: &Tensor,
+    a_log: &Tensor,
+    dt_bias: &Tensor,
+    norm_w: &Tensor,
+    conv_state: &mut Tensor,
+    s_state: &mut Tensor,
+    num_k_heads: usize,
+    num_v_heads: usize,
+    k_head_dim: usize,
+    v_head_dim: usize,
+    conv_kernel_size: usize,
+    out: &mut Tensor,
+) -> Result<()> {
+    let s = qkv.shape.dim(0)?;
+    let key_dim = num_k_heads * k_head_dim;
+    let val_dim = num_v_heads * v_head_dim;
+    let conv_dim = 2 * key_dim + val_dim;
+    let hist = conv_kernel_size.saturating_sub(1);
+
+    let qkv_b = cpu_bytes(qkv)?;
+    let z_b = cpu_bytes(z)?;
+    let a_b = cpu_bytes(a)?;
+    let bb = cpu_bytes(b_in)?;
+    let qdt = qkv.dtype;
+    let zdt = z.dtype;
+    let adt = a.dtype;
+    let bdt = b_in.dtype;
+    let odt = out.dtype;
+
+    let cw: Vec<f32> = {
+        let b = cpu_bytes(conv_w)?;
+        (0..conv_w.numel()).map(|i| read_f32_elem(b, i, conv_w.dtype)).collect()
+    };
+    let al: Vec<f32> = {
+        let b = cpu_bytes(a_log)?;
+        (0..a_log.numel()).map(|i| read_f32_elem(b, i, a_log.dtype)).collect()
+    };
+    let dtb: Vec<f32> = {
+        let b = cpu_bytes(dt_bias)?;
+        (0..dt_bias.numel()).map(|i| read_f32_elem(b, i, dt_bias.dtype)).collect()
+    };
+    let nw: Vec<f32> = {
+        let b = cpu_bytes(norm_w)?;
+        (0..norm_w.numel()).map(|i| read_f32_elem(b, i, norm_w.dtype)).collect()
+    };
+
+    let cs_f32: &mut [f32] = bytemuck::cast_slice_mut(cpu_bytes_mut(conv_state)?);
+    let st_f32: &mut [f32] = bytemuck::cast_slice_mut(cpu_bytes_mut(s_state)?);
+    let ob = cpu_bytes_mut(out)?;
+
+    let mut conv_out = vec![0.0f32; conv_dim];
+    let mut q_h = vec![0.0f32; k_head_dim];
+    let mut k_h = vec![0.0f32; k_head_dim];
+    let mut o_h = vec![0.0f32; v_head_dim];
+    let mut pred = vec![0.0f32; v_head_dim];
+    let scale = 1.0f32 / (k_head_dim as f32).sqrt();
+
+    for ti in 0..s {
+        for c in 0..conv_dim {
+            let xc = read_f32_elem(qkv_b, ti * conv_dim + c, qdt);
+            let w_row = &cw[c * conv_kernel_size..(c + 1) * conv_kernel_size];
+            let s_row = &mut cs_f32[c * hist.max(1)..c * hist.max(1) + hist];
+            let mut acc = 0.0f32;
+            for k in 0..hist {
+                acc += s_row[k] * w_row[k];
+            }
+            acc += xc * w_row[hist];
+            conv_out[c] = acc / (1.0 + (-acc).exp());
+            if hist > 0 {
+                s_row.copy_within(1..hist, 0);
+                s_row[hist - 1] = xc;
+            }
+        }
+        let q_slice = &conv_out[0..key_dim];
+        let k_slice = &conv_out[key_dim..2 * key_dim];
+        let v_slice = &conv_out[2 * key_dim..];
+
+        for vh in 0..num_v_heads {
+            let kh = vh * num_k_heads / num_v_heads.max(1);
+            let mut q_ss = 1e-12f32;
+            let mut k_ss = 1e-12f32;
+            for d in 0..k_head_dim {
+                let qv = q_slice[kh * k_head_dim + d];
+                let kv = k_slice[kh * k_head_dim + d];
+                q_ss += qv * qv;
+                k_ss += kv * kv;
+                q_h[d] = qv;
+                k_h[d] = kv;
+            }
+            let q_inv = scale / q_ss.sqrt();
+            let k_inv = 1.0f32 / k_ss.sqrt();
+            for d in 0..k_head_dim {
+                q_h[d] *= q_inv;
+                k_h[d] *= k_inv;
+            }
+            let av = read_f32_elem(a_b, ti * num_v_heads + vh, adt);
+            let bv = read_f32_elem(bb, ti * num_v_heads + vh, bdt);
+            let g = (-al[vh].exp() * softplus_f32(av + dtb[vh])).exp();
+            let beta = 1.0 / (1.0 + (-bv).exp());
+
+            let s_mat = &mut st_f32[vh * k_head_dim * v_head_dim..(vh + 1) * k_head_dim * v_head_dim];
+            let v_head = &v_slice[vh * v_head_dim..(vh + 1) * v_head_dim];
+            for sv in s_mat.iter_mut() {
+                *sv *= g;
+            }
+            pred.fill(0.0);
+            for kd in 0..k_head_dim {
+                let kv = k_h[kd];
+                let row = &s_mat[kd * v_head_dim..(kd + 1) * v_head_dim];
+                for vd in 0..v_head_dim {
+                    pred[vd] += row[vd] * kv;
+                }
+            }
+            for kd in 0..k_head_dim {
+                let kv = k_h[kd] * beta;
+                let row = &mut s_mat[kd * v_head_dim..(kd + 1) * v_head_dim];
+                for vd in 0..v_head_dim {
+                    row[vd] += kv * (v_head[vd] - pred[vd]);
+                }
+            }
+            o_h.fill(0.0);
+            for kd in 0..k_head_dim {
+                let qv = q_h[kd];
+                let row = &s_mat[kd * v_head_dim..(kd + 1) * v_head_dim];
+                for vd in 0..v_head_dim {
+                    o_h[vd] += row[vd] * qv;
+                }
+            }
+            let o_ss: f32 = o_h.iter().map(|&v| v * v).sum();
+            let rms_inv = 1.0f32 / (o_ss / (v_head_dim as f32) + 1e-6).sqrt();
+            let dst_base = ti * val_dim + vh * v_head_dim;
+            for vd in 0..v_head_dim {
+                let zv = read_f32_elem(z_b, dst_base + vd, zdt);
+                let z_silu = zv / (1.0 + (-zv).exp());
+                let gated = (o_h[vd] * rms_inv * nw[vd]) * z_silu;
+                write_f32_elem(ob, dst_base + vd, odt, gated);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn lightning_linear_attn_step(
+    qkvg: &Tensor,
+    slopes: &Tensor,
+    norm_w: &Tensor,
+    s_state: &mut Tensor,
+    num_heads: usize,
+    head_dim: usize,
+    out: &mut Tensor,
+) -> Result<()> {
+    let s = qkvg.shape.dim(0)?;
+    let dim = num_heads * head_dim;
+    let qb = cpu_bytes(qkvg)?;
+    let qdt = qkvg.dtype;
+    let odt = out.dtype;
+    let sl: Vec<f32> = {
+        let b = cpu_bytes(slopes)?;
+        (0..slopes.numel()).map(|i| read_f32_elem(b, i, slopes.dtype)).collect()
+    };
+    let nw: Vec<f32> = {
+        let b = cpu_bytes(norm_w)?;
+        (0..norm_w.numel()).map(|i| read_f32_elem(b, i, norm_w.dtype)).collect()
+    };
+    let st_f32: &mut [f32] = bytemuck::cast_slice_mut(cpu_bytes_mut(s_state)?);
+    let ob = cpu_bytes_mut(out)?;
+    let mut o_h = vec![0.0f32; head_dim];
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+    for ti in 0..s {
+        let base = ti * 4 * dim;
+        for h in 0..num_heads {
+            let ho = h * head_dim;
+            let decay = (-sl[h]).exp();
+            let s_mat = &mut st_f32[h * head_dim * head_dim..(h + 1) * head_dim * head_dim];
+            for kd in 0..head_dim {
+                let kv = read_f32_elem(qb, base + dim + ho + kd, qdt);
+                let k_act = kv / (1.0 + (-kv).exp());
+                let row = &mut s_mat[kd * head_dim..(kd + 1) * head_dim];
+                for vd in 0..head_dim {
+                    let vv = read_f32_elem(qb, base + 2 * dim + ho + vd, qdt);
+                    row[vd] = decay * row[vd] + k_act * vv;
+                }
+            }
+            o_h.fill(0.0);
+            for kd in 0..head_dim {
+                let qv = read_f32_elem(qb, base + ho + kd, qdt);
+                let q_act = (qv / (1.0 + (-qv).exp())) * scale;
+                let row = &s_mat[kd * head_dim..(kd + 1) * head_dim];
+                for vd in 0..head_dim {
+                    o_h[vd] += row[vd] * q_act;
+                }
+            }
+            let ss: f32 = o_h.iter().map(|&v| v * v).sum();
+            let inv = 1.0f32 / (ss / (head_dim as f32) + 1e-6).sqrt();
+            for vd in 0..head_dim {
+                let gv = read_f32_elem(qb, base + 3 * dim + ho + vd, qdt);
+                let g_sig = 1.0 / (1.0 + (-gv).exp());
+                write_f32_elem(ob, ti * dim + ho + vd, odt, o_h[vd] * inv * nw[vd] * g_sig);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn splitmix64_f32(mut x: u64) -> f32 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    ((x >> 40) as u32 as f32) * (1.0f32 / 16_777_216.0f32)
+}
+
+pub fn apply_sampling_penalties(
+    logits: &mut Tensor,
+    history_tokens: &Tensor,
+    history_counts: &Tensor,
+    rep_penalties: &Tensor,
+    freq_penalties: &Tensor,
+    pres_penalties: &Tensor,
+) -> Result<()> {
+    let b = logits.shape.dim(0)?;
+    let v = logits.shape.dim(1)?;
+    let h = history_tokens.shape.dim(1)?;
+    let ldt = logits.dtype;
+    let ht_u32: &[u32] = bytemuck::cast_slice(cpu_bytes(history_tokens)?);
+    let hc_u32: &[u32] = bytemuck::cast_slice(cpu_bytes(history_counts)?);
+    let reps: &[f32] = bytemuck::cast_slice(cpu_bytes(rep_penalties)?);
+    let freqs: &[f32] = bytemuck::cast_slice(cpu_bytes(freq_penalties)?);
+    let press: &[f32] = bytemuck::cast_slice(cpu_bytes(pres_penalties)?);
+    let lb = cpu_bytes_mut(logits)?;
+    let row_bytes = v * ldt.size_bytes();
+
+    lb.par_chunks_mut(row_bytes).enumerate().for_each(|(bi, row)| {
+        if bi >= b {
+            return;
+        }
+        let rep = reps[bi];
+        let freq = freqs[bi];
+        let pres = press[bi];
+        let apply_rep = (rep - 1.0).abs() >= 1e-6;
+        if !apply_rep && freq == 0.0 && pres == 0.0 {
+            return;
+        }
+        let base = bi * h;
+        for hi in 0..h {
+            let cnt = hc_u32[base + hi];
+            if cnt == 0 {
+                continue;
+            }
+            let tid = ht_u32[base + hi] as usize;
+            if tid >= v {
+                continue;
+            }
+            let mut val = read_f32_elem(row, tid, ldt);
+            if apply_rep {
+                if val > 0.0 {
+                    val /= rep;
+                } else {
+                    val *= rep;
+                }
+            }
+            val -= freq * (cnt as f32) + pres;
+            write_f32_elem(row, tid, ldt, val);
+        }
+    });
+    Ok(())
+}
+
+pub fn apply_token_bitmask(logits: &mut Tensor, bitmask: &Tensor) -> Result<()> {
+    let b = logits.shape.dim(0)?;
+    let v = logits.shape.dim(1)?;
+    let mask_words = bitmask.shape.dim(1)?;
+    let ldt = logits.dtype;
+    let mask_u32: &[u32] = bytemuck::cast_slice(cpu_bytes(bitmask)?);
+    let lb = cpu_bytes_mut(logits)?;
+    let row_bytes = v * ldt.size_bytes();
+
+    lb.par_chunks_mut(row_bytes).enumerate().for_each(|(bi, row)| {
+        if bi >= b {
+            return;
+        }
+        let mrow = &mask_u32[bi * mask_words..(bi + 1) * mask_words];
+        for vi in 0..v {
+            let word = mrow[vi >> 5];
+            if ((word >> (vi & 31)) & 1) == 0 {
+                write_f32_elem(row, vi, ldt, f32::NEG_INFINITY);
+            }
+        }
+    });
+    Ok(())
+}
+
+pub fn sample_logits(
+    logits: &Tensor,
+    temperatures: &Tensor,
+    top_ks: &Tensor,
+    top_ps: &Tensor,
+    min_ps: &Tensor,
+    seeds: &Tensor,
+    out_tokens: &mut Tensor,
+) -> Result<()> {
+    let b = logits.shape.dim(0)?;
+    let v = logits.shape.dim(1)?;
+    let ldt = logits.dtype;
+    let lb = cpu_bytes(logits)?;
+    let temps: &[f32] = bytemuck::cast_slice(cpu_bytes(temperatures)?);
+    let top_k_slice: &[u32] = bytemuck::cast_slice(cpu_bytes(top_ks)?);
+    let top_p_slice: &[f32] = bytemuck::cast_slice(cpu_bytes(top_ps)?);
+    let min_p_slice: &[f32] = bytemuck::cast_slice(cpu_bytes(min_ps)?);
+    let seed_slice: &[u64] = bytemuck::cast_slice(cpu_bytes(seeds)?);
+    let out_u32: &mut [u32] = bytemuck::cast_slice_mut(cpu_bytes_mut(out_tokens)?);
+    let row_bytes = v * ldt.size_bytes();
+
+    out_u32[..b].par_iter_mut().enumerate().for_each(|(bi, dst)| {
+        let row = &lb[bi * row_bytes..(bi + 1) * row_bytes];
+        let temp = temps[bi];
+        if temp <= 0.0 {
+            let mut best_id = 0u32;
+            let mut best_val = f32::NEG_INFINITY;
+            for vi in 0..v {
+                let val = read_f32_elem(row, vi, ldt);
+                if val > best_val {
+                    best_val = val;
+                    best_id = vi as u32;
+                }
+            }
+            *dst = best_id;
+            return;
+        }
+        let inv_temp = 1.0f32 / temp.max(1e-5);
+        let mut work: Vec<(u32, f32)> = (0..v)
+            .map(|vi| (vi as u32, read_f32_elem(row, vi, ldt) * inv_temp))
+            .collect();
+        let top_k = top_k_slice[bi] as usize;
+        if top_k > 0 && top_k < work.len() {
+            work.select_nth_unstable_by(top_k, |a, b| {
+                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            work.truncate(top_k);
+        }
+        work.sort_unstable_by(|a, b| {
+            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let max_logit = work[0].1;
+        if !max_logit.is_finite() {
+            *dst = work[0].0;
+            return;
+        }
+        let mut probs: Vec<(u32, f32)> = work
+            .into_iter()
+            .map(|(id, l)| (id, (l - max_logit).exp()))
+            .collect();
+        let sum: f32 = probs.iter().map(|(_, p)| *p).sum();
+        if sum <= 0.0 || !sum.is_finite() {
+            *dst = probs[0].0;
+            return;
+        }
+        for (_, p) in &mut probs {
+            *p /= sum;
+        }
+        let min_p = min_p_slice[bi];
+        if min_p > 0.0 {
+            let thresh = probs[0].1 * min_p;
+            let keep = probs.iter().take_while(|(_, p)| *p >= thresh).count().max(1);
+            probs.truncate(keep);
+        }
+        let top_p = top_p_slice[bi];
+        if top_p > 0.0 && top_p < 1.0 {
+            let mut cum = 0.0f32;
+            let mut keep = 0usize;
+            for (_, p) in &probs {
+                cum += *p;
+                keep += 1;
+                if cum >= top_p {
+                    break;
+                }
+            }
+            probs.truncate(keep.max(1));
+        }
+        let kept_sum: f32 = probs.iter().map(|(_, p)| *p).sum();
+        let mut r = splitmix64_f32(seed_slice[bi]) * kept_sum;
+        let mut picked = probs[0].0;
+        for &(id, p) in &probs {
+            if r <= p {
+                picked = id;
+                break;
+            }
+            r -= p;
+        }
+        *dst = picked;
+    });
+    Ok(())
+}

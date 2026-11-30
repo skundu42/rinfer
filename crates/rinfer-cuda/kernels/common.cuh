@@ -140,4 +140,18 @@ __device__ __forceinline__ float warp_reduce_sum(float val) {
 __device__ __forceinline__ float warp_broadcast(float val, int src_lane) {
     return __shfl_sync(0xFFFFFFFFu, val, src_lane);
 }
+
+__device__ __forceinline__ float warp_allreduce_sum(float val) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val += __shfl_xor_sync(0xFFFFFFFFu, val, offset);
+    }
+    return val;
+}
+
+__device__ __forceinline__ float warp_allreduce_max(float val) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val = fmaxf(val, __shfl_xor_sync(0xFFFFFFFFu, val, offset));
+    }
+    return val;
+}
 #endif // RINFER_COMMON_CUH

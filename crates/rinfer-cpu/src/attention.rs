@@ -101,22 +101,33 @@ pub fn copy_blocks(
     if block_pairs.is_empty() {
         return Ok(());
     }
+    let max_blk = block_pairs
+        .iter()
+        .flat_map(|&(s, d)| [s, d])
+        .max()
+        .unwrap_or(0) as usize;
     for (kc, vc) in k_caches.iter_mut().zip(v_caches.iter_mut()) {
-        let num_blocks = kc.shape.dim(0)?;
-        let block_elems = kc.numel() / num_blocks;
-        let kb_size = block_elems * kc.dtype.size_bytes();
-        let vb_size = block_elems * vc.dtype.size_bytes();
-        let k_bytes = cpu_bytes_mut(kc)?;
-        for &(src, dst) in block_pairs {
-            let s = src as usize * kb_size;
-            let d = dst as usize * kb_size;
-            k_bytes.copy_within(s..s + kb_size, d);
+        let k_blocks = kc.shape.dim(0)?;
+        if k_blocks > max_blk {
+            let block_elems = kc.numel() / k_blocks;
+            let kb_size = block_elems * kc.dtype.size_bytes();
+            let k_bytes = cpu_bytes_mut(kc)?;
+            for &(src, dst) in block_pairs {
+                let s = src as usize * kb_size;
+                let d = dst as usize * kb_size;
+                k_bytes.copy_within(s..s + kb_size, d);
+            }
         }
-        let v_bytes = cpu_bytes_mut(vc)?;
-        for &(src, dst) in block_pairs {
-            let s = src as usize * vb_size;
-            let d = dst as usize * vb_size;
-            v_bytes.copy_within(s..s + vb_size, d);
+        let v_blocks = vc.shape.dim(0)?;
+        if v_blocks > max_blk {
+            let v_elems = vc.numel() / v_blocks;
+            let vb_size = v_elems * vc.dtype.size_bytes();
+            let v_bytes = cpu_bytes_mut(vc)?;
+            for &(src, dst) in block_pairs {
+                let s = src as usize * vb_size;
+                let d = dst as usize * vb_size;
+                v_bytes.copy_within(s..s + vb_size, d);
+            }
         }
     }
     Ok(())
@@ -440,5 +451,340 @@ pub fn full_attention(
             }
         });
     let _ = (b, read_id);
+    Ok(())
+}
+
+/// Packs `c_kv_norm [T, R]` + `k_pe [T, D_rope]` into `latent_cache [num_blocks, 1, block_size, R + D_rope]`.
+pub fn mla_cache_latent(
+    c_kv_norm: &Tensor,
+    k_pe: &Tensor,
+    latent_cache: &mut Tensor,
+    slot_mapping: &Tensor,
+    kv_scale: Option<f32>,
+) -> Result<()> {
+    let total_tokens = c_kv_norm.shape.dim(0)?;
+    let r = c_kv_norm.shape.dim(1)?;
+    let d_rope = k_pe.shape.dim(1)?;
+    let lat_dim = r + d_rope;
+    if total_tokens == 0 {
+        return Ok(());
+    }
+    let block_size = latent_cache.shape.dim(2)?;
+    let inv_scale = 1.0f32 / kv_scale.unwrap_or(1.0);
+    let c_b = cpu_bytes(c_kv_norm)?;
+    let p_b = cpu_bytes(k_pe)?;
+    let slots = read_i32_slice(slot_mapping)?;
+    let c_dt = c_kv_norm.dtype;
+    let p_dt = k_pe.dtype;
+    let lc_dt = latent_cache.dtype;
+    let lc_b = cpu_bytes_mut(latent_cache)?;
+
+    for ti in 0..total_tokens {
+        let slot = slots[ti];
+        if slot < 0 {
+            continue;
+        }
+        let blk = (slot as usize) / block_size;
+        let off = (slot as usize) % block_size;
+        let dst = (blk * block_size + off) * lat_dim;
+        for d in 0..r {
+            let v = read_f32_elem(c_b, ti * r + d, c_dt) * inv_scale;
+            write_f32_elem(lc_b, dst + d, lc_dt, v);
+        }
+        for d in 0..d_rope {
+            let v = read_f32_elem(p_b, ti * d_rope + d, p_dt) * inv_scale;
+            write_f32_elem(lc_b, dst + r + d, lc_dt, v);
+        }
+    }
+    Ok(())
+}
+
+/// Absorbed Multi-Head Latent Attention directly over `latent_cache [num_blocks, 1, block_size, R + D_rope]`.
+#[allow(clippy::too_many_arguments)]
+pub fn mla_paged_attention(
+    q_absorbed: &Tensor,
+    q_pe: &Tensor,
+    latent_cache: &Tensor,
+    block_tables: &Tensor,
+    seq_meta_a: &Tensor,
+    seq_meta_b: Option<&Tensor>,
+    scale: f32,
+    is_prefill: bool,
+    kv_scale: Option<f32>,
+    out_lat: &mut Tensor,
+) -> Result<()> {
+    let total_q = q_absorbed.shape.dim(0)?;
+    let num_heads = q_absorbed.shape.dim(1)?;
+    let r = q_absorbed.shape.dim(2)?;
+    let d_rope = q_pe.shape.dim(2)?;
+    let lat_dim = r + d_rope;
+    let block_size = latent_cache.shape.dim(2)?;
+    let max_num_blocks = block_tables.shape.dim(1)?;
+    if total_q == 0 {
+        return Ok(());
+    }
+
+    let qa_b = cpu_bytes(q_absorbed)?;
+    let qp_b = cpu_bytes(q_pe)?;
+    let lc_b = cpu_bytes(latent_cache)?;
+    let bt = read_i32_slice(block_tables)?;
+    let meta_a = read_i32_slice(seq_meta_a)?;
+    let meta_b = match seq_meta_b {
+        Some(t) => Some(read_i32_slice(t)?),
+        None => None,
+    };
+
+    let qa_dt = q_absorbed.dtype;
+    let qp_dt = q_pe.dtype;
+    let lc_dt = latent_cache.dtype;
+    let out_dt = out_lat.dtype;
+    let k_scale = kv_scale.unwrap_or(1.0);
+
+    let mut tok_seq_end = vec![(0usize, 0usize); total_q];
+    if is_prefill {
+        let s_lens = meta_b.as_ref().ok_or_else(|| {
+            RinferError::InvalidArgument("mla_paged_attention prefill requires seq_lens".into())
+        })?;
+        let num_seqs = s_lens.len();
+        for seq in 0..num_seqs {
+            let q0 = meta_a[seq] as usize;
+            let q1 = meta_a[seq + 1] as usize;
+            let q_len = q1 - q0;
+            let total_ctx = s_lens[seq] as usize;
+            let prefix_len = total_ctx.saturating_sub(q_len);
+            for off in 0..q_len {
+                tok_seq_end[q0 + off] = (seq, prefix_len + off + 1);
+            }
+        }
+    } else {
+        for seq in 0..total_q {
+            tok_seq_end[seq] = (seq, meta_a[seq].max(0) as usize);
+        }
+    }
+
+    let head_out_bytes = r * out_dt.size_bytes();
+    let out_b = cpu_bytes_mut(out_lat)?;
+    out_b
+        .par_chunks_mut(head_out_bytes)
+        .enumerate()
+        .for_each(|(idx, dst)| {
+            let tok = idx / num_heads;
+            let h = idx % num_heads;
+            let (seq, kv_end) = tok_seq_end[tok];
+            let qa_base = (tok * num_heads + h) * r;
+            let qp_base = (tok * num_heads + h) * d_rope;
+            let seq_bt = &bt[seq * max_num_blocks..(seq + 1) * max_num_blocks];
+
+            let mut max_logit = f32::NEG_INFINITY;
+            let mut exp_sum = 0.0f32;
+            let mut acc = vec![0.0f32; r];
+
+            for kv_pos in 0..kv_end {
+                let phys_blk = seq_bt[kv_pos / block_size] as usize;
+                let blk_off = kv_pos % block_size;
+                let lc_base = (phys_blk * block_size + blk_off) * lat_dim;
+
+                let mut dot = 0.0f32;
+                for d in 0..r {
+                    dot += read_f32_elem(qa_b, qa_base + d, qa_dt)
+                        * read_f32_elem(lc_b, lc_base + d, lc_dt);
+                }
+                for d in 0..d_rope {
+                    dot += read_f32_elem(qp_b, qp_base + d, qp_dt)
+                        * read_f32_elem(lc_b, lc_base + r + d, lc_dt);
+                }
+                let logit = dot * scale * k_scale;
+                let nm = max_logit.max(logit);
+                let resc = if max_logit.is_finite() {
+                    (max_logit - nm).exp()
+                } else {
+                    0.0
+                };
+                let p = (logit - nm).exp();
+                exp_sum = exp_sum * resc + p;
+                for d in 0..r {
+                    let lv = read_f32_elem(lc_b, lc_base + d, lc_dt) * k_scale;
+                    acc[d] = acc[d] * resc + p * lv;
+                }
+                max_logit = nm;
+            }
+            let inv = if exp_sum > 0.0 { 1.0 / exp_sum } else { 0.0 };
+            for d in 0..r {
+                write_f32_elem(dst, d, out_dt, acc[d] * inv);
+            }
+        });
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paged_attention_tree(
+    q: &Tensor,
+    k_cache: &Tensor,
+    v_cache: &Tensor,
+    block_tables: &Tensor,
+    prefix_len: usize,
+    tree_mask: &Tensor,
+    scale: f32,
+    sliding_window: Option<usize>,
+    logit_softcap: Option<f32>,
+    kv_scale: Option<(f32, f32)>,
+    out: &mut Tensor,
+) -> Result<()> {
+    let n_tree = q.shape.dim(0)?;
+    if n_tree == 0 {
+        return Ok(());
+    }
+    let num_q_heads = q.shape.dim(1)?;
+    let head_dim = q.shape.dim(2)?;
+    let num_kv_heads = k_cache.shape.dim(1)?;
+    let block_size = k_cache.shape.dim(2)?;
+    let gqa_ratio = num_q_heads / num_kv_heads;
+    let mask_words = tree_mask.shape.dim(1)?;
+
+    let q_bytes = cpu_bytes(q)?;
+    let kc_bytes = cpu_bytes(k_cache)?;
+    let vc_bytes = cpu_bytes(v_cache)?;
+    let bt = read_i32_slice(block_tables)?;
+    let mask_u32: &[u32] = bytemuck::cast_slice(cpu_bytes(tree_mask)?);
+
+    let q_dt = q.dtype;
+    let kc_dt = k_cache.dtype;
+    let vc_dt = v_cache.dtype;
+    let out_dt = out.dtype;
+    let (k_scale, v_scale) = kv_scale.unwrap_or((1.0, 1.0));
+    let out_bytes = cpu_bytes_mut(out)?;
+    let head_bytes = head_dim * out_dt.size_bytes();
+
+    let kv_start = sliding_window.map_or(0, |sw| prefix_len.saturating_sub(sw));
+    out_bytes
+        .par_chunks_mut(head_bytes)
+        .enumerate()
+        .for_each(|(idx, dst)| {
+            let qi = idx / num_q_heads;
+            let qh = idx % num_q_heads;
+            let kvh = qh / gqa_ratio;
+            let q_base = (qi * num_q_heads + qh) * head_dim;
+            let m_row = &mask_u32[qi * mask_words..(qi + 1) * mask_words];
+
+            let mut max_logit = f32::NEG_INFINITY;
+            let mut exp_sum = 0.0f32;
+            let mut acc = vec![0.0f32; head_dim];
+
+            let mut step_kv = |kv_pos: usize| {
+                let phys_block = bt[kv_pos / block_size] as usize;
+                let block_off = kv_pos % block_size;
+                let kv_base =
+                    ((phys_block * num_kv_heads + kvh) * block_size + block_off) * head_dim;
+                let mut dot = 0.0f32;
+                for d in 0..head_dim {
+                    dot += read_f32_elem(q_bytes, q_base + d, q_dt)
+                        * read_f32_elem(kc_bytes, kv_base + d, kc_dt);
+                }
+                let mut logit = dot * scale * k_scale;
+                if let Some(cap) = logit_softcap {
+                    if cap > 0.0 {
+                        logit = cap * (logit / cap).tanh();
+                    }
+                }
+                let nm = max_logit.max(logit);
+                let resc = if max_logit.is_finite() {
+                    (max_logit - nm).exp()
+                } else {
+                    0.0
+                };
+                let p = (logit - nm).exp();
+                exp_sum = exp_sum * resc + p;
+                for d in 0..head_dim {
+                    let vv = read_f32_elem(vc_bytes, kv_base + d, vc_dt) * v_scale;
+                    acc[d] = acc[d] * resc + p * vv;
+                }
+                max_logit = nm;
+            };
+
+            for p in kv_start..prefix_len {
+                step_kv(p);
+            }
+            for j in 0..n_tree {
+                if ((m_row[j >> 5] >> (j & 31)) & 1) != 0 {
+                    step_kv(prefix_len + j);
+                }
+            }
+
+            let inv = if exp_sum > 0.0 { 1.0 / exp_sum } else { 0.0 };
+            for d in 0..head_dim {
+                write_f32_elem(dst, d, out_dt, acc[d] * inv);
+            }
+        });
+    Ok(())
+}
+
+pub fn compact_kv_slots(
+    k_caches: &mut [Tensor],
+    v_caches: &mut [Tensor],
+    src_slots: &[i32],
+    dst_slots: &[i32],
+) -> Result<()> {
+    if src_slots.len() != dst_slots.len() {
+        return Err(RinferError::InvalidArgument(
+            "compact_kv_slots src/dst len mismatch".into(),
+        ));
+    }
+    if src_slots.is_empty() {
+        return Ok(());
+    }
+    let compact_one = |cache: &mut Tensor| -> Result<()> {
+        let num_blocks = cache.shape.dim(0)?;
+        let num_kv_heads = cache.shape.dim(1)?;
+        let block_size = cache.shape.dim(2)?;
+        let head_dim = cache.shape.dim(3)?;
+        let elem_b = cache.dtype.size_bytes();
+        let row_bytes = head_dim * elem_b;
+        let max_blk = src_slots
+            .iter()
+            .chain(dst_slots.iter())
+            .filter(|&&s| s >= 0)
+            .map(|&s| (s as usize) / block_size)
+            .max()
+            .unwrap_or(0);
+        if max_blk >= num_blocks {
+            // Skip placeholder v_cache `[1, 1, 1, 1]` on MLA layers
+            return Ok(());
+        }
+        let n = src_slots.len();
+        let mut staged = vec![0u8; n * num_kv_heads * row_bytes];
+        let bytes = cpu_bytes_mut(cache)?;
+        for (i, &ss) in src_slots.iter().enumerate() {
+            if ss < 0 || dst_slots[i] < 0 || ss == dst_slots[i] {
+                continue;
+            }
+            let sb = (ss as usize) / block_size;
+            let so = (ss as usize) % block_size;
+            for h in 0..num_kv_heads {
+                let s_off = ((sb * num_kv_heads + h) * block_size + so) * row_bytes;
+                let t_off = (i * num_kv_heads + h) * row_bytes;
+                staged[t_off..t_off + row_bytes].copy_from_slice(&bytes[s_off..s_off + row_bytes]);
+            }
+        }
+        for (i, &ds) in dst_slots.iter().enumerate() {
+            let ss = src_slots[i];
+            if ss < 0 || ds < 0 || ss == ds {
+                continue;
+            }
+            let db = (ds as usize) / block_size;
+            let doff = (ds as usize) % block_size;
+            for h in 0..num_kv_heads {
+                let d_off = ((db * num_kv_heads + h) * block_size + doff) * row_bytes;
+                let t_off = (i * num_kv_heads + h) * row_bytes;
+                bytes[d_off..d_off + row_bytes].copy_from_slice(&staged[t_off..t_off + row_bytes]);
+            }
+        }
+        Ok(())
+    };
+    for kc in k_caches.iter_mut() {
+        compact_one(kc)?;
+    }
+    for vc in v_caches.iter_mut() {
+        compact_one(vc)?;
+    }
     Ok(())
 }

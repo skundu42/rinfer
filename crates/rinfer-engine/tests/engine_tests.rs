@@ -643,3 +643,278 @@ async fn test_logit_bias_logprobs_and_beam_search() {
     assert!(finish.is_some());
     assert!(!beam_toks.is_empty());
 }
+
+#[tokio::test]
+async fn test_guided_dfa_bitmask_ebnf_and_jump_forward() {
+    use rinfer_engine::{
+        json_schema_to_regex, EngineConfig, GenerateRequest, GuidedConstraint, GuidedState,
+        InferenceEngine, PromptInput, RinferTokenizer, SingleDeviceExecutor, VocabTokenTable,
+    };
+    use tokenizers::Tokenizer;
+
+    // 1. DFA vs NFA bitmask exactness + cache hit + jump_forward_str
+    let tokens = [
+        "<unk>", "<s>", "</s>", "{", "\"", "status", ":", "ok", "err", "}", "yes", "no", "1", "2",
+        "3", "a", "b", " ",
+    ];
+    let mut vocab = serde_json::Map::new();
+    for (i, &t) in tokens.iter().enumerate() {
+        vocab.insert(t.to_string(), serde_json::json!(i));
+    }
+    let tok_json = serde_json::json!({
+        "version": "1.0",
+        "model": {
+            "type": "WordLevel",
+            "vocab": vocab,
+            "unk_token": "<unk>"
+        },
+        "pre_tokenizer": { "type": "Whitespace" },
+        "decoder": { "type": "Fuse" }
+    });
+    let tok = Tokenizer::from_bytes(tok_json.to_string().as_bytes()).unwrap();
+    let rtok = Arc::new(RinferTokenizer::from_hf_tokenizer(tok, None));
+    let vtable = VocabTokenTable::build(tokens.len(), |id| rtok.decode_token_piece(id));
+
+    let pattern = r#"\{"status":"(ok|err)"\}"#;
+    let c_dfa = GuidedConstraint::from_regex(pattern).unwrap();
+    assert!(matches!(c_dfa, GuidedConstraint::Dfa(_)));
+    let nfa = rinfer_engine::RegexNfa::compile(pattern).unwrap();
+    let mut st_dfa = GuidedState::new(&c_dfa);
+    let mut st_nfa = GuidedState::Regex {
+        nfa: nfa.clone(),
+        active: nfa.start_states(),
+    };
+
+    assert_eq!(
+        st_dfa.compute_bitmask(&vtable, &[2]),
+        st_nfa.compute_bitmask(&vtable, &[2])
+    );
+    st_dfa.advance("{");
+    st_nfa.advance("{");
+    let jf = st_dfa.jump_forward_str().unwrap();
+    assert_eq!(jf, "\"status\":\"");
+    // Bitmask at state after '{' hits cache identically on second call
+    let m1 = st_dfa.compute_bitmask(&vtable, &[2]);
+    let m2 = st_dfa.compute_bitmask(&vtable, &[2]);
+    assert_eq!(m1, m2);
+    assert_eq!(m1, st_nfa.compute_bitmask(&vtable, &[2]));
+
+    // 2. Expanded JSON schema (minItems/maxItems + bounded integer + additionalProperties: false)
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "nums": { "type": "array", "items": { "type": "integer", "minimum": 1, "maximum": 3 }, "minItems": 2, "maxItems": 2 }
+        },
+        "required": ["nums"],
+        "additionalProperties": false
+    });
+    let schema_re = json_schema_to_regex(&schema);
+    let sc = GuidedConstraint::from_regex(&schema_re).unwrap();
+    let mut sg = GuidedState::new(&sc);
+    for ch in r#"{"nums":[1,3]}"#.chars() {
+        let mut s = [0u8; 4];
+        let p = ch.encode_utf8(&mut s);
+        assert!(sg.can_append(p), "failed on '{p}'");
+        sg.advance(p);
+    }
+    assert!(sg.is_complete());
+    let sg_bad = GuidedState::new(&sc);
+    assert!(sg_bad.can_append("{\"nums\":[1,2]}"));
+    assert!(!sg_bad.can_append("{\"nums\":[1]}"));
+
+    // 3. EBNF / GBNF guided_grammar + GPU bitmask engine end-to-end
+    let mut cfg = test_cfg();
+    cfg.vocab_size = tokens.len();
+    cfg.num_hidden_layers = 2;
+    cfg.eos_token_ids = vec![2];
+    let backend: Arc<dyn ComputeBackend> = Arc::new(CpuBackend::new());
+    let model = DecoderTransformer::from_synthetic(
+        cfg,
+        Arc::clone(&backend),
+        Arc::new(SingleDeviceComm),
+        Arc::new(SingleDeviceComm),
+        707,
+    )
+    .unwrap();
+    let specs = model.kv_layer_specs();
+    let pool = KvBlockPool::allocate_per_layer(backend.as_ref(), &specs, 32, 4, DType::F32).unwrap();
+    let exec = Box::new(SingleDeviceExecutor::from_parts(model, backend, pool));
+    let eng = InferenceEngine::start_with_executor(
+        "synth-guided".into(),
+        exec,
+        rtok,
+        EngineConfig::default(),
+        None,
+        None,
+    )
+    .unwrap();
+
+    let mut rx_gram = eng
+        .handle
+        .submit(GenerateRequest {
+            prompt: PromptInput::Tokens(vec![1, 15]),
+            images: vec![],
+            sampling: SamplingParams {
+                temperature: 0.0,
+                max_tokens: 8,
+                guided_grammar: Some(r#"root ::= ("yes" | "no") ":" ("1" | "2")"#.into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    let mut gram_text = String::new();
+    while let Some(d) = rx_gram.recv().await {
+        gram_text.push_str(&d.text);
+        if d.finish_reason.is_some() {
+            break;
+        }
+    }
+    assert!(
+        matches!(gram_text.trim(), "yes:1" | "yes:2" | "no:1" | "no:2"),
+        "unexpected guided_grammar output: {gram_text:?}"
+    );
+
+    // 4. Jump-forward skipping through Engine on regex with forced JSON key prefix
+    let mut rx_jf = eng
+        .handle
+        .submit(GenerateRequest {
+            prompt: PromptInput::Tokens(vec![1, 16]),
+            images: vec![],
+            sampling: SamplingParams {
+                temperature: 0.0,
+                max_tokens: 12,
+                guided_regex: Some(pattern.into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    let mut jf_text = String::new();
+    while let Some(d) = rx_jf.recv().await {
+        jf_text.push_str(&d.text);
+        if d.finish_reason.is_some() {
+            break;
+        }
+    }
+    assert!(
+        matches!(jf_text.trim(), "{\"status\":\"ok\"}" | "{\"status\":\"err\"}"),
+        "unexpected jump-forward guided output: {jf_text:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_eagle_tree_speculative_greedy_and_stochastic_parity() {
+    use rinfer_engine::{
+        verify_draft_tree_stochastic, EngineConfig, GenerateRequest, InferenceEngine, PromptInput,
+        SingleDeviceExecutor, SpeculativeConfig,
+    };
+    use rinfer_models::EagleDraftModel;
+    use tokenizers::Tokenizer;
+
+    let mut vocab = serde_json::Map::new();
+    for i in 0..64usize {
+        let name = match i {
+            0 => "<unk>".to_string(),
+            1 => "<s>".to_string(),
+            2 => "</s>".to_string(),
+            k => format!("t{k}"),
+        };
+        vocab.insert(name, serde_json::json!(i));
+    }
+    let tok_json = serde_json::json!({
+        "version": "1.0",
+        "model": { "type": "WordLevel", "vocab": vocab, "unk_token": "<unk>" }
+    });
+    let tok = Tokenizer::from_bytes(tok_json.to_string().as_bytes()).unwrap();
+    let rtok = Arc::new(RinferTokenizer::from_hf_tokenizer(tok, None));
+    let mut cfg = test_cfg();
+    cfg.vocab_size = 64;
+    cfg.num_hidden_layers = 2;
+    cfg.eos_token_ids = vec![];
+    let backend: Arc<dyn ComputeBackend> = Arc::new(CpuBackend::new());
+
+    let mk_target = || {
+        let m = DecoderTransformer::from_synthetic(
+            cfg.clone(),
+            Arc::clone(&backend),
+            Arc::new(SingleDeviceComm),
+            Arc::new(SingleDeviceComm),
+            808,
+        )
+        .unwrap();
+        let specs = m.kv_layer_specs();
+        let p = KvBlockPool::allocate_per_layer(backend.as_ref(), &specs, 32, 4, DType::F32).unwrap();
+        Box::new(SingleDeviceExecutor::from_parts(m, Arc::clone(&backend), p))
+    };
+
+    let run_with_cfg = |spec: SpeculativeConfig, eagle: Option<EagleDraftModel>| {
+        let rt = Arc::clone(&rtok);
+        let target = mk_target();
+        async move {
+            let ecfg = EngineConfig {
+                speculative: spec,
+                ..Default::default()
+            };
+            let eng = InferenceEngine::start_with_executor_and_eagle(
+                "synth-eagle".into(),
+                target,
+                rt,
+                ecfg,
+                None,
+                None,
+                None,
+                eagle,
+            )
+            .unwrap();
+            let mut rx = eng
+                .handle
+                .submit(GenerateRequest {
+                    prompt: PromptInput::Tokens(vec![1, 5, 9, 13, 17]),
+                    images: vec![],
+                    sampling: SamplingParams {
+                        temperature: 0.0,
+                        max_tokens: 12,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .unwrap();
+            let mut toks = Vec::new();
+            while let Some(d) = rx.recv().await {
+                if let Some(id) = d.token_id {
+                    toks.push(id);
+                }
+                if d.finish_reason.is_some() {
+                    break;
+                }
+            }
+            toks
+        }
+    };
+
+    let base_toks = run_with_cfg(SpeculativeConfig::None, None).await;
+    let eagle = EagleDraftModel::from_synthetic(&cfg, Arc::clone(&backend), 909).unwrap();
+    let tree_preview = eagle
+        .propose_tree(17, &vec![0.1f32; cfg.hidden_size], 3, 2, 10, 0.7)
+        .unwrap();
+    assert!(tree_preview.token_ids.len() >= 2 && tree_preview.token_ids.len() <= 10);
+
+    // Stochastic tree verification check
+    let mut rng = <rand_chacha::ChaCha8Rng as rand::SeedableRng>::seed_from_u64(42);
+    let target_logits = vec![0.25f32; tree_preview.token_ids.len() * cfg.vocab_size];
+    let st_res = verify_draft_tree_stochastic(&target_logits, cfg.vocab_size, &tree_preview, 0.7, &mut rng);
+    assert!((st_res.bonus_token as usize) < cfg.vocab_size);
+
+    let eagle_toks = run_with_cfg(
+        SpeculativeConfig::Eagle {
+            model_path: "synthetic".into(),
+            depth: 3,
+            top_k: 2,
+            max_tree_nodes: 10,
+        },
+        Some(eagle),
+    )
+    .await;
+    assert_eq!(base_toks, eagle_toks, "EAGLE greedy must match baseline losslessly");
+}

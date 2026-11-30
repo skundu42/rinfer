@@ -1711,3 +1711,122 @@ kernel void quant_gemm_affine4_f32(
     }
     store_c_tile_32x32(acc, Cs, C, row0, col0, p.M, p.N, p.out_dtype, tid_in_tg, sg_id);
 }
+
+// ============================================================================
+// NVIDIA NVFP4 simdgroup_matrix 32x32x32 GEMM (16-weight FP8-E4M3 sub-blocks)
+// ============================================================================
+struct NvFp4Params {
+    uint M;
+    uint N;
+    uint K;
+    float tensor_scale;
+    int a_dtype;
+    int out_dtype;
+};
+
+template<typename ElemT, typename SgMat>
+inline void quant_gemm_nvfp4_impl(
+    device const uchar* A,
+    device const uchar* QData,
+    device const uchar* BlockScales,
+    device uchar* C,
+    constant NvFp4Params& p,
+    threadgroup ElemT* As,
+    threadgroup ElemT* Bs,
+    threadgroup float* Cs,
+    uint2 tgid,
+    uint tid_in_tg,
+    uint sg_id
+) {
+    uint row0 = tgid.y * QBM;
+    uint col0 = tgid.x * QBN;
+    uint sg_m = sg_id >> 1;
+    uint sg_n = sg_id & 1u;
+    uint lr = tid_in_tg >> 2;
+    uint lc4 = tid_in_tg & 3u;
+    uint gn = col0 + lr;
+    uint nb = p.K >> 4;
+    uint k2 = p.K >> 1;
+    bool valid_n = (gn < p.N);
+    device const uint* qd_row = valid_n ? reinterpret_cast<device const uint*>(QData + gn * k2) : reinterpret_cast<device const uint*>(QData);
+    device const uchar* sc_row = valid_n ? (BlockScales + gn * nb) : BlockScales;
+
+    simdgroup_float8x8 acc[2][2];
+    for (uint im = 0u; im < 2u; im++)
+        for (uint in = 0u; in < 2u; in++)
+            acc[im][in] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = 0u; k0 < p.K; k0 += QBK) {
+        load_a_tile_32x32<ElemT>(A, row0, k0, p.M, p.K, p.a_dtype, As, tid_in_tg);
+        threadgroup ElemT* b_dst = &Bs[lr * QSTRIDE + lc4 * 8u];
+        if (valid_n) {
+            uint gk = k0 + lc4 * 8u;
+            uint b_idx = gk >> 4;
+            float sc = fp8_e4m3_to_float(sc_row[b_idx]) * p.tensor_scale;
+            uint packed = qd_row[gk >> 3];
+            b_dst[0] = ElemT(sc * GEMM_FP4_E2M1_LUT[packed & 0xFu]);
+            b_dst[1] = ElemT(sc * GEMM_FP4_E2M1_LUT[(packed >> 4) & 0xFu]);
+            b_dst[2] = ElemT(sc * GEMM_FP4_E2M1_LUT[(packed >> 8) & 0xFu]);
+            b_dst[3] = ElemT(sc * GEMM_FP4_E2M1_LUT[(packed >> 12) & 0xFu]);
+            b_dst[4] = ElemT(sc * GEMM_FP4_E2M1_LUT[(packed >> 16) & 0xFu]);
+            b_dst[5] = ElemT(sc * GEMM_FP4_E2M1_LUT[(packed >> 20) & 0xFu]);
+            b_dst[6] = ElemT(sc * GEMM_FP4_E2M1_LUT[(packed >> 24) & 0xFu]);
+            b_dst[7] = ElemT(sc * GEMM_FP4_E2M1_LUT[(packed >> 28) & 0xFu]);
+        } else {
+            for (uint i = 0u; i < 8u; i++) b_dst[i] = ElemT(0.0f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        sg_mma_step_trans_b<SgMat, ElemT>(As, Bs, acc, sg_m, sg_n);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    store_c_tile_32x32(acc, Cs, C, row0, col0, p.M, p.N, p.out_dtype, tid_in_tg, sg_id);
+}
+
+kernel void quant_gemm_nvfp4_f16(
+    device const uchar* A [[buffer(0)]],
+    device const uchar* QData [[buffer(1)]],
+    device const uchar* BlockScales [[buffer(2)]],
+    device uchar* C [[buffer(3)]],
+    constant NvFp4Params& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid_in_tg [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup half As[QBM * QSTRIDE];
+    threadgroup half Bs[QBN * QSTRIDE];
+    threadgroup float Cs[QBM * QBN];
+    quant_gemm_nvfp4_impl<half, simdgroup_half8x8>(A, QData, BlockScales, C, p, As, Bs, Cs, tgid, tid_in_tg, sg_id);
+}
+
+kernel void quant_gemm_nvfp4_bf16(
+    device const uchar* A [[buffer(0)]],
+    device const uchar* QData [[buffer(1)]],
+    device const uchar* BlockScales [[buffer(2)]],
+    device uchar* C [[buffer(3)]],
+    constant NvFp4Params& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid_in_tg [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup bfloat As[QBM * QSTRIDE];
+    threadgroup bfloat Bs[QBN * QSTRIDE];
+    threadgroup float Cs[QBM * QBN];
+    quant_gemm_nvfp4_impl<bfloat, simdgroup_bfloat8x8>(A, QData, BlockScales, C, p, As, Bs, Cs, tgid, tid_in_tg, sg_id);
+}
+
+kernel void quant_gemm_nvfp4_f32(
+    device const uchar* A [[buffer(0)]],
+    device const uchar* QData [[buffer(1)]],
+    device const uchar* BlockScales [[buffer(2)]],
+    device uchar* C [[buffer(3)]],
+    constant NvFp4Params& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid_in_tg [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float As[QBM * QSTRIDE];
+    threadgroup float Bs[QBN * QSTRIDE];
+    threadgroup float Cs[QBM * QBN];
+    quant_gemm_nvfp4_impl<float, simdgroup_float8x8>(A, QData, BlockScales, C, p, As, Bs, Cs, tgid, tid_in_tg, sg_id);
+}

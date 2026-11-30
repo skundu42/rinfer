@@ -3,8 +3,8 @@ mod cuda_ctx {
     use cudarc::cublas::CudaBlas;
     use cudarc::cublaslt;
     use cudarc::driver::{
-        sys, CudaContext as DriverCtx, CudaFunction, CudaGraph, CudaModule, CudaSlice, CudaStream,
-        DevicePtr,
+        sys, CudaContext as DriverCtx, CudaEvent, CudaFunction, CudaGraph, CudaModule, CudaSlice,
+        CudaStream, DevicePtr,
     };
     use cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions, Ptx};
     use parking_lot::Mutex;
@@ -127,11 +127,13 @@ mod cuda_ctx {
         pub sm_version: i32,
         pub ctx: Arc<DriverCtx>,
         pub stream: Arc<CudaStream>,
+        pub d2h_stream: Arc<CudaStream>,
         pub blas: CudaBlas,
         pub cublaslt_handle: cublaslt::sys::cublasLtHandle_t,
         pub cublaslt_workspace: Mutex<CudaSlice<u8>>,
         pub pool: Arc<BufferPool<CudaRawAlloc>>,
         pub decode_graphs: DecodeGraphCache,
+        pub marlin_cache: crate::marlin::MarlinWeightCache,
         modules: Vec<Arc<CudaModule>>,
         funcs: Mutex<HashMap<&'static str, CudaFunction>>,
         step_depth: Mutex<usize>,
@@ -198,6 +200,9 @@ mod cuda_ctx {
             let sm_version = major * 10 + minor;
 
             let stream = ctx.default_stream();
+            let d2h_stream = ctx
+                .new_stream()
+                .map_err(|e| RinferError::BackendError(format!("CudaContext::new_stream: {e:?}")))?;
             let blas = CudaBlas::new(Arc::clone(&stream))
                 .map_err(|e| RinferError::BackendError(format!("CudaBlas::new: {e:?}")))?;
             let cublaslt_handle = cublaslt::result::create_handle()
@@ -221,11 +226,13 @@ mod cuda_ctx {
                 sm_version,
                 ctx,
                 stream,
+                d2h_stream,
                 blas,
                 cublaslt_handle,
                 cublaslt_workspace: Mutex::new(cublaslt_workspace),
                 pool: Arc::new(BufferPool::new(pool_budget)),
                 decode_graphs: DecodeGraphCache::default(),
+                marlin_cache: crate::marlin::MarlinWeightCache::default(),
                 modules,
                 funcs: Mutex::new(HashMap::new()),
                 step_depth: Mutex::new(0),
@@ -264,6 +271,22 @@ mod cuda_ctx {
                 self.pool.flush_pending();
             }
             Ok(())
+        }
+
+        pub fn commit_step_async(&self) -> Result<Option<(CudaEvent, u64)>> {
+            let mut d = self.step_depth.lock();
+            if *d > 0 {
+                *d -= 1;
+            }
+            if *d == 0 {
+                let ev = self
+                    .stream
+                    .record_event(None)
+                    .map_err(|e| RinferError::BackendError(format!("CUDA record_event: {e:?}")))?;
+                let gen = self.pool.advance_generation();
+                return Ok(Some((ev, gen)));
+            }
+            Ok(None)
         }
 
         #[inline]

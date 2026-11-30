@@ -1,3 +1,4 @@
+use rinfer_core::{ComputeBackend, DType, Result, Shape, Tensor};
 use std::collections::HashMap;
 
 /// Rolling causal depthwise 1D convolution buffer for a single sequence and layer.
@@ -72,6 +73,15 @@ impl RecurrentMatrixState {
 pub struct LayerRecurrentState {
     pub conv: Option<Conv1dState>,
     pub matrix: Option<RecurrentMatrixState>,
+    pub conv_dev: Option<Tensor>,
+    pub matrix_dev: Option<Tensor>,
+    pub host_dirty: bool,
+    pub dev_dirty: bool,
+    pub conv_channels: usize,
+    pub conv_kernel_size: usize,
+    pub mat_heads: usize,
+    pub mat_k_dim: usize,
+    pub mat_v_dim: usize,
 }
 
 /// Per-sequence collection of recurrent states indexed by local layer index.
@@ -198,7 +208,11 @@ impl SeqHybridState {
             } else {
                 None
             };
-            layers.push(LayerRecurrentState { conv, matrix });
+            layers.push(LayerRecurrentState {
+                conv,
+                matrix,
+                ..Default::default()
+            });
         }
         Ok(Self { layers })
     }
@@ -221,6 +235,144 @@ impl HybridStatePool {
             .or_insert_with(|| SeqHybridState::with_num_layers(num_layers))
     }
 
+    /// Ensures device-resident `conv_dev` (optional) and `matrix_dev` `F32` tensors exist for
+    /// `(seq_id, layer_idx)`, uploading any host state if `dev_dirty` is set, and marks `host_dirty = true`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_layer_device(
+        &mut self,
+        seq_id: u64,
+        num_layers: usize,
+        layer_idx: usize,
+        backend: &dyn ComputeBackend,
+        conv_dims: Option<(usize, usize)>,
+        mat_dims: (usize, usize, usize),
+    ) -> Result<(Option<&mut Tensor>, &mut Tensor)> {
+        let st = self.get_or_init(seq_id, num_layers).ensure_layer(layer_idx);
+        if let Some((channels, kernel_size)) = conv_dims {
+            st.conv_channels = channels;
+            st.conv_kernel_size = kernel_size.max(1);
+            let hist = kernel_size.saturating_sub(1);
+            let shape = Shape::new(&[channels.max(1), hist.max(1)])?;
+            let need_upload = st.conv_dev.is_none() || st.dev_dirty;
+            if st.conv_dev.is_none() {
+                st.conv_dev = Some(backend.alloc_zeros(shape, DType::F32)?);
+            }
+            if need_upload {
+                if let Some(ref c) = st.conv {
+                    if hist > 0 && c.buf.len() == channels * hist {
+                        backend.write_host_bytes(
+                            st.conv_dev.as_mut().unwrap(),
+                            bytemuck::cast_slice(&c.buf),
+                        )?;
+                    }
+                }
+            }
+        }
+        let (nh, kd, vd) = mat_dims;
+        st.mat_heads = nh;
+        st.mat_k_dim = kd;
+        st.mat_v_dim = vd;
+        let mat_shape = Shape::new(&[nh.max(1), kd.max(1), vd.max(1)])?;
+        let need_mat_upload = st.matrix_dev.is_none() || st.dev_dirty;
+        if st.matrix_dev.is_none() {
+            st.matrix_dev = Some(backend.alloc_zeros(mat_shape, DType::F32)?);
+        }
+        if need_mat_upload {
+            if let Some(ref m) = st.matrix {
+                if m.data.len() == nh * kd * vd {
+                    backend.write_host_bytes(
+                        st.matrix_dev.as_mut().unwrap(),
+                        bytemuck::cast_slice(&m.data),
+                    )?;
+                }
+            }
+        }
+        st.dev_dirty = false;
+        st.host_dirty = true;
+        Ok((st.conv_dev.as_mut(), st.matrix_dev.as_mut().unwrap()))
+    }
+
+    /// Synchronizes any dirty device recurrent buffers back to host state before serialization.
+    pub fn sync_seq_to_host(&mut self, seq_id: u64, backend: &dyn ComputeBackend) -> Result<()> {
+        let Some(seq) = self.seqs.get_mut(&seq_id) else {
+            return Ok(());
+        };
+        let mut did_readback = false;
+        for layer in &mut seq.layers {
+            if !layer.host_dirty {
+                continue;
+            }
+            if !did_readback {
+                backend.end_step_and_sync()?;
+                did_readback = true;
+            }
+            if let Some(ref cd) = layer.conv_dev {
+                let raw = backend.copy_to_host(cd)?;
+                let vals: &[f32] = bytemuck::cast_slice(&raw);
+                let hist = layer.conv_kernel_size.saturating_sub(1);
+                let mut cs = Conv1dState::new(layer.conv_channels, layer.conv_kernel_size);
+                let cs_len = cs.buf.len();
+                if hist > 0 && vals.len() >= cs_len {
+                    cs.buf.copy_from_slice(&vals[..cs_len]);
+                }
+                layer.conv = Some(cs);
+            }
+            if let Some(ref md) = layer.matrix_dev {
+                let raw = backend.copy_to_host(md)?;
+                let vals: &[f32] = bytemuck::cast_slice(&raw);
+                let mut ms =
+                    RecurrentMatrixState::new(layer.mat_heads, layer.mat_k_dim, layer.mat_v_dim);
+                let ms_len = ms.data.len();
+                if vals.len() >= ms_len {
+                    ms.data.copy_from_slice(&vals[..ms_len]);
+                }
+                layer.matrix = Some(ms);
+            }
+            layer.host_dirty = false;
+        }
+        Ok(())
+    }
+
+    pub fn fork_seq_with_backend(
+        &mut self,
+        src_seq_id: u64,
+        dst_seq_id: u64,
+        backend: &dyn ComputeBackend,
+    ) -> Result<()> {
+        let Some(src) = self.seqs.get(&src_seq_id).cloned() else {
+            return Ok(());
+        };
+        let mut dst = SeqHybridState::with_num_layers(src.layers.len());
+        for (idx, sl) in src.layers.into_iter().enumerate() {
+            let mut dl = LayerRecurrentState {
+                conv: sl.conv,
+                matrix: sl.matrix,
+                conv_dev: None,
+                matrix_dev: None,
+                host_dirty: sl.host_dirty,
+                dev_dirty: sl.dev_dirty,
+                conv_channels: sl.conv_channels,
+                conv_kernel_size: sl.conv_kernel_size,
+                mat_heads: sl.mat_heads,
+                mat_k_dim: sl.mat_k_dim,
+                mat_v_dim: sl.mat_v_dim,
+            };
+            if let Some(ref cd) = sl.conv_dev {
+                let mut copy = backend.alloc(cd.shape, cd.dtype)?;
+                backend.copy_tensor(cd, &mut copy)?;
+                dl.conv_dev = Some(copy);
+            }
+            if let Some(ref md) = sl.matrix_dev {
+                let mut copy = backend.alloc(md.shape, md.dtype)?;
+                backend.copy_tensor(md, &mut copy)?;
+                dl.matrix_dev = Some(copy);
+            }
+            dst.layers[idx] = dl;
+        }
+        self.seqs.insert(dst_seq_id, dst);
+        Ok(())
+    }
+
     pub fn get_mut(&mut self, seq_id: u64) -> Option<&mut SeqHybridState> {
         self.seqs.get_mut(&seq_id)
     }
@@ -239,7 +391,13 @@ impl HybridStatePool {
         self.seqs.get(&seq_id).cloned()
     }
 
-    pub fn insert_seq(&mut self, seq_id: u64, st: SeqHybridState) {
+    pub fn insert_seq(&mut self, seq_id: u64, mut st: SeqHybridState) {
+        for layer in &mut st.layers {
+            layer.conv_dev = None;
+            layer.matrix_dev = None;
+            layer.host_dirty = false;
+            layer.dev_dirty = layer.conv.is_some() || layer.matrix.is_some();
+        }
         self.seqs.insert(seq_id, st);
     }
 

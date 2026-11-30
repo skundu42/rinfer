@@ -1,17 +1,38 @@
 use crate::linear::{load_linear, Linear, ParallelMode};
 use crate::traits::ForwardBatch;
 use rinfer_core::{
-    read_f32_elem, write_f32_elem, Communicator, ComputeBackend, DType, Result, Shape, Tensor,
+    read_f32_elem, Communicator, ComputeBackend, DType, Result, Shape, Tensor,
 };
 use rinfer_formats::WeightSource;
-use rinfer_kv::{Conv1dState, KvBlockPool, RecurrentMatrixState};
+use rinfer_kv::KvBlockPool;
 
-fn softplus(x: f32) -> f32 {
-    if x > 20.0 {
-        x
-    } else {
-        (1.0 + x.exp()).ln()
+fn upload_f32_vec(backend: &dyn ComputeBackend, vals: &[f32], shape: &[usize]) -> Result<Tensor> {
+    backend.from_host_bytes(bytemuck::cast_slice(vals), Shape::new(shape)?, DType::F32)
+}
+
+fn seq_token_spans(batch: &ForwardBatch, t: usize) -> Vec<(u64, usize, usize)> {
+    let mut spans = Vec::new();
+    for (si, &sid) in batch.prefill_seq_ids.iter().enumerate() {
+        let s0 = (*batch.prefill_query_start_loc.get(si).unwrap_or(&0) as usize).min(t);
+        let s1 = (*batch
+            .prefill_query_start_loc
+            .get(si + 1)
+            .unwrap_or(&(batch.num_prefill_tokens as i32)) as usize)
+            .min(t);
+        if s0 < s1 {
+            spans.push((sid, s0, s1));
+        }
     }
+    for (di, &sid) in batch.decode_seq_ids.iter().enumerate() {
+        let ti = batch.num_prefill_tokens + di;
+        if ti < t {
+            spans.push((sid, ti, ti + 1));
+        }
+    }
+    if spans.is_empty() && t > 0 {
+        spans.push((0, 0, t));
+    }
+    spans
 }
 
 /// Qwen3.5 / Qwen3.6 / Qwen3.8 / Qwen3-Next / Kimi-Linear Gated DeltaNet Linear Attention layer.
@@ -31,6 +52,10 @@ pub struct GatedDeltaNetLayer {
     a_log: Vec<f32>,  // [num_v_heads]
     dt_bias: Vec<f32>,
     norm_w: Vec<f32>, // [v_head_dim]
+    conv_w_dev: Tensor,
+    a_log_dev: Tensor,
+    dt_bias_dev: Tensor,
+    norm_w_dev: Tensor,
 }
 
 impl GatedDeltaNetLayer {
@@ -72,6 +97,15 @@ impl GatedDeltaNetLayer {
         let val_dim = num_v_heads * v_head_dim;
         let conv_dim = 2 * key_dim + val_dim;
 
+        let conv_w = vec![0.25f32 / (conv_kernel_size as f32); conv_dim * conv_kernel_size];
+        let a_log = vec![-1.0f32; num_v_heads];
+        let dt_bias = vec![0.1f32; num_v_heads];
+        let norm_w = vec![1.0f32; v_head_dim];
+        let conv_w_dev = upload_f32_vec(backend, &conv_w, &[conv_dim, conv_kernel_size])?;
+        let a_log_dev = upload_f32_vec(backend, &a_log, &[num_v_heads])?;
+        let dt_bias_dev = upload_f32_vec(backend, &dt_bias, &[num_v_heads])?;
+        let norm_w_dev = upload_f32_vec(backend, &norm_w, &[v_head_dim])?;
+
         Ok(Self {
             num_k_heads,
             num_v_heads,
@@ -84,10 +118,14 @@ impl GatedDeltaNetLayer {
             in_proj_a: Linear::from_dense(make_w(num_v_heads, hidden_size, 3)?, None, ParallelMode::Replicated)?,
             in_proj_b: Linear::from_dense(make_w(num_v_heads, hidden_size, 4)?, None, ParallelMode::Replicated)?,
             out_proj: Linear::from_dense(make_w(hidden_size, val_dim, 5)?, None, ParallelMode::Replicated)?,
-            conv_w: vec![0.25f32 / (conv_kernel_size as f32); conv_dim * conv_kernel_size],
-            a_log: vec![-1.0f32; num_v_heads],
-            dt_bias: vec![0.1f32; num_v_heads],
-            norm_w: vec![1.0f32; v_head_dim],
+            conv_w,
+            a_log,
+            dt_bias,
+            norm_w,
+            conv_w_dev,
+            a_log_dev,
+            dt_bias_dev,
+            norm_w_dev,
         })
     }
 
@@ -106,11 +144,17 @@ impl GatedDeltaNetLayer {
         backend: &dyn ComputeBackend,
     ) -> Result<Self> {
         let ap = format!("{layer_prefix}.linear_attn");
-        let load_vec = |name: &str| -> Result<Vec<f32>> {
+        let load_vec = |name: &str| -> Result<(Vec<f32>, Tensor)> {
             let t = source.load_tensor(name, backend)?;
             let raw = backend.copy_to_host(&t)?;
-            Ok((0..t.numel()).map(|i| read_f32_elem(&raw, i, t.dtype)).collect())
+            let vec: Vec<f32> = (0..t.numel()).map(|i| read_f32_elem(&raw, i, t.dtype)).collect();
+            let dev = upload_f32_vec(backend, &vec, t.shape.as_slice())?;
+            Ok((vec, dev))
         };
+        let (conv_w, conv_w_dev) = load_vec(&format!("{ap}.conv1d.weight"))?;
+        let (a_log, a_log_dev) = load_vec(&format!("{ap}.A_log"))?;
+        let (dt_bias, dt_bias_dev) = load_vec(&format!("{ap}.dt_bias"))?;
+        let (norm_w, norm_w_dev) = load_vec(&format!("{ap}.norm.weight"))?;
         Ok(Self {
             num_k_heads,
             num_v_heads,
@@ -123,10 +167,14 @@ impl GatedDeltaNetLayer {
             in_proj_a: load_linear(source, &format!("{ap}.in_proj_a"), false, ParallelMode::Replicated, tp_rank, tp_size, backend)?,
             in_proj_b: load_linear(source, &format!("{ap}.in_proj_b"), false, ParallelMode::Replicated, tp_rank, tp_size, backend)?,
             out_proj: load_linear(source, &format!("{ap}.out_proj"), false, ParallelMode::Replicated, tp_rank, tp_size, backend)?,
-            conv_w: load_vec(&format!("{ap}.conv1d.weight"))?,
-            a_log: load_vec(&format!("{ap}.A_log"))?,
-            dt_bias: load_vec(&format!("{ap}.dt_bias"))?,
-            norm_w: load_vec(&format!("{ap}.norm.weight"))?,
+            conv_w,
+            a_log,
+            dt_bias,
+            norm_w,
+            conv_w_dev,
+            a_log_dev,
+            dt_bias_dev,
+            norm_w_dev,
         })
     }
 
@@ -157,135 +205,42 @@ impl GatedDeltaNetLayer {
         self.in_proj_a.forward(b, tp_comm, norm_x, &mut a_t)?;
         self.in_proj_b.forward(b, tp_comm, norm_x, &mut b_t)?;
 
-        let qkv_b = b.copy_to_host(&qkv_t)?;
-        let z_b = b.copy_to_host(&z_t)?;
-        let a_b = b.copy_to_host(&a_t)?;
-        let b_b = b.copy_to_host(&b_t)?;
-
-        // Map each token index 0..T to its sequence ID
-        let mut token_seq_ids = vec![0u64; t];
-        for (si, &sid) in batch.prefill_seq_ids.iter().enumerate() {
-            let s0 = *batch.prefill_query_start_loc.get(si).unwrap_or(&0) as usize;
-            let s1 = *batch.prefill_query_start_loc.get(si + 1).unwrap_or(&(batch.num_prefill_tokens as i32)) as usize;
-            for ti in s0..s1.min(t) {
-                token_seq_ids[ti] = sid;
-            }
-        }
-        for (di, &sid) in batch.decode_seq_ids.iter().enumerate() {
-            let ti = batch.num_prefill_tokens + di;
-            if ti < t {
-                token_seq_ids[ti] = sid;
-            }
-        }
-
-        let mut out_val_bytes = vec![0u8; t * val_dim * dt.size_bytes()];
-        let mut conv_in = vec![0.0f32; conv_dim];
-        let mut conv_out = vec![0.0f32; conv_dim];
-        let mut q_h = vec![0.0f32; self.k_head_dim];
-        let mut k_h = vec![0.0f32; self.k_head_dim];
-        let mut o_h = vec![0.0f32; self.v_head_dim];
-        let mut pred = vec![0.0f32; self.v_head_dim];
-
-        for ti in 0..t {
-            let sid = token_seq_ids[ti];
-            let seq_st = kv_pool.hybrid_states.get_or_init(sid, self.num_local_layers);
-            let l_st = seq_st.ensure_layer(local_l);
-            if l_st.conv.is_none() {
-                l_st.conv = Some(Conv1dState::new(conv_dim, self.conv_kernel_size));
-            }
-            if l_st.matrix.is_none() {
-                l_st.matrix = Some(RecurrentMatrixState::new(
-                    self.num_v_heads,
-                    self.k_head_dim,
-                    self.v_head_dim,
-                ));
-            }
-
-            for c in 0..conv_dim {
-                conv_in[c] = read_f32_elem(&qkv_b, ti * conv_dim + c, dt);
-            }
-            l_st.conv.as_mut().unwrap().step(&conv_in, &self.conv_w, None, &mut conv_out);
-            for v in &mut conv_out {
-                *v = *v / (1.0 + (-*v).exp()); // SiLU
-            }
-
-            let mat = l_st.matrix.as_mut().unwrap();
-            let q_slice = &conv_out[0..key_dim];
-            let k_slice = &conv_out[key_dim..2 * key_dim];
-            let v_slice = &conv_out[2 * key_dim..];
-            let scale = 1.0f32 / (self.k_head_dim as f32).sqrt();
-
-            for vh in 0..self.num_v_heads {
-                let kh = vh * self.num_k_heads / self.num_v_heads.max(1);
-                let mut q_ss = 1e-12f32;
-                let mut k_ss = 1e-12f32;
-                for d in 0..self.k_head_dim {
-                    let qv = q_slice[kh * self.k_head_dim + d];
-                    let kv = k_slice[kh * self.k_head_dim + d];
-                    q_ss += qv * qv;
-                    k_ss += kv * kv;
-                    q_h[d] = qv;
-                    k_h[d] = kv;
-                }
-                let q_inv = scale / q_ss.sqrt();
-                let k_inv = 1.0f32 / k_ss.sqrt();
-                for d in 0..self.k_head_dim {
-                    q_h[d] *= q_inv;
-                    k_h[d] *= k_inv;
-                }
-
-                let a_val = read_f32_elem(&a_b, ti * self.num_v_heads + vh, dt);
-                let b_val = read_f32_elem(&b_b, ti * self.num_v_heads + vh, dt);
-                let g = (-self.a_log[vh].exp() * softplus(a_val + self.dt_bias[vh])).exp();
-                let beta = 1.0 / (1.0 + (-b_val).exp());
-
-                let s_mat = mat.head_slice_mut(vh); // [k_head_dim, v_head_dim]
-                let v_head = &v_slice[vh * self.v_head_dim..(vh + 1) * self.v_head_dim];
-
-                for s_val in s_mat.iter_mut() {
-                    *s_val *= g;
-                }
-                pred.fill(0.0);
-                for kd in 0..self.k_head_dim {
-                    let kv = k_h[kd];
-                    let row = &s_mat[kd * self.v_head_dim..(kd + 1) * self.v_head_dim];
-                    for vd in 0..self.v_head_dim {
-                        pred[vd] += row[vd] * kv;
-                    }
-                }
-                for kd in 0..self.k_head_dim {
-                    let kv = k_h[kd] * beta;
-                    let row = &mut s_mat[kd * self.v_head_dim..(kd + 1) * self.v_head_dim];
-                    for vd in 0..self.v_head_dim {
-                        row[vd] += kv * (v_head[vd] - pred[vd]);
-                    }
-                }
-                o_h.fill(0.0);
-                for kd in 0..self.k_head_dim {
-                    let qv = q_h[kd];
-                    let row = &s_mat[kd * self.v_head_dim..(kd + 1) * self.v_head_dim];
-                    for vd in 0..self.v_head_dim {
-                        o_h[vd] += row[vd] * qv;
-                    }
-                }
-
-                // Per-head RMSNorm * silu(z)
-                let mut o_ss = 0.0f32;
-                for &ov in &o_h {
-                    o_ss += ov * ov;
-                }
-                let rms_inv = 1.0f32 / (o_ss / (self.v_head_dim as f32) + 1e-6).sqrt();
-                let dst_base = ti * val_dim + vh * self.v_head_dim;
-                for vd in 0..self.v_head_dim {
-                    let zv = read_f32_elem(&z_b, dst_base + vd, dt);
-                    let z_silu = zv / (1.0 + (-zv).exp());
-                    let gated = (o_h[vd] * rms_inv * self.norm_w[vd]) * z_silu;
-                    write_f32_elem(&mut out_val_bytes, dst_base + vd, dt, gated);
-                }
-            }
+        let val_t = b.alloc(Shape::new(&[t, val_dim])?, dt)?;
+        for (sid, s0, s1) in seq_token_spans(batch, t) {
+            let qkv_s = qkv_t.slice_outer(s0, s1)?;
+            let z_s = z_t.slice_outer(s0, s1)?;
+            let a_s = a_t.slice_outer(s0, s1)?;
+            let b_s = b_t.slice_outer(s0, s1)?;
+            let mut val_s = val_t.slice_outer(s0, s1)?;
+            let (conv_opt, s_st) = kv_pool.hybrid_states.ensure_layer_device(
+                sid,
+                self.num_local_layers,
+                local_l,
+                b,
+                Some((conv_dim, self.conv_kernel_size)),
+                (self.num_v_heads, self.k_head_dim, self.v_head_dim),
+            )?;
+            let conv_st = conv_opt.unwrap();
+            b.gated_deltanet_step(
+                &qkv_s,
+                &z_s,
+                &a_s,
+                &b_s,
+                &self.conv_w_dev,
+                &self.a_log_dev,
+                &self.dt_bias_dev,
+                &self.norm_w_dev,
+                conv_st,
+                s_st,
+                self.num_k_heads,
+                self.num_v_heads,
+                self.k_head_dim,
+                self.v_head_dim,
+                self.conv_kernel_size,
+                &mut val_s,
+            )?;
         }
 
-        let val_t = b.from_host_bytes(&out_val_bytes, Shape::new(&[t, val_dim])?, dt)?;
         self.out_proj.forward(b, tp_comm, &val_t, out)
     }
 
@@ -308,6 +263,8 @@ pub struct LightningLinearAttnLayer {
     out_proj: Linear,
     slopes: Vec<f32>,
     norm_w: Vec<f32>,
+    slopes_dev: Tensor,
+    norm_w_dev: Tensor,
 }
 
 impl LightningLinearAttnLayer {
@@ -338,9 +295,12 @@ impl LightningLinearAttnLayer {
             }
         };
         let dim = num_heads * head_dim;
-        let slopes = (0..num_heads)
+        let slopes: Vec<f32> = (0..num_heads)
             .map(|h| 2.0f32.powf(-8.0 * ((h + 1) as f32) / (num_heads as f32)))
             .collect();
+        let norm_w = vec![1.0f32; head_dim];
+        let slopes_dev = upload_f32_vec(backend, &slopes, &[num_heads])?;
+        let norm_w_dev = upload_f32_vec(backend, &norm_w, &[head_dim])?;
         Ok(Self {
             num_heads,
             head_dim,
@@ -348,7 +308,9 @@ impl LightningLinearAttnLayer {
             qkvg_proj: Linear::from_dense(make_w(4 * dim, hidden_size, 11)?, None, ParallelMode::Replicated)?,
             out_proj: Linear::from_dense(make_w(hidden_size, dim, 12)?, None, ParallelMode::Replicated)?,
             slopes,
-            norm_w: vec![1.0; head_dim],
+            norm_w,
+            slopes_dev,
+            norm_w_dev,
         })
     }
 
@@ -367,65 +329,30 @@ impl LightningLinearAttnLayer {
         let dim = self.num_heads * self.head_dim;
         let mut qkvg = b.alloc(Shape::new(&[t, 4 * dim])?, dt)?;
         self.qkvg_proj.forward(b, tp_comm, norm_x, &mut qkvg)?;
-        let raw = b.copy_to_host(&qkvg)?;
+        let val_t = b.alloc(Shape::new(&[t, dim])?, dt)?;
 
-        let mut token_seq_ids = vec![0u64; t];
-        for (si, &sid) in batch.prefill_seq_ids.iter().enumerate() {
-            let s0 = *batch.prefill_query_start_loc.get(si).unwrap_or(&0) as usize;
-            let s1 = *batch.prefill_query_start_loc.get(si + 1).unwrap_or(&(batch.num_prefill_tokens as i32)) as usize;
-            for ti in s0..s1.min(t) { token_seq_ids[ti] = sid; }
-        }
-        for (di, &sid) in batch.decode_seq_ids.iter().enumerate() {
-            let ti = batch.num_prefill_tokens + di;
-            if ti < t { token_seq_ids[ti] = sid; }
-        }
-
-        let mut out_bytes = vec![0u8; t * dim * dt.size_bytes()];
-        let mut o_h = vec![0.0f32; self.head_dim];
-        let scale = 1.0f32 / (self.head_dim as f32).sqrt();
-
-        for ti in 0..t {
-            let sid = token_seq_ids[ti];
-            let l_st = kv_pool.hybrid_states.get_or_init(sid, self.num_local_layers).ensure_layer(local_l);
-            if l_st.matrix.is_none() {
-                l_st.matrix = Some(RecurrentMatrixState::new(self.num_heads, self.head_dim, self.head_dim));
-            }
-            let mat = l_st.matrix.as_mut().unwrap();
-            let base = ti * 4 * dim;
-            for h in 0..self.num_heads {
-                let ho = h * self.head_dim;
-                let decay = (-self.slopes[h]).exp();
-                let s_mat = mat.head_slice_mut(h);
-                for kd in 0..self.head_dim {
-                    let kv = read_f32_elem(&raw, base + dim + ho + kd, dt);
-                    let k_act = kv / (1.0 + (-kv).exp());
-                    let row = &mut s_mat[kd * self.head_dim..(kd + 1) * self.head_dim];
-                    for vd in 0..self.head_dim {
-                        let vv = read_f32_elem(&raw, base + 2 * dim + ho + vd, dt);
-                        row[vd] = decay * row[vd] + k_act * vv;
-                    }
-                }
-                o_h.fill(0.0);
-                for kd in 0..self.head_dim {
-                    let qv = read_f32_elem(&raw, base + ho + kd, dt);
-                    let q_act = (qv / (1.0 + (-qv).exp())) * scale;
-                    let row = &s_mat[kd * self.head_dim..(kd + 1) * self.head_dim];
-                    for vd in 0..self.head_dim {
-                        o_h[vd] += row[vd] * q_act;
-                    }
-                }
-                let mut ss = 0.0f32;
-                for &ov in &o_h { ss += ov * ov; }
-                let inv = 1.0f32 / (ss / (self.head_dim as f32) + 1e-6).sqrt();
-                for vd in 0..self.head_dim {
-                    let gv = read_f32_elem(&raw, base + 3 * dim + ho + vd, dt);
-                    let g_sig = 1.0 / (1.0 + (-gv).exp());
-                    write_f32_elem(&mut out_bytes, ti * dim + ho + vd, dt, o_h[vd] * inv * self.norm_w[vd] * g_sig);
-                }
-            }
+        for (sid, s0, s1) in seq_token_spans(batch, t) {
+            let qkvg_s = qkvg.slice_outer(s0, s1)?;
+            let mut val_s = val_t.slice_outer(s0, s1)?;
+            let (_conv, s_st) = kv_pool.hybrid_states.ensure_layer_device(
+                sid,
+                self.num_local_layers,
+                local_l,
+                b,
+                None,
+                (self.num_heads, self.head_dim, self.head_dim),
+            )?;
+            b.lightning_linear_attn_step(
+                &qkvg_s,
+                &self.slopes_dev,
+                &self.norm_w_dev,
+                s_st,
+                self.num_heads,
+                self.head_dim,
+                &mut val_s,
+            )?;
         }
 
-        let val_t = b.from_host_bytes(&out_bytes, Shape::new(&[t, dim])?, dt)?;
         self.out_proj.forward(b, tp_comm, &val_t, out)
     }
 

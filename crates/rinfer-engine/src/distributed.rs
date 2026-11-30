@@ -1,7 +1,7 @@
 use crossbeam_channel::{bounded, Receiver, Sender};
 use rinfer_core::{
     Communicator, ComputeBackend, DType, DeviceId, LocalChannelComm, Result, RinferError,
-    SingleDeviceComm, TcpCommunicator, Tensor,
+    SingleDeviceComm, StepHandle, SyncStepHandle, TcpCommunicator, Tensor,
 };
 use rinfer_cpu::CpuBackend;
 use rinfer_formats::WeightSource;
@@ -9,7 +9,8 @@ use rinfer_kv::{KvBlockPool, KvCacheManager, SeqHybridState, DEFAULT_BLOCK_SIZE}
 #[cfg(target_os = "macos")]
 use rinfer_metal::MetalBackend;
 use rinfer_models::{
-    BertEncoderModel, DecoderTransformer, ForwardBatch, ModelConfig, PoolingType, TextModel,
+    BertEncoderModel, DecoderTransformer, ForwardBatch, GpuSampleRequest, ModelConfig,
+    PoolingType, TextModel,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -101,6 +102,131 @@ pub trait ModelExecutor: Send {
         Ok(out)
     }
 
+    /// Returns true if the executor supports 1-step async compute/CPU overlap.
+    fn supports_async_overlap(&self) -> bool {
+        false
+    }
+
+    /// Synchronous GPU-sampled forward pass returning sampled token IDs.
+    fn forward_batch_sampled(
+        &mut self,
+        batch: &ForwardBatch,
+        sample_req: &GpuSampleRequest,
+    ) -> Result<Vec<u32>> {
+        let vocab = self.config().vocab_size;
+        let logits = self.forward_batch(batch)?;
+        let rows = batch.last_token_indices.len();
+        if rows == 0 {
+            return Ok(Vec::new());
+        }
+        let b = Arc::clone(self.primary_backend());
+        let mut logits_t = b.from_host_bytes(
+            bytemuck::cast_slice(&logits),
+            rinfer_core::Shape::new(&[rows, vocab])?,
+            DType::F32,
+        )?;
+        if sample_req.apply_penalties && sample_req.hist_stride > 0 {
+            let ht = b.from_host_bytes(
+                bytemuck::cast_slice(&sample_req.history_tokens),
+                rinfer_core::Shape::new(&[rows, sample_req.hist_stride])?,
+                DType::U32,
+            )?;
+            let hc = b.from_host_bytes(
+                bytemuck::cast_slice(&sample_req.history_counts),
+                rinfer_core::Shape::new(&[rows, sample_req.hist_stride])?,
+                DType::U32,
+            )?;
+            let rep = b.from_host_bytes(
+                bytemuck::cast_slice(&sample_req.rep_penalties),
+                rinfer_core::Shape::new(&[rows])?,
+                DType::F32,
+            )?;
+            let freq = b.from_host_bytes(
+                bytemuck::cast_slice(&sample_req.freq_penalties),
+                rinfer_core::Shape::new(&[rows])?,
+                DType::F32,
+            )?;
+            let pres = b.from_host_bytes(
+                bytemuck::cast_slice(&sample_req.pres_penalties),
+                rinfer_core::Shape::new(&[rows])?,
+                DType::F32,
+            )?;
+            b.apply_sampling_penalties(&mut logits_t, &ht, &hc, &rep, &freq, &pres)?;
+        }
+        if let Some(mask) = &sample_req.bitmask {
+            let mask_t = b.from_host_bytes(
+                bytemuck::cast_slice(mask),
+                rinfer_core::Shape::new(&[rows, sample_req.mask_words])?,
+                DType::U32,
+            )?;
+            b.apply_token_bitmask(&mut logits_t, &mask_t)?;
+        }
+        let temps = b.from_host_bytes(
+            bytemuck::cast_slice(&sample_req.temperatures),
+            rinfer_core::Shape::new(&[rows])?,
+            DType::F32,
+        )?;
+        let tks = b.from_host_bytes(
+            bytemuck::cast_slice(&sample_req.top_ks),
+            rinfer_core::Shape::new(&[rows])?,
+            DType::U32,
+        )?;
+        let tps = b.from_host_bytes(
+            bytemuck::cast_slice(&sample_req.top_ps),
+            rinfer_core::Shape::new(&[rows])?,
+            DType::F32,
+        )?;
+        let mps = b.from_host_bytes(
+            bytemuck::cast_slice(&sample_req.min_ps),
+            rinfer_core::Shape::new(&[rows])?,
+            DType::F32,
+        )?;
+        let seeds = b.from_host_bytes(
+            bytemuck::cast_slice(&sample_req.seeds),
+            rinfer_core::Shape::new(&[rows])?,
+            DType::I64,
+        )?;
+        let mut out_t = b.alloc(rinfer_core::Shape::new(&[rows])?, DType::U32)?;
+        b.sample_logits(&logits_t, &temps, &tks, &tps, &mps, &seeds, &mut out_t)?;
+        let bytes = b.copy_to_host(&out_t)?;
+        Ok(bytemuck::cast_slice(&bytes).to_vec())
+    }
+
+    /// Launches a GPU-sampled forward pass asynchronously, returning `(out_tokens_tensor, StepHandle)`.
+    fn forward_batch_sampled_async(
+        &mut self,
+        batch: &ForwardBatch,
+        sample_req: &GpuSampleRequest,
+    ) -> Result<(Option<Tensor>, Box<dyn StepHandle>)> {
+        let ids = self.forward_batch_sampled(batch, sample_req)?;
+        if ids.is_empty() {
+            return Ok((None, Box::new(SyncStepHandle)));
+        }
+        let t = self.primary_backend().from_host_bytes(
+            bytemuck::cast_slice(&ids),
+            rinfer_core::Shape::new(&[ids.len()])?,
+            DType::U32,
+        )?;
+        Ok((Some(t), Box::new(SyncStepHandle)))
+    }
+
+    /// Returns both logits `[rows * V]` F32 and final hidden states `[rows * H]` F32.
+    fn forward_batch_logits_and_hidden(
+        &mut self,
+        batch: &ForwardBatch,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let logits = self.forward_batch(batch)?;
+        let rows = batch.last_token_indices.len();
+        Ok((logits, vec![0.0f32; rows * self.config().hidden_size]))
+    }
+
+    /// Compacts accepted KV cache slots (`src_slots[i]` -> `dst_slots[i]`) after tree verification.
+    fn compact_kv_slots(&mut self, src_slots: &[i32], dst_slots: &[i32]) -> Result<()> {
+        let b = Arc::clone(self.primary_backend());
+        let pool = self.kv_pool_mut();
+        b.compact_kv_slots(&mut pool.k_caches, &mut pool.v_caches, src_slots, dst_slots)
+    }
+
     fn embed_tokens_f32(&self, token_ids: &[u32]) -> Result<Vec<f32>>;
     fn swap_out_seq(&mut self, seq_id: u64, blocks: &[u32]) -> Result<()>;
     fn swap_in_seq(&mut self, seq_id: u64, blocks: &[u32]) -> Result<()>;
@@ -154,6 +280,9 @@ pub trait ModelExecutor: Send {
         blocks: &[u32],
     ) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, Option<SeqHybridState>)> {
         let backend = Arc::clone(self.primary_backend());
+        self.kv_pool_mut()
+            .hybrid_states
+            .sync_seq_to_host(seq_id, backend.as_ref())?;
         let kv = self.kv_pool().extract_blocks(backend.as_ref(), blocks)?;
         let hs = self.kv_pool().hybrid_states.snapshot_seq(seq_id);
         Ok((kv, hs))
@@ -181,6 +310,7 @@ pub fn build_prefill_eval_batch(token_ids: &[u32], block_size: usize) -> Forward
     ForwardBatch {
         total_tokens: n,
         input_ids: token_ids.to_vec(),
+        device_input_ids: None,
         input_embeds_f32: None,
         positions: (0..n as i32).collect(),
         positions_3d: None,
@@ -199,6 +329,8 @@ pub fn build_prefill_eval_batch(token_ids: &[u32], block_size: usize) -> Forward
         last_token_indices: if n == 0 { vec![] } else { vec![n - 1] },
         cow_copies: Vec::new(),
         lora_ids: None,
+        tree_attn_mask: None,
+        tree_mask_words: 0,
     }
 }
 
@@ -356,6 +488,31 @@ impl ModelExecutor for SingleDeviceExecutor {
     }
     fn forward_batch_greedy(&mut self, batch: &ForwardBatch) -> Result<Vec<u32>> {
         self.model.forward_greedy(batch, &mut self.kv_pool)
+    }
+    fn supports_async_overlap(&self) -> bool {
+        self.backend.supports_async_steps()
+    }
+    fn forward_batch_sampled(
+        &mut self,
+        batch: &ForwardBatch,
+        sample_req: &GpuSampleRequest,
+    ) -> Result<Vec<u32>> {
+        self.model.forward_sampled(batch, &mut self.kv_pool, sample_req)
+    }
+    fn forward_batch_sampled_async(
+        &mut self,
+        batch: &ForwardBatch,
+        sample_req: &GpuSampleRequest,
+    ) -> Result<(Option<Tensor>, Box<dyn StepHandle>)> {
+        self.model
+            .forward_sampled_async(batch, &mut self.kv_pool, sample_req)
+    }
+    fn forward_batch_logits_and_hidden(
+        &mut self,
+        batch: &ForwardBatch,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        self.model
+            .forward_logits_and_hidden(batch, &mut self.kv_pool)
     }
     fn embed_tokens_f32(&self, token_ids: &[u32]) -> Result<Vec<f32>> {
         self.model.embed_tokens_f32(token_ids)
@@ -654,6 +811,7 @@ pub fn split_batch_into_microbatches(
         mbs.push(ForwardBatch {
             total_tokens,
             input_ids,
+            device_input_ids: None,
             input_embeds_f32: embeds_f32,
             positions,
             positions_3d,
@@ -676,6 +834,8 @@ pub fn split_batch_into_microbatches(
                 Vec::new()
             },
             lora_ids: mb_lora_ids,
+            tree_attn_mask: None,
+            tree_mask_words: 0,
         });
         out_maps.push(out_map);
     }

@@ -1184,3 +1184,311 @@ kernel void full_attention(
         if (d < p.head_dim) store_elem(Out, q_base + d, p.out_dtype, acc[i] * inv);
     }
 }
+
+struct MlaCacheParams {
+    uint num_tokens;
+    uint r;
+    uint d_rope;
+    uint block_size;
+    float inv_scale;
+    int c_dtype;
+    int p_dtype;
+    int lc_dtype;
+};
+
+kernel void mla_cache_latent_kernel(
+    device const uchar* C_kv [[buffer(0)]],
+    device const uchar* K_pe [[buffer(1)]],
+    device uchar* LatentCache [[buffer(2)]],
+    device const int* SlotMap [[buffer(3)]],
+    constant MlaCacheParams& p [[buffer(4)]],
+    uint2 gid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint ti = gid.x;
+    if (ti >= p.num_tokens) return;
+    int slot = SlotMap[ti];
+    if (slot < 0) return;
+    uint lat_dim = p.r + p.d_rope;
+    uint blk = uint(slot) / p.block_size;
+    uint off = uint(slot) % p.block_size;
+    uint dst_base = (blk * p.block_size + off) * lat_dim;
+
+    for (uint d = tid; d < p.r; d += 256u) {
+        float v = load_elem(C_kv, ti * p.r + d, p.c_dtype) * p.inv_scale;
+        store_elem(LatentCache, dst_base + d, p.lc_dtype, v);
+    }
+    for (uint d = tid; d < p.d_rope; d += 256u) {
+        float v = load_elem(K_pe, ti * p.d_rope + d, p.p_dtype) * p.inv_scale;
+        store_elem(LatentCache, dst_base + p.r + d, p.lc_dtype, v);
+    }
+}
+
+struct MlaAttnParams {
+    uint num_seqs;
+    uint num_heads;
+    uint r;
+    uint d_rope;
+    uint block_size;
+    uint max_num_blocks;
+    uint is_prefill;
+    float scale;
+    float k_scale;
+    int qa_dtype;
+    int qp_dtype;
+    int lc_dtype;
+    int out_dtype;
+};
+
+kernel void mla_paged_attention_kernel(
+    device const uchar* Q_abs [[buffer(0)]],
+    device const uchar* Q_pe [[buffer(1)]],
+    device const uchar* LatentCache [[buffer(2)]],
+    device const int* BlockTables [[buffer(3)]],
+    device const int* MetaA [[buffer(4)]],
+    device const int* MetaB [[buffer(5)]],
+    device uchar* Out [[buffer(6)]],
+    constant MlaAttnParams& p [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint h = tgid.x;
+    uint tok = tgid.y;
+    if (h >= p.num_heads) return;
+
+    uint seq = tok;
+    uint kv_end = 0u;
+    if (p.is_prefill != 0u) {
+        bool found = false;
+        for (uint s = 0u; s < p.num_seqs; s++) {
+            uint q0 = uint(MetaA[s]);
+            uint q1 = uint(MetaA[s + 1u]);
+            if (tok >= q0 && tok < q1) {
+                uint q_len = q1 - q0;
+                uint prefix_len = uint(MetaB[s]) - q_len;
+                seq = s;
+                kv_end = prefix_len + (tok - q0) + 1u;
+                found = true;
+                break;
+            }
+        }
+        if (!found) return;
+    } else {
+        if (tok >= p.num_seqs) return;
+        int cl = MetaA[tok];
+        kv_end = cl > 0 ? uint(cl) : 0u;
+    }
+
+    uint lat_dim = p.r + p.d_rope;
+    uint qa_base = (tok * p.num_heads + h) * p.r;
+    uint qp_base = (tok * p.num_heads + h) * p.d_rope;
+
+    float qa_reg[8];
+    float acc[8];
+    float qp_reg[2];
+    uint n_r = (p.r + 127u) >> 7;
+    if (n_r > 8u) n_r = 8u;
+    uint n_p = (p.d_rope + 127u) >> 7;
+    if (n_p > 2u) n_p = 2u;
+
+    for (uint i = 0u; i < n_r; i++) {
+        uint d = tid + i * 128u;
+        qa_reg[i] = (d < p.r) ? load_elem(Q_abs, qa_base + d, p.qa_dtype) : 0.0f;
+        acc[i] = 0.0f;
+    }
+    for (uint i = 0u; i < n_p; i++) {
+        uint d = tid + i * 128u;
+        qp_reg[i] = (d < p.d_rope) ? load_elem(Q_pe, qp_base + d, p.qp_dtype) : 0.0f;
+    }
+
+    threadgroup float sg_sum[4];
+    float max_logit = -INFINITY;
+    float exp_sum = 0.0f;
+    device const int* seq_bt = BlockTables + seq * p.max_num_blocks;
+    uint sg = tid >> 5;
+    uint lane = tid & 31u;
+
+    for (uint kv_pos = 0u; kv_pos < kv_end; kv_pos++) {
+        uint phys_blk = uint(seq_bt[kv_pos / p.block_size]);
+        uint blk_off = kv_pos % p.block_size;
+        uint lc_base = (phys_blk * p.block_size + blk_off) * lat_dim;
+
+        float lv_reg[8];
+        float pd = 0.0f;
+        for (uint i = 0u; i < n_r; i++) {
+            uint d = tid + i * 128u;
+            if (d < p.r) {
+                float lv = load_elem(LatentCache, lc_base + d, p.lc_dtype);
+                lv_reg[i] = lv;
+                pd += qa_reg[i] * lv;
+            } else {
+                lv_reg[i] = 0.0f;
+            }
+        }
+        for (uint i = 0u; i < n_p; i++) {
+            uint d = tid + i * 128u;
+            if (d < p.d_rope) {
+                pd += qp_reg[i] * load_elem(LatentCache, lc_base + p.r + d, p.lc_dtype);
+            }
+        }
+        float sp = simd_sum(pd);
+        if (lane == 0u) sg_sum[sg] = sp;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            sg_sum[0] = (sg_sum[0] + sg_sum[1]) + (sg_sum[2] + sg_sum[3]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float logit = sg_sum[0] * p.scale * p.k_scale;
+        float nm = max(max_logit, logit);
+        float resc = isfinite(max_logit) ? exp(max_logit - nm) : 0.0f;
+        float prob = exp(logit - nm);
+        exp_sum = exp_sum * resc + prob;
+        for (uint i = 0u; i < n_r; i++) {
+            acc[i] = acc[i] * resc + prob * (lv_reg[i] * p.k_scale);
+        }
+        max_logit = nm;
+    }
+
+    float inv = (exp_sum > 0.0f) ? (1.0f / exp_sum) : 0.0f;
+    uint out_base = (tok * p.num_heads + h) * p.r;
+    for (uint i = 0u; i < n_r; i++) {
+        uint d = tid + i * 128u;
+        if (d < p.r) {
+            store_elem(Out, out_base + d, p.out_dtype, acc[i] * inv);
+        }
+    }
+}
+
+struct PagedAttnTreeParams {
+    uint n_tree;
+    uint prefix_len;
+    uint num_q_heads;
+    uint num_kv_heads;
+    uint head_dim;
+    uint block_size;
+    uint mask_words;
+    uint sliding_window;
+    float scale;
+    float logit_softcap;
+    float k_scale;
+    float v_scale;
+    int q_dtype;
+    int kv_dtype;
+    int out_dtype;
+};
+
+// Grid: (num_q_heads, n_tree, 1), TG: (32, 1, 1)
+kernel void paged_attention_tree_kernel(
+    device const uchar* Q [[buffer(0)]],
+    device const uchar* K_cache [[buffer(1)]],
+    device const uchar* V_cache [[buffer(2)]],
+    device const int* BlockTables [[buffer(3)]],
+    device const uint* TreeMask [[buffer(4)]],
+    device uchar* Out [[buffer(5)]],
+    constant PagedAttnTreeParams& p [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    uint qh = tgid.x;
+    uint qi = tgid.y;
+    if (qh >= p.num_q_heads || qi >= p.n_tree) return;
+    uint gqa_ratio = p.num_q_heads / p.num_kv_heads;
+    uint kvh = qh / gqa_ratio;
+    uint q_base = (qi * p.num_q_heads + qh) * p.head_dim;
+
+    float q_reg[16];
+    float acc[16];
+    uint n_iters = (p.head_dim + 31u) >> 5;
+    if (n_iters > 16u) n_iters = 16u;
+    for (uint i = 0u; i < n_iters; i++) {
+        uint d = lane + i * 32u;
+        q_reg[i] = (d < p.head_dim) ? load_elem(Q, q_base + d, p.q_dtype) : 0.0f;
+        acc[i] = 0.0f;
+    }
+
+    uint kv_start = (p.sliding_window > 0u && p.prefix_len > p.sliding_window)
+        ? (p.prefix_len - p.sliding_window) : 0u;
+    uint prefix_span = p.prefix_len - kv_start;
+    uint total_scan = prefix_span + p.n_tree;
+    device const uint* m_row = TreeMask + qi * p.mask_words;
+
+    float max_logit = -INFINITY;
+    float exp_sum = 0.0f;
+
+    for (uint s = 0u; s < total_scan; s++) {
+        uint kv_pos;
+        if (s < prefix_span) {
+            kv_pos = kv_start + s;
+        } else {
+            uint j = s - prefix_span;
+            if (((m_row[j >> 5] >> (j & 31u)) & 1u) == 0u) continue;
+            kv_pos = p.prefix_len + j;
+        }
+        uint phys_blk = uint(BlockTables[kv_pos / p.block_size]);
+        uint blk_off = kv_pos % p.block_size;
+        uint kv_base = ((phys_blk * p.num_kv_heads + kvh) * p.block_size + blk_off) * p.head_dim;
+
+        float pd = 0.0f;
+        for (uint i = 0u; i < n_iters; i++) {
+            uint d = lane + i * 32u;
+            if (d < p.head_dim) pd += q_reg[i] * load_elem(K_cache, kv_base + d, p.kv_dtype);
+        }
+        float logit = simd_sum(pd) * p.scale * p.k_scale;
+        if (p.logit_softcap > 0.0f) logit = p.logit_softcap * tanh(logit / p.logit_softcap);
+
+        float nm = max(max_logit, logit);
+        float resc = isfinite(max_logit) ? exp(max_logit - nm) : 0.0f;
+        float prob = exp(logit - nm);
+        exp_sum = exp_sum * resc + prob;
+        for (uint i = 0u; i < n_iters; i++) {
+            uint d = lane + i * 32u;
+            if (d < p.head_dim) {
+                float vv = load_elem(V_cache, kv_base + d, p.kv_dtype) * p.v_scale;
+                acc[i] = acc[i] * resc + prob * vv;
+            }
+        }
+        max_logit = nm;
+    }
+
+    float inv = (exp_sum > 0.0f) ? (1.0f / exp_sum) : 0.0f;
+    for (uint i = 0u; i < n_iters; i++) {
+        uint d = lane + i * 32u;
+        if (d < p.head_dim) store_elem(Out, q_base + d, p.out_dtype, acc[i] * inv);
+    }
+}
+
+struct KvSlotTransferParams {
+    uint num_slots;
+    uint num_kv_heads;
+    uint block_size;
+    uint row_bytes;
+    uint dir;
+};
+
+// Grid: (num_slots, num_kv_heads, 1), TG: (128, 1, 1)
+kernel void kv_slot_transfer_kernel(
+    device uchar* Cache [[buffer(0)]],
+    device uchar* Staging [[buffer(1)]],
+    device const int* Slots [[buffer(2)]],
+    constant KvSlotTransferParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint si = tgid.x;
+    uint h = tgid.y;
+    if (si >= p.num_slots || h >= p.num_kv_heads) return;
+    int slot = Slots[si];
+    if (slot < 0) return;
+    uint blk = uint(slot) / p.block_size;
+    uint off = uint(slot) % p.block_size;
+    uint c_off = ((blk * p.num_kv_heads + h) * p.block_size + off) * p.row_bytes;
+    uint t_off = (si * p.num_kv_heads + h) * p.row_bytes;
+    for (uint b = tid; b < p.row_bytes; b += 128u) {
+        if (p.dir == 0u) {
+            Staging[t_off + b] = Cache[c_off + b];
+        } else {
+            Cache[c_off + b] = Staging[t_off + b];
+        }
+    }
+}

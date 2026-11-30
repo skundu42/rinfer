@@ -3279,3 +3279,316 @@ kernel void quant_embedding_gather_affine4(
         }
     }
 }
+
+// ============================================================================
+// NVIDIA NVFP4: qdata [N, K/2] U8 (2 nibbles/byte),
+//               block_scales [N, K/16] F8E4M3, scalar tensor_scale F32
+// ============================================================================
+struct NvFp4Params {
+    uint M;
+    uint N;
+    uint K;
+    float tensor_scale;
+    int a_dtype;
+    int out_dtype;
+};
+
+inline float fp4_dot_uint_vec4(uint packed, float4 a_lo, float4 a_hi) {
+    float4 w_lo = float4(
+        FP4_E2M1_LUT[packed & 0xFu],
+        FP4_E2M1_LUT[(packed >> 4) & 0xFu],
+        FP4_E2M1_LUT[(packed >> 8) & 0xFu],
+        FP4_E2M1_LUT[(packed >> 12) & 0xFu]
+    );
+    float4 w_hi = float4(
+        FP4_E2M1_LUT[(packed >> 16) & 0xFu],
+        FP4_E2M1_LUT[(packed >> 20) & 0xFu],
+        FP4_E2M1_LUT[(packed >> 24) & 0xFu],
+        FP4_E2M1_LUT[(packed >> 28) & 0xFu]
+    );
+    return dot(a_lo, w_lo) + dot(a_hi, w_hi);
+}
+
+template<typename ElemT, typename Vec4T>
+inline void quant_matmul_nvfp4_m1_r4_impl(
+    device const ElemT* A,
+    device const uchar* QData,
+    device const uchar* BlockScales,
+    device ElemT* C,
+    constant NvFp4Params& p,
+    uint2 tgid,
+    uint2 tid
+) {
+    uint n0 = (tgid.x * 2u + tid.y) * 4u;
+    if (n0 >= p.N) return;
+    uint lane = tid.x;
+    uint nb = p.K >> 4;
+    uint k2 = p.K >> 1;
+
+    device const uint* qd0 = reinterpret_cast<device const uint*>(QData + min(n0 + 0u, p.N - 1u) * k2);
+    device const uint* qd1 = reinterpret_cast<device const uint*>(QData + min(n0 + 1u, p.N - 1u) * k2);
+    device const uint* qd2 = reinterpret_cast<device const uint*>(QData + min(n0 + 2u, p.N - 1u) * k2);
+    device const uint* qd3 = reinterpret_cast<device const uint*>(QData + min(n0 + 3u, p.N - 1u) * k2);
+    device const uchar* sc0 = BlockScales + min(n0 + 0u, p.N - 1u) * nb;
+    device const uchar* sc1 = BlockScales + min(n0 + 1u, p.N - 1u) * nb;
+    device const uchar* sc2 = BlockScales + min(n0 + 2u, p.N - 1u) * nb;
+    device const uchar* sc3 = BlockScales + min(n0 + 3u, p.N - 1u) * nb;
+
+    device const Vec4T* a4 = reinterpret_cast<device const Vec4T*>(A);
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc2 = 0.0f;
+    float acc3 = 0.0f;
+
+    for (uint b = lane; b < nb; b += 32u) {
+        uint v_off = b * 4u;
+        float4 av0 = float4(a4[v_off + 0u]);
+        float4 av1 = float4(a4[v_off + 1u]);
+        float4 av2 = float4(a4[v_off + 2u]);
+        float4 av3 = float4(a4[v_off + 3u]);
+
+        uint b2 = b * 2u;
+        float s0 = fp8_e4m3_to_float(sc0[b]) * p.tensor_scale;
+        acc0 += s0 * (fp4_dot_uint_vec4(qd0[b2], av0, av1) + fp4_dot_uint_vec4(qd0[b2 + 1u], av2, av3));
+        float s1 = fp8_e4m3_to_float(sc1[b]) * p.tensor_scale;
+        acc1 += s1 * (fp4_dot_uint_vec4(qd1[b2], av0, av1) + fp4_dot_uint_vec4(qd1[b2 + 1u], av2, av3));
+        float s2 = fp8_e4m3_to_float(sc2[b]) * p.tensor_scale;
+        acc2 += s2 * (fp4_dot_uint_vec4(qd2[b2], av0, av1) + fp4_dot_uint_vec4(qd2[b2 + 1u], av2, av3));
+        float s3 = fp8_e4m3_to_float(sc3[b]) * p.tensor_scale;
+        acc3 += s3 * (fp4_dot_uint_vec4(qd3[b2], av0, av1) + fp4_dot_uint_vec4(qd3[b2 + 1u], av2, av3));
+    }
+
+    float sum0 = simd_sum(acc0);
+    float sum1 = simd_sum(acc1);
+    float sum2 = simd_sum(acc2);
+    float sum3 = simd_sum(acc3);
+    if (lane == 0u) {
+        C[n0] = ElemT(sum0);
+        if (n0 + 1u < p.N) C[n0 + 1u] = ElemT(sum1);
+        if (n0 + 2u < p.N) C[n0 + 2u] = ElemT(sum2);
+        if (n0 + 3u < p.N) C[n0 + 3u] = ElemT(sum3);
+    }
+}
+
+kernel void quant_matmul_nvfp4_m1_f16_r4(
+    device const half* A [[buffer(0)]],
+    device const uchar* QData [[buffer(1)]],
+    device const uchar* BlockScales [[buffer(2)]],
+    device half* C [[buffer(3)]],
+    constant NvFp4Params& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    quant_matmul_nvfp4_m1_r4_impl<half, half4>(A, QData, BlockScales, C, p, tgid, tid);
+}
+
+kernel void quant_matmul_nvfp4_m1_bf16_r4(
+    device const bfloat* A [[buffer(0)]],
+    device const uchar* QData [[buffer(1)]],
+    device const uchar* BlockScales [[buffer(2)]],
+    device bfloat* C [[buffer(3)]],
+    constant NvFp4Params& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    quant_matmul_nvfp4_m1_r4_impl<bfloat, bfloat4>(A, QData, BlockScales, C, p, tgid, tid);
+}
+
+kernel void quant_matmul_nvfp4_m1_f32_r4(
+    device const float* A [[buffer(0)]],
+    device const uchar* QData [[buffer(1)]],
+    device const uchar* BlockScales [[buffer(2)]],
+    device float* C [[buffer(3)]],
+    constant NvFp4Params& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    quant_matmul_nvfp4_m1_r4_impl<float, float4>(A, QData, BlockScales, C, p, tgid, tid);
+}
+
+kernel void quant_matmul_nvfp4_b4_f16(
+    device const half* A [[buffer(0)]],
+    device const uchar* QData [[buffer(1)]],
+    device const uchar* BlockScales [[buffer(2)]],
+    device half* C [[buffer(3)]],
+    constant NvFp4Params& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    uint n = tgid.x * 4u + tid.y;
+    if (n >= p.N) return;
+    uint lane = tid.x;
+    uint nb = p.K >> 4;
+    uint k2 = p.K >> 1;
+    uint k4 = p.K >> 2;
+    device const uint* row_qd = reinterpret_cast<device const uint*>(QData + n * k2);
+    device const uchar* row_sc = BlockScales + n * nb;
+
+    uint r1 = min(1u, p.M - 1u);
+    uint r2 = min(2u, p.M - 1u);
+    uint r3 = min(3u, p.M - 1u);
+    device const half4* a0 = reinterpret_cast<device const half4*>(A);
+    device const half4* a1 = a0 + r1 * k4;
+    device const half4* a2 = a0 + r2 * k4;
+    device const half4* a3 = a0 + r3 * k4;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc2 = 0.0f;
+    float acc3 = 0.0f;
+
+    for (uint b = lane; b < nb; b += 32u) {
+        float sc = fp8_e4m3_to_float(row_sc[b]) * p.tensor_scale;
+        uint w0_p = row_qd[b * 2u];
+        uint w1_p = row_qd[b * 2u + 1u];
+        float4 d0 = sc * float4(
+            FP4_E2M1_LUT[w0_p & 0xFu], FP4_E2M1_LUT[(w0_p >> 4) & 0xFu],
+            FP4_E2M1_LUT[(w0_p >> 8) & 0xFu], FP4_E2M1_LUT[(w0_p >> 12) & 0xFu]
+        );
+        float4 d1 = sc * float4(
+            FP4_E2M1_LUT[(w0_p >> 16) & 0xFu], FP4_E2M1_LUT[(w0_p >> 20) & 0xFu],
+            FP4_E2M1_LUT[(w0_p >> 24) & 0xFu], FP4_E2M1_LUT[(w0_p >> 28) & 0xFu]
+        );
+        float4 d2 = sc * float4(
+            FP4_E2M1_LUT[w1_p & 0xFu], FP4_E2M1_LUT[(w1_p >> 4) & 0xFu],
+            FP4_E2M1_LUT[(w1_p >> 8) & 0xFu], FP4_E2M1_LUT[(w1_p >> 12) & 0xFu]
+        );
+        float4 d3 = sc * float4(
+            FP4_E2M1_LUT[(w1_p >> 16) & 0xFu], FP4_E2M1_LUT[(w1_p >> 20) & 0xFu],
+            FP4_E2M1_LUT[(w1_p >> 24) & 0xFu], FP4_E2M1_LUT[(w1_p >> 28) & 0xFu]
+        );
+        uint v_off = b * 4u;
+        acc0 += dot(float4(a0[v_off]), d0) + dot(float4(a0[v_off + 1u]), d1)
+              + dot(float4(a0[v_off + 2u]), d2) + dot(float4(a0[v_off + 3u]), d3);
+        acc1 += dot(float4(a1[v_off]), d0) + dot(float4(a1[v_off + 1u]), d1)
+              + dot(float4(a1[v_off + 2u]), d2) + dot(float4(a1[v_off + 3u]), d3);
+        acc2 += dot(float4(a2[v_off]), d0) + dot(float4(a2[v_off + 1u]), d1)
+              + dot(float4(a2[v_off + 2u]), d2) + dot(float4(a2[v_off + 3u]), d3);
+        acc3 += dot(float4(a3[v_off]), d0) + dot(float4(a3[v_off + 1u]), d1)
+              + dot(float4(a3[v_off + 2u]), d2) + dot(float4(a3[v_off + 3u]), d3);
+    }
+
+    float s0 = simd_sum(acc0);
+    float s1 = simd_sum(acc1);
+    float s2 = simd_sum(acc2);
+    float s3 = simd_sum(acc3);
+    if (lane == 0u) {
+        C[n] = half(s0);
+        if (p.M > 1u) C[p.N + n] = half(s1);
+        if (p.M > 2u) C[2u * p.N + n] = half(s2);
+        if (p.M > 3u) C[3u * p.N + n] = half(s3);
+    }
+}
+
+template<uint MAX_M>
+inline void quant_matmul_nvfp4_batched_impl(
+    device const uchar* A,
+    device const uchar* QData,
+    device const uchar* BlockScales,
+    device uchar* C,
+    constant NvFp4Params& p,
+    uint2 tgid,
+    uint2 tid
+) {
+    uint n = tgid.x * 4u + tid.y;
+    if (n >= p.N) return;
+    uint lane = tid.x;
+    uint nb = p.K >> 4;
+    uint k2 = p.K >> 1;
+    device const uint* row_qd = reinterpret_cast<device const uint*>(QData + n * k2);
+    device const uchar* row_sc = BlockScales + n * nb;
+
+    float acc[MAX_M];
+    for (uint mi = 0u; mi < MAX_M; mi++) acc[mi] = 0.0f;
+
+    for (uint b = lane; b < nb; b += 32u) {
+        float sc = fp8_e4m3_to_float(row_sc[b]) * p.tensor_scale;
+        uint w0_p = row_qd[b * 2u];
+        uint w1_p = row_qd[b * 2u + 1u];
+        float w[16];
+        for (uint j = 0u; j < 8u; j++) {
+            w[j] = sc * FP4_E2M1_LUT[(w0_p >> (j * 4u)) & 0xFu];
+            w[8u + j] = sc * FP4_E2M1_LUT[(w1_p >> (j * 4u)) & 0xFu];
+        }
+        uint k_base = b * 16u;
+        for (uint mi = 0u; mi < p.M; mi++) {
+            uint a_base = mi * p.K + k_base;
+            float bsum = 0.0f;
+            for (uint j = 0u; j < 16u; j++) {
+                bsum += load_elem(A, a_base + j, p.a_dtype) * w[j];
+            }
+            acc[mi] += bsum;
+        }
+    }
+
+    for (uint mi = 0u; mi < p.M; mi++) {
+        float s = simd_sum(acc[mi]);
+        if (lane == 0u) {
+            store_elem(C, mi * p.N + n, p.out_dtype, s);
+        }
+    }
+}
+
+kernel void quant_matmul_nvfp4_batched_4(
+    device const uchar* A [[buffer(0)]],
+    device const uchar* QData [[buffer(1)]],
+    device const uchar* BlockScales [[buffer(2)]],
+    device uchar* C [[buffer(3)]],
+    constant NvFp4Params& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    quant_matmul_nvfp4_batched_impl<4>(A, QData, BlockScales, C, p, tgid, tid);
+}
+
+kernel void quant_matmul_nvfp4_batched_8(
+    device const uchar* A [[buffer(0)]],
+    device const uchar* QData [[buffer(1)]],
+    device const uchar* BlockScales [[buffer(2)]],
+    device uchar* C [[buffer(3)]],
+    constant NvFp4Params& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    quant_matmul_nvfp4_batched_impl<8>(A, QData, BlockScales, C, p, tgid, tid);
+}
+
+kernel void quant_matmul_nvfp4(
+    device const uchar* A [[buffer(0)]],
+    device const uchar* QData [[buffer(1)]],
+    device const uchar* BlockScales [[buffer(2)]],
+    device uchar* C [[buffer(3)]],
+    constant NvFp4Params& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    uint m = tgid.y;
+    uint n = tgid.x * 4u + tid.y;
+    if (m >= p.M || n >= p.N) return;
+
+    uint lane = tid.x;
+    uint nb = p.K / 16u;
+    device const uchar* row_qd = QData + (n * (p.K / 2u));
+    device const uchar* row_sc = BlockScales + (n * nb);
+    uint a_base = m * p.K;
+
+    float sum = 0.0f;
+    for (uint b = lane; b < nb; b += 32u) {
+        float sc = fp8_e4m3_to_float(row_sc[b]) * p.tensor_scale;
+        uint base_b = b * 8u;
+        uint base_k = a_base + b * 16u;
+        float bsum = 0.0f;
+        for (uint l = 0u; l < 8u; l++) {
+            uchar byte_v = row_qd[base_b + l];
+            float w0 = FP4_E2M1_LUT[byte_v & 0x0Fu];
+            float w1 = FP4_E2M1_LUT[(byte_v >> 4) & 0x0Fu];
+            bsum += load_elem(A, base_k + l * 2u, p.a_dtype) * w0
+                  + load_elem(A, base_k + l * 2u + 1u, p.a_dtype) * w1;
+        }
+        sum += bsum * sc;
+    }
+    sum = simd_sum(sum);
+    if (lane == 0u) {
+        store_elem(C, m * p.N + n, p.out_dtype, sum);
+    }
+}

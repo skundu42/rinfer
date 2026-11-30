@@ -324,8 +324,47 @@ fn parse_speculative(
                 num_spec_tokens: num_tokens.max(1),
             })
         }
+        "eagle" => {
+            let m = model.ok_or_else(|| {
+                RinferError::InvalidArgument(
+                    "--speculative-model <PATH> required with --speculative-method eagle".into(),
+                )
+            })?;
+            Ok(SpeculativeConfig::Eagle {
+                model_path: m,
+                depth: num_tokens.clamp(1, 8),
+                top_k: 4,
+                max_tree_nodes: 16,
+            })
+        }
+        other if other.starts_with("eagle:") => {
+            let parts: Vec<&str> = method.split(':').collect();
+            let path = parts
+                .get(1)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    RinferError::InvalidArgument(
+                        "expected eagle:<path>[:<depth>:<topk>]".into(),
+                    )
+                })?
+                .to_string();
+            let depth = parts
+                .get(2)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or_else(|| num_tokens.clamp(1, 8));
+            let top_k = parts
+                .get(3)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(4);
+            Ok(SpeculativeConfig::Eagle {
+                model_path: path,
+                depth: depth.clamp(1, 8),
+                top_k: top_k.max(1),
+                max_tree_nodes: 16,
+            })
+        }
         other => Err(RinferError::InvalidArgument(format!(
-            "unknown --speculative-method '{other}' (expected none|ngram|draft|mtp)"
+            "unknown --speculative-method '{other}' (expected none|ngram|draft|mtp|eagle)"
         ))),
     }
 }
@@ -1223,6 +1262,10 @@ fn cmd_inspect(model: &str) -> Result<()> {
                 num_kv_heads,
                 head_dim,
             } => 2 * num_kv_heads * head_dim * cfg.compute_dtype.size_bytes(),
+            KvLayerSpec::MlaLatent {
+                kv_lora_rank,
+                qk_rope_head_dim,
+            } => (kv_lora_rank + qk_rope_head_dim) * cfg.compute_dtype.size_bytes(),
             KvLayerSpec::SharedFrom(_) | KvLayerSpec::None => 0,
         })
         .sum();

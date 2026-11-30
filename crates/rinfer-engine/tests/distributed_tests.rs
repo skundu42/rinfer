@@ -218,6 +218,7 @@ fn test_distributed_kv_swap_and_hybrid_state_cleanup() {
             sampler: SamplerState::new(Some(1), &toks),
             stop_matcher: StopStringMatcher::new(vec![]),
             guided: None,
+            pending_forced_tokens: Vec::new(),
             lora_id: None,
             tx,
             admitted_at: std::time::Instant::now(),

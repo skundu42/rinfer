@@ -8,18 +8,22 @@ use crate::sampler::{
 };
 use crate::scheduler::{ActiveSequence, ContinuousScheduler, MultimodalData, StreamDelta};
 use crate::speculative::{
-    propose_ngram_tokens, verify_draft_greedy, verify_draft_stochastic, SpeculativeConfig,
+    propose_ngram_tokens, verify_draft_greedy, verify_draft_stochastic, verify_draft_tree_greedy,
+    verify_draft_tree_stochastic, SpeculativeConfig,
 };
 use crate::tokenizer::{ChatMessage, RinferTokenizer, StreamingDecoder};
 use parking_lot::RwLock;
-use rinfer_core::{ComputeBackend, DType, DeviceId, Result, RinferError, RopeScaling};
+use rand::Rng;
+use rinfer_core::{
+    ComputeBackend, DType, DeviceId, Result, RinferError, RopeScaling, StepHandle, Tensor,
+};
 use rinfer_formats::{
     resolve_model_path_with_download, ResolvedModel, WeightSource,
 };
 use rinfer_kv::{DiskKvOffloader, DiskOffloadStats, KvStats};
 use rinfer_models::{
     cosine_similarity, pool_and_normalize, AudioEncoder, BertEncoderConfig, DiffusionPipeline,
-    ForwardBatch, ModelConfig, PoolingType, VisionEncoder,
+    EagleDraftModel, ForwardBatch, GpuSampleRequest, ModelConfig, PoolingType, VisionEncoder,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -551,6 +555,9 @@ impl EngineHandle {
         } else if let Some(ref choices) = req.sampling.guided_choice {
             let c = GuidedConstraint::from_choices(choices.clone())?;
             Some(crate::guided::GuidedState::new(&c))
+        } else if let Some(ref gram) = req.sampling.guided_grammar {
+            let c = GuidedConstraint::from_grammar(gram)?;
+            Some(crate::guided::GuidedState::new(&c))
         } else {
             None
         };
@@ -569,6 +576,7 @@ impl EngineHandle {
             sampler,
             stop_matcher,
             guided,
+            pending_forced_tokens: Vec::new(),
             lora_id: None,
             tx: delta_tx,
             admitted_at: std::time::Instant::now(),
@@ -1004,7 +1012,27 @@ impl InferenceEngine {
             _ => None,
         };
 
-        let mut eng = Self::start_with_executor_and_spec(
+        let eagle_draft: Option<EagleDraftModel> = match &cfg.speculative {
+            SpeculativeConfig::Eagle { model_path, .. } => {
+                let e_res = resolve_model_path_with_download(model_path, cfg.auto_download)?;
+                let dir = match &e_res {
+                    ResolvedModel::SafetensorsDir(d) => d.clone(),
+                    ResolvedModel::GgufFile(_) => {
+                        return Err(RinferError::InvalidArgument(
+                            "EAGLE draft model requires a safetensors directory".into(),
+                        ));
+                    }
+                };
+                Some(EagleDraftModel::load_from_dir(
+                    &dir,
+                    executor.config(),
+                    Arc::clone(executor.primary_backend()),
+                )?)
+            }
+            _ => None,
+        };
+
+        let mut eng = Self::start_with_executor_and_eagle(
             cfg.model.clone(),
             executor,
             tokenizer,
@@ -1012,6 +1040,7 @@ impl InferenceEngine {
             vision,
             None,
             draft_executor,
+            eagle_draft,
         )?;
         eng.handle.audio = audio;
         Ok(eng)
@@ -1025,7 +1054,7 @@ impl InferenceEngine {
         vision: Option<Arc<dyn VisionEncoder>>,
         diffusion: Option<Arc<dyn DiffusionPipeline>>,
     ) -> Result<Self> {
-        Self::start_with_executor_and_spec(
+        Self::start_with_executor_and_eagle(
             model_name,
             executor,
             tokenizer,
@@ -1033,10 +1062,33 @@ impl InferenceEngine {
             vision,
             diffusion,
             None,
+            None,
         )
     }
 
     pub fn start_with_executor_and_spec(
+        model_name: String,
+        executor: Box<dyn ModelExecutor>,
+        tokenizer: Arc<RinferTokenizer>,
+        cfg: EngineConfig,
+        vision: Option<Arc<dyn VisionEncoder>>,
+        diffusion: Option<Arc<dyn DiffusionPipeline>>,
+        draft_executor: Option<Box<dyn ModelExecutor>>,
+    ) -> Result<Self> {
+        Self::start_with_executor_and_eagle(
+            model_name,
+            executor,
+            tokenizer,
+            cfg,
+            vision,
+            diffusion,
+            draft_executor,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_executor_and_eagle(
         model_name: String,
         mut executor: Box<dyn ModelExecutor>,
         tokenizer: Arc<RinferTokenizer>,
@@ -1044,6 +1096,7 @@ impl InferenceEngine {
         vision: Option<Arc<dyn VisionEncoder>>,
         diffusion: Option<Arc<dyn DiffusionPipeline>>,
         mut draft_executor: Option<Box<dyn ModelExecutor>>,
+        eagle_draft: Option<EagleDraftModel>,
     ) -> Result<Self> {
         let model_cfg = executor.config().clone();
         let num_kv_blocks = executor.kv_pool().num_blocks;
@@ -1207,6 +1260,7 @@ impl InferenceEngine {
                     rinfer_kv::KvCacheManager::new(pool.num_blocks, pool.block_size, true)
                 });
                 let spec_cfg = cfg.speculative.clone();
+                let mut eagle_hidden_cache: HashMap<u64, Vec<f32>> = HashMap::new();
 
                 let cancel_sequence = |sid: u64,
                                        sched: &mut ContinuousScheduler,
@@ -1231,8 +1285,210 @@ impl InferenceEngine {
                     let _ = out_tx.send(OutputMsg::Remove(sid));
                 };
 
+                struct PendingAsyncStep {
+                    out_ids_tensor: Tensor,
+                    handle: Box<dyn StepHandle>,
+                    output_seq_ids: Vec<u64>,
+                    prefill_progress: Vec<(u64, usize)>,
+                    cancelled_seqs: Vec<u64>,
+                    deferred_frees: Vec<u64>,
+                }
+
+                let build_gpu_sample_req = |output_seq_ids: &[u64],
+                                            sched: &mut ContinuousScheduler,
+                                            vocab_opt: Option<&crate::guided::VocabTokenTable>,
+                                            eos: &[u32],
+                                            v_size: usize|
+                 -> GpuSampleRequest {
+                    let b = output_seq_ids.len();
+                    let mut apply_penalties = false;
+                    let mut hist_stride = 0usize;
+                    let mut any_guided = false;
+                    for sid in output_seq_ids {
+                        if let Some(seq) = sched.running.iter().find(|s| s.seq_id == *sid) {
+                            let has_p = (seq.params.repetition_penalty - 1.0).abs() >= 1e-6
+                                || seq.params.frequency_penalty != 0.0
+                                || seq.params.presence_penalty != 0.0;
+                            if has_p {
+                                apply_penalties = true;
+                                hist_stride = hist_stride.max(seq.sampler.token_counts.len());
+                            }
+                            if seq.guided.is_some() {
+                                any_guided = true;
+                            }
+                        }
+                    }
+                    let mask_words = if any_guided && vocab_opt.is_some() {
+                        v_size.div_ceil(32)
+                    } else {
+                        0
+                    };
+                    let mut bitmask = if mask_words > 0 {
+                        Some(vec![!0u32; b * mask_words])
+                    } else {
+                        None
+                    };
+                    let mut history_tokens = if apply_penalties && hist_stride > 0 {
+                        vec![u32::MAX; b * hist_stride]
+                    } else {
+                        Vec::new()
+                    };
+                    let mut history_counts = if apply_penalties && hist_stride > 0 {
+                        vec![0u32; b * hist_stride]
+                    } else {
+                        Vec::new()
+                    };
+                    let mut rep_penalties = Vec::with_capacity(b);
+                    let mut freq_penalties = Vec::with_capacity(b);
+                    let mut pres_penalties = Vec::with_capacity(b);
+                    let mut temperatures = Vec::with_capacity(b);
+                    let mut top_ks = Vec::with_capacity(b);
+                    let mut top_ps = Vec::with_capacity(b);
+                    let mut min_ps = Vec::with_capacity(b);
+                    let mut seeds = Vec::with_capacity(b);
+
+                    for (bi, sid) in output_seq_ids.iter().enumerate() {
+                        if let Some(seq) = sched.running.iter_mut().find(|s| s.seq_id == *sid) {
+                            if apply_penalties && hist_stride > 0 {
+                                let base = bi * hist_stride;
+                                for (k, (&tok, &cnt)) in
+                                    seq.sampler.token_counts.iter().enumerate()
+                                {
+                                    history_tokens[base + k] = tok;
+                                    history_counts[base + k] = cnt;
+                                }
+                            }
+                            if let (Some(ref mut bm), Some(g), Some(vt)) =
+                                (bitmask.as_mut(), seq.guided.as_ref(), vocab_opt)
+                            {
+                                let seq_mask = g.compute_bitmask(vt, eos);
+                                let copy_len = mask_words.min(seq_mask.len());
+                                bm[bi * mask_words..bi * mask_words + copy_len]
+                                    .copy_from_slice(&seq_mask[..copy_len]);
+                            }
+                            rep_penalties.push(seq.params.repetition_penalty);
+                            freq_penalties.push(seq.params.frequency_penalty);
+                            pres_penalties.push(seq.params.presence_penalty);
+                            temperatures.push(seq.params.temperature);
+                            top_ks.push(seq.params.top_k as u32);
+                            top_ps.push(seq.params.top_p);
+                            min_ps.push(seq.params.min_p);
+                            seeds.push(seq.sampler.rng.random::<u64>());
+                        } else {
+                            rep_penalties.push(1.0);
+                            freq_penalties.push(0.0);
+                            pres_penalties.push(0.0);
+                            temperatures.push(0.0);
+                            top_ks.push(0);
+                            top_ps.push(1.0);
+                            min_ps.push(0.0);
+                            seeds.push(0);
+                        }
+                    }
+
+                    GpuSampleRequest {
+                        history_tokens,
+                        history_counts,
+                        hist_stride,
+                        rep_penalties,
+                        freq_penalties,
+                        pres_penalties,
+                        apply_penalties,
+                        bitmask,
+                        mask_words,
+                        temperatures,
+                        top_ks,
+                        top_ps,
+                        min_ps,
+                        seeds,
+                    }
+                };
+
+                let drain_pending_step = |step_async: PendingAsyncStep,
+                                          sched: &mut ContinuousScheduler,
+                                          exec: &mut dyn ModelExecutor,
+                                          defer_kv_free: bool|
+                 -> Vec<u64> {
+                    let wait_res = step_async.handle.wait();
+                    let read_res = wait_res.and_then(|_| {
+                        exec.primary_backend()
+                            .copy_to_host_unsynced(&step_async.out_ids_tensor)
+                    });
+                    for sid in step_async.deferred_frees {
+                        sched.kv_mgr.free_sequence(sid);
+                        exec.free_seq_state(sid);
+                    }
+                    let sampled_ids: Vec<u32> = match read_res {
+                        Ok(bytes) => bytemuck::cast_slice(&bytes).to_vec(),
+                        Err(e) => {
+                            tracing::error!("async forward_batch error: {e}");
+                            for seq in sched.running.drain(..) {
+                                let _ = out_tx.send(OutputMsg::Error {
+                                    seq_id: seq.seq_id,
+                                    prompt_tokens: seq.prompt_tokens.len(),
+                                    completion_tokens: seq.generated_tokens.len(),
+                                    reason: format!("error: {e}"),
+                                });
+                                sched.kv_mgr.free_sequence(seq.seq_id);
+                                exec.free_seq_state(seq.seq_id);
+                            }
+                            return Vec::new();
+                        }
+                    };
+                    for (sid, new_comp) in step_async.prefill_progress {
+                        if let Some(seq) = sched.running.iter_mut().find(|s| s.seq_id == sid) {
+                            let delta_toks = new_comp.saturating_sub(seq.num_computed_tokens);
+                            metrics_bg
+                                .prompt_tokens_total
+                                .fetch_add(delta_toks as u64, Ordering::Relaxed);
+                            seq.num_computed_tokens = new_comp;
+                        }
+                    }
+                    let mut finished_ids = Vec::new();
+                    for (out_i, sid) in step_async.output_seq_ids.iter().enumerate() {
+                        if step_async.cancelled_seqs.contains(sid) {
+                            continue;
+                        }
+                        let next_tok = sampled_ids[out_i];
+                        let Some(seq) = sched.running.iter_mut().find(|s| s.seq_id == *sid) else {
+                            continue;
+                        };
+                        seq.sampler.record_token(next_tok);
+                        if emit_token_async(
+                            seq,
+                            next_tok,
+                            None,
+                            &out_tx,
+                            &tok_bg,
+                            &eos_ids,
+                            &metrics_bg,
+                        ) {
+                            finished_ids.push(*sid);
+                        }
+                    }
+                    if !defer_kv_free {
+                        for &sid in &finished_ids {
+                            if let Some(pos) = sched.running.iter().position(|s| s.seq_id == sid) {
+                                sched.running.remove(pos);
+                            }
+                            sched.kv_mgr.free_sequence(sid);
+                            exec.free_seq_state(sid);
+                        }
+                    } else {
+                        for &sid in &finished_ids {
+                            if let Some(pos) = sched.running.iter().position(|s| s.seq_id == sid) {
+                                sched.running.remove(pos);
+                            }
+                        }
+                    }
+                    *metrics_bg.kv_stats.write() = sched.kv_mgr.stats();
+                    finished_ids
+                };
+
+                let mut pending: Option<PendingAsyncStep> = None;
+
                 loop {
-                    if scheduler.is_idle() {
+                    if scheduler.is_idle() && pending.is_none() {
                         match cmd_rx.blocking_recv() {
                             Some(EngineCmd::Submit(seq)) => {
                                 if seq.params.beam_width > 1 {
@@ -1405,6 +1661,13 @@ impl InferenceEngine {
                         }
                     }
                     while let Ok(cmd) = cmd_rx.try_recv() {
+                        if !matches!(cmd, EngineCmd::Submit(ref s) if s.params.beam_width <= 1)
+                            && !matches!(cmd, EngineCmd::GetDiskStats(_))
+                        {
+                            if let Some(p) = pending.take() {
+                                drain_pending_step(p, &mut scheduler, executor.as_mut(), false);
+                            }
+                        }
                         match cmd {
                             EngineCmd::Submit(seq) => {
                                 if seq.params.beam_width > 1 {
@@ -1564,6 +1827,110 @@ impl InferenceEngine {
                         }
                     }
 
+                    // Drain in-flight async step before speculative decode, queued waits, or swaps
+                    if pending.is_some()
+                        && (!matches!(spec_cfg, SpeculativeConfig::None)
+                            || !scheduler.waiting.is_empty()
+                            || !scheduler.swapped.is_empty())
+                    {
+                        if let Some(p) = pending.take() {
+                            drain_pending_step(p, &mut scheduler, executor.as_mut(), false);
+                        }
+                    }
+
+                    // 1-step async overlap: launch Step N+1 on device before waiting for Step N
+                    if let Some(prev) = pending.take() {
+                        if executor.supports_async_overlap()
+                            && matches!(spec_cfg, SpeculativeConfig::None)
+                        {
+                            match scheduler.schedule_overlap_decode_step(
+                                &prev.output_seq_ids,
+                                prev.out_ids_tensor.clone(),
+                            ) {
+                                Ok(Some(next_step)) => {
+                                    let sample_req = build_gpu_sample_req(
+                                        &next_step.output_seq_ids,
+                                        &mut scheduler,
+                                        None,
+                                        &eos_ids,
+                                        vocab_size,
+                                    );
+                                    match executor
+                                        .forward_batch_sampled_async(&next_step.batch, &sample_req)
+                                    {
+                                        Ok((Some(out_t), handle)) => {
+                                            let finished = drain_pending_step(
+                                                prev,
+                                                &mut scheduler,
+                                                executor.as_mut(),
+                                                true,
+                                            );
+                                            pending = Some(PendingAsyncStep {
+                                                out_ids_tensor: out_t,
+                                                handle,
+                                                output_seq_ids: next_step.output_seq_ids,
+                                                prefill_progress: next_step.prefill_progress,
+                                                cancelled_seqs: finished.clone(),
+                                                deferred_frees: finished,
+                                            });
+                                            continue;
+                                        }
+                                        Ok((None, handle)) => {
+                                            let _ = handle.wait();
+                                            drain_pending_step(
+                                                prev,
+                                                &mut scheduler,
+                                                executor.as_mut(),
+                                                false,
+                                            );
+                                        }
+                                        Err(e) => {
+                                            drain_pending_step(
+                                                prev,
+                                                &mut scheduler,
+                                                executor.as_mut(),
+                                                false,
+                                            );
+                                            tracing::error!(
+                                                "overlap forward_batch_sampled_async error: {e}"
+                                            );
+                                            for seq in scheduler.running.drain(..) {
+                                                let _ = out_tx.send(OutputMsg::Error {
+                                                    seq_id: seq.seq_id,
+                                                    prompt_tokens: seq.prompt_tokens.len(),
+                                                    completion_tokens: seq.generated_tokens.len(),
+                                                    reason: format!("error: {e}"),
+                                                });
+                                                scheduler.kv_mgr.free_sequence(seq.seq_id);
+                                                executor.free_seq_state(seq.seq_id);
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                }
+                                Ok(None) => {
+                                    drain_pending_step(
+                                        prev,
+                                        &mut scheduler,
+                                        executor.as_mut(),
+                                        false,
+                                    );
+                                }
+                                Err(e) => {
+                                    drain_pending_step(
+                                        prev,
+                                        &mut scheduler,
+                                        executor.as_mut(),
+                                        false,
+                                    );
+                                    tracing::error!("schedule_overlap_decode_step error: {e}");
+                                }
+                            }
+                        } else {
+                            drain_pending_step(prev, &mut scheduler, executor.as_mut(), false);
+                        }
+                    }
+
                     // Fast speculative decode path when 1 decode seq is active without logprobs/guided
                     if !matches!(spec_cfg, SpeculativeConfig::None)
                         && scheduler.waiting.is_empty()
@@ -1584,6 +1951,8 @@ impl InferenceEngine {
                             executor.as_mut(),
                             &mut draft_executor,
                             &mut draft_kv_mgr,
+                            eagle_draft.as_ref(),
+                            &mut eagle_hidden_cache,
                             &out_tx,
                             &tok_bg,
                             &eos_ids,
@@ -1591,6 +1960,7 @@ impl InferenceEngine {
                             &metrics_bg,
                         ) {
                             if let Some(sid) = finished_sid {
+                                eagle_hidden_cache.remove(&sid);
                                 if let Some(pos) = scheduler.running.iter().position(|s| s.seq_id == sid) {
                                     scheduler.running.remove(pos);
                                 }
@@ -1619,6 +1989,26 @@ impl InferenceEngine {
                         .requests_waiting
                         .store(scheduler.waiting.len() as u64, Ordering::Relaxed);
 
+                    // Advance guided state for any jump-forward forced tokens processed in KV this step
+                    // BEFORE computing the bitmask / sampling for `step.output_seq_ids`.
+                    for (sid, forced) in &step.forced_emitted {
+                        if let Some(seq) = scheduler.running.iter_mut().find(|s| s.seq_id == *sid) {
+                            if let Some(g) = seq.guided.as_mut() {
+                                for &ft in forced {
+                                    let piece = tok_bg.decode_token_piece(ft);
+                                    g.advance(&piece);
+                                }
+                            }
+                        }
+                    }
+
+                    let any_guided = step.output_seq_ids.iter().any(|sid| {
+                        scheduler
+                            .running
+                            .iter()
+                            .find(|s| s.seq_id == *sid)
+                            .is_some_and(|s| s.guided.is_some())
+                    });
                     let all_greedy = !step.output_seq_ids.is_empty()
                         && step.output_seq_ids.iter().all(|sid| {
                             scheduler
@@ -1628,10 +2018,95 @@ impl InferenceEngine {
                                 .map(|s| s.params.is_fast_greedy() && s.guided.is_none())
                                 .unwrap_or(false)
                         });
+                    let all_gpu_sample = !step.output_seq_ids.is_empty()
+                        && step.output_seq_ids.iter().all(|sid| {
+                            scheduler
+                                .running
+                                .iter()
+                                .find(|s| s.seq_id == *sid)
+                                .map(|s| s.params.is_gpu_sampleable())
+                                .unwrap_or(false)
+                        });
+
+                    if all_gpu_sample
+                        && !any_guided
+                        && step.forced_emitted.is_empty()
+                        && executor.supports_async_overlap()
+                        && matches!(spec_cfg, SpeculativeConfig::None)
+                    {
+                        let sample_req = build_gpu_sample_req(
+                            &step.output_seq_ids,
+                            &mut scheduler,
+                            None,
+                            &eos_ids,
+                            vocab_size,
+                        );
+                        match executor.forward_batch_sampled_async(&step.batch, &sample_req) {
+                            Ok((Some(out_t), handle)) => {
+                                pending = Some(PendingAsyncStep {
+                                    out_ids_tensor: out_t,
+                                    handle,
+                                    output_seq_ids: step.output_seq_ids,
+                                    prefill_progress: step.prefill_progress,
+                                    cancelled_seqs: Vec::new(),
+                                    deferred_frees: Vec::new(),
+                                });
+                                *metrics_bg.kv_stats.write() = scheduler.kv_mgr.stats();
+                                continue;
+                            }
+                            Ok((None, handle)) => {
+                                let _ = handle.wait();
+                                for (sid, new_comp) in step.prefill_progress {
+                                    if let Some(seq) =
+                                        scheduler.running.iter_mut().find(|s| s.seq_id == sid)
+                                    {
+                                        let delta_toks =
+                                            new_comp.saturating_sub(seq.num_computed_tokens);
+                                        metrics_bg
+                                            .prompt_tokens_total
+                                            .fetch_add(delta_toks as u64, Ordering::Relaxed);
+                                        seq.num_computed_tokens = new_comp;
+                                    }
+                                }
+                                *metrics_bg.kv_stats.write() = scheduler.kv_mgr.stats();
+                                continue;
+                            }
+                            Err(e) => {
+                                tracing::error!("forward_batch_sampled_async error: {e}");
+                                for seq in scheduler.running.drain(..) {
+                                    let _ = out_tx.send(OutputMsg::Error {
+                                        seq_id: seq.seq_id,
+                                        prompt_tokens: seq.prompt_tokens.len(),
+                                        completion_tokens: seq.generated_tokens.len(),
+                                        reason: format!("error: {e}"),
+                                    });
+                                    scheduler.kv_mgr.free_sequence(seq.seq_id);
+                                    executor.free_seq_state(seq.seq_id);
+                                }
+                                continue;
+                            }
+                        }
+                    }
 
                     let sampled: Result<Vec<(u32, Option<TokenLogprob>)>> = if all_greedy {
                         executor
                             .forward_batch_greedy(&step.batch)
+                            .map(|ids| ids.into_iter().map(|id| (id, None)).collect())
+                    } else if all_gpu_sample {
+                        let vocab_ref = if any_guided {
+                            Some(tok_bg.vocab_table())
+                        } else {
+                            None
+                        };
+                        let sample_req = build_gpu_sample_req(
+                            &step.output_seq_ids,
+                            &mut scheduler,
+                            vocab_ref,
+                            &eos_ids,
+                            vocab_size,
+                        );
+                        executor
+                            .forward_batch_sampled(&step.batch, &sample_req)
                             .map(|ids| ids.into_iter().map(|id| (id, None)).collect())
                     } else {
                         let need_vocab = step.output_seq_ids.iter().any(|sid| {
@@ -1701,6 +2176,30 @@ impl InferenceEngine {
                         }
                     }
 
+                    // Emit any jump-forward forced tokens whose KV states were populated this step
+                    // (their `guided` states were already advanced prior to sampling).
+                    for (sid, forced) in step.forced_emitted {
+                        if let Some(seq) = scheduler.running.iter_mut().find(|s| s.seq_id == sid) {
+                            for ftok in forced {
+                                seq.sampler.record_token(ftok);
+                                seq.generated_tokens.push(ftok);
+                                metrics_bg
+                                    .generated_tokens_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                                let _ = out_tx.send(OutputMsg::Token {
+                                    seq_id: seq.seq_id,
+                                    token_id: ftok,
+                                    prompt_tokens: seq.prompt_tokens.len(),
+                                    completion_tokens: seq.generated_tokens.len(),
+                                    ttft_ms: None,
+                                    logprob: None,
+                                    finish_reason: None,
+                                    is_eos: false,
+                                });
+                            }
+                        }
+                    }
+
                     // Apply sampled next token for each sequence producing an output logit
                     let mut finished_ids = Vec::new();
                     for (out_i, sid) in step.output_seq_ids.iter().enumerate() {
@@ -1709,7 +2208,7 @@ impl InferenceEngine {
                         else {
                             continue;
                         };
-                        if all_greedy {
+                        if all_greedy || all_gpu_sample {
                             seq.sampler.record_token(next_tok);
                         }
                         if emit_token_async(
@@ -1722,6 +2221,41 @@ impl InferenceEngine {
                             &metrics_bg,
                         ) {
                             finished_ids.push(*sid);
+                        } else if seq.guided.is_some()
+                            && seq.pending_forced_tokens.is_empty()
+                            && !seq.params.logprobs
+                            && seq.params.top_logprobs == 0
+                            && seq.params.stop.is_empty()
+                            && seq.params.stop_token_ids.is_empty()
+                        {
+                            if let Some(lit) =
+                                seq.guided.as_ref().and_then(|g| g.jump_forward_str())
+                            {
+                                if let Ok(toks) = tok_bg.encode(&lit, false) {
+                                    let fits = toks.len() >= 2
+                                        && seq.generated_tokens.len() + toks.len()
+                                            < seq.params.max_tokens
+                                        && !toks.iter().any(|t| eos_ids.contains(t))
+                                        && tok_bg.decode(&toks, false).ok().as_deref()
+                                            == Some(lit.as_str());
+                                    if fits {
+                                        if let Some(mut g_sim) = seq.guided.clone() {
+                                            let mut valid = true;
+                                            for &ft in &toks {
+                                                let piece = tok_bg.decode_token_piece(ft);
+                                                if piece.is_empty() || !g_sim.can_append(&piece) {
+                                                    valid = false;
+                                                    break;
+                                                }
+                                                g_sim.advance(&piece);
+                                            }
+                                            if valid {
+                                                seq.pending_forced_tokens = toks;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -1832,6 +2366,7 @@ fn handle_prefill_export(
     let batch = ForwardBatch {
         total_tokens: n,
         input_ids: prompt_tokens.to_vec(),
+        device_input_ids: None,
         input_embeds_f32: None,
         positions: (0..n as i32).collect(),
         positions_3d: None,
@@ -1850,6 +2385,8 @@ fn handle_prefill_export(
         last_token_indices: vec![n - 1],
         cow_copies: Vec::new(),
         lora_ids: None,
+        tree_attn_mask: None,
+        tree_mask_words: 0,
     };
 
     let greedy_res = executor.forward_batch_greedy(&batch);
@@ -1915,6 +2452,7 @@ fn handle_import_decode(
         sampler,
         stop_matcher,
         guided: None,
+        pending_forced_tokens: Vec::new(),
         lora_id: None,
         multimodal: None,
         tx,
@@ -2113,6 +2651,8 @@ fn try_speculative_decode_step(
     executor: &mut dyn ModelExecutor,
     draft_executor: &mut Option<Box<dyn ModelExecutor>>,
     draft_kv_mgr: &mut Option<rinfer_kv::KvCacheManager>,
+    eagle_draft: Option<&EagleDraftModel>,
+    eagle_hidden_cache: &mut HashMap<u64, Vec<f32>>,
     out_tx: &std::sync::mpsc::Sender<OutputMsg>,
     tok: &RinferTokenizer,
     eos_ids: &[u32],
@@ -2133,8 +2673,123 @@ fn try_speculative_decode_step(
     let curr_tok = *context.last()?;
     let temperature = scheduler.running[0].params.temperature;
 
+    if let SpeculativeConfig::Eagle {
+        depth,
+        top_k,
+        max_tree_nodes,
+        ..
+    } = spec_cfg
+    {
+        let draft = eagle_draft?;
+        let pre_ctx_len = scheduler.kv_mgr.get_sequence(seq_id)?.context_len;
+        let h_size = executor.config().hidden_size;
+        let root_hidden = eagle_hidden_cache
+            .get(&seq_id)
+            .cloned()
+            .unwrap_or_else(|| vec![0.0f32; h_size]);
+        let eff_depth = (*depth).min(rem - 1).max(1);
+        let eff_max_nodes = (*max_tree_nodes).min(rem + 1).max(2);
+        let tree = draft
+            .propose_tree(
+                curr_tok,
+                &root_hidden,
+                eff_depth,
+                *top_k,
+                eff_max_nodes,
+                temperature,
+            )
+            .ok()?;
+        let n_tree = tree.token_ids.len();
+        if n_tree < 2 || !scheduler.kv_mgr.can_allocate(n_tree + 1) {
+            return None;
+        }
+        let mut positions = Vec::with_capacity(n_tree);
+        let mut tree_slots = Vec::with_capacity(n_tree);
+        let mut cows = Vec::new();
+        for i in 0..n_tree {
+            let Ok((sl, cow)) = scheduler.kv_mgr.append_slot(seq_id, None) else {
+                scheduler.kv_mgr.truncate_sequence(seq_id, pre_ctx_len);
+                return None;
+            };
+            if let Some(c) = cow {
+                cows.push(c);
+            }
+            positions.push((pre_ctx_len as i32) + tree.depth_offsets[i]);
+            tree_slots.push(sl);
+        }
+        let st = scheduler.kv_mgr.get_sequence(seq_id)?;
+        let bt: Vec<i32> = st.block_table.iter().map(|&b| b as i32).collect();
+        let verify_batch = ForwardBatch {
+            total_tokens: n_tree,
+            input_ids: tree.token_ids.clone(),
+            positions,
+            slot_mapping: tree_slots.clone(),
+            num_prefill_tokens: n_tree,
+            prefill_seq_ids: vec![seq_id],
+            prefill_query_start_loc: vec![0, n_tree as i32],
+            prefill_seq_lens: vec![(pre_ctx_len + n_tree) as i32],
+            prefill_block_tables: bt.clone(),
+            prefill_max_blocks: bt.len(),
+            last_token_indices: (0..n_tree).collect(),
+            cow_copies: cows,
+            tree_attn_mask: Some(tree.tree_mask.clone()),
+            tree_mask_words: tree.mask_words,
+            ..Default::default()
+        };
+        let Ok((logits_rows, hidden_rows)) = executor.forward_batch_logits_and_hidden(&verify_batch)
+        else {
+            scheduler.kv_mgr.truncate_sequence(seq_id, pre_ctx_len);
+            return None;
+        };
+        let res = if temperature <= 0.0 {
+            verify_draft_tree_greedy(&logits_rows, vocab_size, &tree)
+        } else {
+            verify_draft_tree_stochastic(
+                &logits_rows,
+                vocab_size,
+                &tree,
+                temperature,
+                &mut scheduler.running[0].sampler.rng,
+            )
+        };
+        let mut src_slots = Vec::with_capacity(1 + res.accepted_node_indices.len());
+        let mut dst_slots = Vec::with_capacity(1 + res.accepted_node_indices.len());
+        src_slots.push(tree_slots[0]);
+        dst_slots.push(tree_slots[0]);
+        for (k, &node_idx) in res.accepted_node_indices.iter().enumerate() {
+            src_slots.push(tree_slots[node_idx]);
+            dst_slots.push(tree_slots[k + 1]);
+        }
+        if executor.compact_kv_slots(&src_slots, &dst_slots).is_err() {
+            scheduler.kv_mgr.truncate_sequence(seq_id, pre_ctx_len);
+            return None;
+        }
+        scheduler
+            .kv_mgr
+            .truncate_sequence(seq_id, pre_ctx_len + 1 + res.accepted_node_indices.len());
+        let h_start = res.bonus_node_idx * h_size;
+        if hidden_rows.len() >= h_start + h_size {
+            eagle_hidden_cache.insert(seq_id, hidden_rows[h_start..h_start + h_size].to_vec());
+        }
+
+        let mut finished = false;
+        let seq = &mut scheduler.running[0];
+        for tok_id in res
+            .accepted_tokens
+            .into_iter()
+            .chain(std::iter::once(res.bonus_token))
+        {
+            seq.sampler.record_token(tok_id);
+            if emit_token_async(seq, tok_id, None, out_tx, tok, eos_ids, metrics) {
+                finished = true;
+                break;
+            }
+        }
+        return Some(if finished { Some(seq_id) } else { None });
+    }
+
     let (draft_tokens, draft_probs): (Vec<u32>, Option<Vec<Vec<f32>>>) = match spec_cfg {
-        SpeculativeConfig::None => return None,
+        SpeculativeConfig::None | SpeculativeConfig::Eagle { .. } => return None,
         SpeculativeConfig::NGram {
             max_lookup,
             num_spec_tokens,

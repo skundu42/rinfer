@@ -157,6 +157,7 @@ mod macos {
         depth: usize,
         cmd_buf: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
         encoder: Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
+        in_flight: Vec<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
     }
 
     unsafe impl Send for StepState {}
@@ -225,6 +226,7 @@ mod macos {
                     depth: 0,
                     cmd_buf: None,
                     encoder: None,
+                    in_flight: Vec::new(),
                 }),
             };
             ctx.prewarm_core_pipelines();
@@ -336,6 +338,16 @@ mod macos {
                 "quant_gemm_mxfp4_64x64_f16",
                 "quant_gemm_mxfp4_bf16",
                 "quant_gemm_mxfp4_f32",
+                "quant_matmul_nvfp4",
+                "quant_matmul_nvfp4_m1_f16_r4",
+                "quant_matmul_nvfp4_m1_bf16_r4",
+                "quant_matmul_nvfp4_m1_f32_r4",
+                "quant_matmul_nvfp4_b4_f16",
+                "quant_matmul_nvfp4_batched_4",
+                "quant_matmul_nvfp4_batched_8",
+                "quant_gemm_nvfp4_f16",
+                "quant_gemm_nvfp4_bf16",
+                "quant_gemm_nvfp4_f32",
                 "quant_matmul_fp8_vec1",
                 "quant_matmul_fp8_batched_4",
                 "quant_matmul_fp8_batched_8",
@@ -385,10 +397,27 @@ mod macos {
                 "paged_attention_prefill",
                 "silu_mul_kernel",
                 "silu_mul_1d_kernel",
+                "silu_mul_clamped_kernel",
                 "gelu_mul_kernel",
                 "gelu_mul_1d_kernel",
                 "add_inplace_kernel",
                 "cast_dtype_kernel",
+                "mla_cache_latent_kernel",
+                "mla_paged_attention_kernel",
+                "batched_head_matmul_kernel",
+                "moe_topk_route_kernel",
+                "moe_grouped_gemm_kernel",
+                "moe_weighted_reduce_kernel",
+                "sigmoid_gate_add_kernel",
+                "conv1d_silu_step_kernel",
+                "mamba2_ssm_heads_kernel",
+                "gdn_recurrent_kernel",
+                "lightning_linear_attn_kernel",
+                "apply_sampling_penalties_kernel",
+                "apply_token_bitmask_kernel",
+                "sample_logits_kernel",
+                "paged_attention_tree_kernel",
+                "kv_slot_transfer_kernel",
             ];
             for &name in CORE_KERNELS {
                 if let Ok(pso) = Self::build_pipeline(&self.device, &self.library, name) {
@@ -435,7 +464,47 @@ mod macos {
             Ok(())
         }
 
-        /// Forces synchronization of any queued commands (needed before CPU host readback).
+        pub fn commit_step_async(
+            &self,
+        ) -> Result<Option<(Retained<ProtocolObject<dyn MTLCommandBuffer>>, u64)>> {
+            let mut st = self.step.lock();
+            if st.depth > 0 {
+                st.depth -= 1;
+            }
+            if st.depth == 0 {
+                if let Some(enc) = st.encoder.take() {
+                    enc.endEncoding();
+                }
+                if let Some(cb) = st.cmd_buf.take() {
+                    cb.commit();
+                    st.in_flight.push(cb.clone());
+                    let gen = self.pool.advance_generation();
+                    return Ok(Some((cb, gen)));
+                }
+            }
+            Ok(None)
+        }
+
+        pub fn finish_async_step(
+            &self,
+            cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+            gen: u64,
+        ) -> Result<()> {
+            cb.waitUntilCompleted();
+            let ptr = Retained::as_ptr(&cb);
+            let mut st = self.step.lock();
+            st.in_flight.retain(|c| Retained::as_ptr(c) != ptr);
+            let all_idle = st.in_flight.is_empty();
+            drop(st);
+            if all_idle {
+                self.pool.flush_pending();
+            } else {
+                self.pool.flush_pending_upto(gen);
+            }
+            Ok(())
+        }
+
+        /// Forces synchronization of any queued or in-flight commands (needed before CPU host readback).
         pub fn sync_if_needed(&self) -> Result<()> {
             let mut st = self.step.lock();
             self.flush_locked(&mut st)?;
@@ -455,6 +524,9 @@ mod macos {
             }
             if let Some(cb) = st.cmd_buf.take() {
                 cb.commit();
+                cb.waitUntilCompleted();
+            }
+            for cb in st.in_flight.drain(..) {
                 cb.waitUntilCompleted();
             }
             self.pool.flush_pending();

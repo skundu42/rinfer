@@ -1,17 +1,38 @@
 use crate::linear::{load_linear, Linear, ParallelMode};
 use crate::traits::ForwardBatch;
 use rinfer_core::{
-    read_f32_elem, write_f32_elem, Communicator, ComputeBackend, DType, Result, Shape, Tensor,
+    read_f32_elem, Communicator, ComputeBackend, DType, Result, Shape, Tensor,
 };
 use rinfer_formats::WeightSource;
-use rinfer_kv::{Conv1dState, KvBlockPool, RecurrentMatrixState};
+use rinfer_kv::KvBlockPool;
 
-fn softplus(x: f32) -> f32 {
-    if x > 20.0 {
-        x
-    } else {
-        (1.0 + x.exp()).ln()
+fn upload_f32_vec(backend: &dyn ComputeBackend, vals: &[f32], shape: &[usize]) -> Result<Tensor> {
+    backend.from_host_bytes(bytemuck::cast_slice(vals), Shape::new(shape)?, DType::F32)
+}
+
+fn seq_token_spans(batch: &ForwardBatch, t: usize) -> Vec<(u64, usize, usize)> {
+    let mut spans = Vec::new();
+    for (si, &sid) in batch.prefill_seq_ids.iter().enumerate() {
+        let s0 = (*batch.prefill_query_start_loc.get(si).unwrap_or(&0) as usize).min(t);
+        let s1 = (*batch
+            .prefill_query_start_loc
+            .get(si + 1)
+            .unwrap_or(&(batch.num_prefill_tokens as i32)) as usize)
+            .min(t);
+        if s0 < s1 {
+            spans.push((sid, s0, s1));
+        }
     }
+    for (di, &sid) in batch.decode_seq_ids.iter().enumerate() {
+        let ti = batch.num_prefill_tokens + di;
+        if ti < t {
+            spans.push((sid, ti, ti + 1));
+        }
+    }
+    if spans.is_empty() && t > 0 {
+        spans.push((0, 0, t));
+    }
+    spans
 }
 
 /// Mamba-2 State-Space Duality (SSD) layer for Nemotron-3/H, Granite 4 Hybrid, and Jamba.
@@ -29,6 +50,11 @@ pub struct Mamba2SsmLayer {
     d_skip: Vec<f32>,
     dt_bias: Vec<f32>,
     norm_w: Vec<f32>,
+    conv_w_dev: Tensor,
+    a_log_dev: Tensor,
+    d_skip_dev: Tensor,
+    dt_bias_dev: Tensor,
+    norm_w_dev: Tensor,
 }
 
 impl Mamba2SsmLayer {
@@ -66,6 +92,16 @@ impl Mamba2SsmLayer {
         let d_bc = n_groups * d_state;
         let conv_dim = d_inner + 2 * d_bc;
         let in_dim = 2 * d_inner + 2 * d_bc + num_heads;
+        let conv_w = vec![0.25f32 / (d_conv as f32); conv_dim * d_conv];
+        let a_log = vec![-1.0f32; num_heads];
+        let d_skip = vec![1.0f32; num_heads];
+        let dt_bias = vec![0.1f32; num_heads];
+        let norm_w = vec![1.0f32; d_inner];
+        let conv_w_dev = upload_f32_vec(backend, &conv_w, &[conv_dim, d_conv])?;
+        let a_log_dev = upload_f32_vec(backend, &a_log, &[num_heads])?;
+        let d_skip_dev = upload_f32_vec(backend, &d_skip, &[num_heads])?;
+        let dt_bias_dev = upload_f32_vec(backend, &dt_bias, &[num_heads])?;
+        let norm_w_dev = upload_f32_vec(backend, &norm_w, &[d_inner])?;
         Ok(Self {
             num_heads,
             head_dim,
@@ -75,11 +111,16 @@ impl Mamba2SsmLayer {
             num_local_layers,
             in_proj: Linear::from_dense(make_w(in_dim, hidden_size, 21)?, None, ParallelMode::Replicated)?,
             out_proj: Linear::from_dense(make_w(hidden_size, d_inner, 22)?, None, ParallelMode::Replicated)?,
-            conv_w: vec![0.25f32 / (d_conv as f32); conv_dim * d_conv],
-            a_log: vec![-1.0f32; num_heads],
-            d_skip: vec![1.0f32; num_heads],
-            dt_bias: vec![0.1f32; num_heads],
-            norm_w: vec![1.0f32; d_inner],
+            conv_w,
+            a_log,
+            d_skip,
+            dt_bias,
+            norm_w,
+            conv_w_dev,
+            a_log_dev,
+            d_skip_dev,
+            dt_bias_dev,
+            norm_w_dev,
         })
     }
 
@@ -102,11 +143,18 @@ impl Mamba2SsmLayer {
         } else {
             format!("{layer_prefix}.mamba")
         };
-        let load_vec = |name: &str| -> Result<Vec<f32>> {
+        let load_vec = |name: &str| -> Result<(Vec<f32>, Tensor)> {
             let t = source.load_tensor(name, backend)?;
             let raw = backend.copy_to_host(&t)?;
-            Ok((0..t.numel()).map(|i| read_f32_elem(&raw, i, t.dtype)).collect())
+            let vec: Vec<f32> = (0..t.numel()).map(|i| read_f32_elem(&raw, i, t.dtype)).collect();
+            let dev = upload_f32_vec(backend, &vec, t.shape.as_slice())?;
+            Ok((vec, dev))
         };
+        let (conv_w, conv_w_dev) = load_vec(&format!("{mp}.conv1d.weight"))?;
+        let (a_log, a_log_dev) = load_vec(&format!("{mp}.A_log"))?;
+        let (d_skip, d_skip_dev) = load_vec(&format!("{mp}.D"))?;
+        let (dt_bias, dt_bias_dev) = load_vec(&format!("{mp}.dt_bias"))?;
+        let (norm_w, norm_w_dev) = load_vec(&format!("{mp}.norm.weight"))?;
         Ok(Self {
             num_heads,
             head_dim,
@@ -116,11 +164,16 @@ impl Mamba2SsmLayer {
             num_local_layers,
             in_proj: load_linear(source, &format!("{mp}.in_proj"), false, ParallelMode::Replicated, tp_rank, tp_size, backend)?,
             out_proj: load_linear(source, &format!("{mp}.out_proj"), false, ParallelMode::Replicated, tp_rank, tp_size, backend)?,
-            conv_w: load_vec(&format!("{mp}.conv1d.weight"))?,
-            a_log: load_vec(&format!("{mp}.A_log"))?,
-            d_skip: load_vec(&format!("{mp}.D"))?,
-            dt_bias: load_vec(&format!("{mp}.dt_bias"))?,
-            norm_w: load_vec(&format!("{mp}.norm.weight"))?,
+            conv_w,
+            a_log,
+            d_skip,
+            dt_bias,
+            norm_w,
+            conv_w_dev,
+            a_log_dev,
+            d_skip_dev,
+            dt_bias_dev,
+            norm_w_dev,
         })
     }
 
@@ -144,82 +197,38 @@ impl Mamba2SsmLayer {
 
         let mut proj = b.alloc(Shape::new(&[t, in_dim])?, dt)?;
         self.in_proj.forward(b, tp_comm, norm_x, &mut proj)?;
-        let raw = b.copy_to_host(&proj)?;
+        let val_t = b.alloc(Shape::new(&[t, d_inner])?, dt)?;
 
-        let mut token_seq_ids = vec![0u64; t];
-        for (si, &sid) in batch.prefill_seq_ids.iter().enumerate() {
-            let s0 = *batch.prefill_query_start_loc.get(si).unwrap_or(&0) as usize;
-            let s1 = *batch.prefill_query_start_loc.get(si + 1).unwrap_or(&(batch.num_prefill_tokens as i32)) as usize;
-            for ti in s0..s1.min(t) { token_seq_ids[ti] = sid; }
-        }
-        for (di, &sid) in batch.decode_seq_ids.iter().enumerate() {
-            let ti = batch.num_prefill_tokens + di;
-            if ti < t { token_seq_ids[ti] = sid; }
-        }
-
-        let mut out_bytes = vec![0u8; t * d_inner * dt.size_bytes()];
-        let mut conv_in = vec![0.0f32; conv_dim];
-        let mut conv_out = vec![0.0f32; conv_dim];
-        let mut y_buf = vec![0.0f32; d_inner];
-
-        for ti in 0..t {
-            let sid = token_seq_ids[ti];
-            let l_st = kv_pool.hybrid_states.get_or_init(sid, self.num_local_layers).ensure_layer(local_l);
-            if l_st.conv.is_none() {
-                l_st.conv = Some(Conv1dState::new(conv_dim, self.d_conv));
-            }
-            if l_st.matrix.is_none() {
-                l_st.matrix = Some(RecurrentMatrixState::new(self.num_heads, self.head_dim, self.d_state));
-            }
-
-            let base = ti * in_dim;
-            for c in 0..conv_dim {
-                conv_in[c] = read_f32_elem(&raw, base + d_inner + c, dt);
-            }
-            l_st.conv.as_mut().unwrap().step(&conv_in, &self.conv_w, None, &mut conv_out);
-            for v in &mut conv_out {
-                *v = *v / (1.0 + (-*v).exp());
-            }
-
-            let mat = l_st.matrix.as_mut().unwrap();
-            let x_sl = &conv_out[0..d_inner];
-            let b_sl = &conv_out[d_inner..d_inner + d_bc];
-            let c_sl = &conv_out[d_inner + d_bc..];
-
-            y_buf.fill(0.0);
-            for h in 0..self.num_heads {
-                let grp = h * self.n_groups / self.num_heads.max(1);
-                let dt_raw = read_f32_elem(&raw, base + d_inner + conv_dim + h, dt);
-                let dt_val = softplus(dt_raw + self.dt_bias[h]);
-                let da = (-self.a_log[h].exp() * dt_val).exp();
-                let b_vec = &b_sl[grp * self.d_state..(grp + 1) * self.d_state];
-                let c_vec = &c_sl[grp * self.d_state..(grp + 1) * self.d_state];
-                let st_mat = mat.head_slice_mut(h); // [head_dim, d_state]
-
-                for p in 0..self.head_dim {
-                    let xp = x_sl[h * self.head_dim + p];
-                    let row = &mut st_mat[p * self.d_state..(p + 1) * self.d_state];
-                    let mut y_acc = self.d_skip[h] * xp;
-                    for s in 0..self.d_state {
-                        let ns = da * row[s] + dt_val * b_vec[s] * xp;
-                        row[s] = ns;
-                        y_acc += ns * c_vec[s];
-                    }
-                    let zv = read_f32_elem(&raw, base + h * self.head_dim + p, dt);
-                    let z_silu = zv / (1.0 + (-zv).exp());
-                    y_buf[h * self.head_dim + p] = y_acc * z_silu;
-                }
-            }
-
-            let mut ss = 0.0f32;
-            for &yv in &y_buf { ss += yv * yv; }
-            let inv = 1.0f32 / (ss / (d_inner as f32) + 1e-6).sqrt();
-            for i in 0..d_inner {
-                write_f32_elem(&mut out_bytes, ti * d_inner + i, dt, y_buf[i] * inv * self.norm_w[i]);
-            }
+        for (sid, s0, s1) in seq_token_spans(batch, t) {
+            let proj_s = proj.slice_outer(s0, s1)?;
+            let mut val_s = val_t.slice_outer(s0, s1)?;
+            let (conv_opt, ssm_st) = kv_pool.hybrid_states.ensure_layer_device(
+                sid,
+                self.num_local_layers,
+                local_l,
+                b,
+                Some((conv_dim, self.d_conv)),
+                (self.num_heads, self.head_dim, self.d_state),
+            )?;
+            let conv_st = conv_opt.unwrap();
+            b.mamba2_ssd_step(
+                &proj_s,
+                &self.conv_w_dev,
+                &self.a_log_dev,
+                &self.d_skip_dev,
+                &self.dt_bias_dev,
+                &self.norm_w_dev,
+                conv_st,
+                ssm_st,
+                self.num_heads,
+                self.head_dim,
+                self.d_state,
+                self.d_conv,
+                self.n_groups,
+                &mut val_s,
+            )?;
         }
 
-        let val_t = b.from_host_bytes(&out_bytes, Shape::new(&[t, d_inner])?, dt)?;
         self.out_proj.forward(b, tp_comm, &val_t, out)
     }
 

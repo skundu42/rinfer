@@ -1,5 +1,6 @@
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
+use rinfer_models::DraftTree;
 use serde::{Deserialize, Serialize};
 
 /// Speculative decoding strategy configuration.
@@ -7,7 +8,7 @@ use serde::{Deserialize, Serialize};
 pub enum SpeculativeConfig {
     #[default]
     None,
-    /// Prompt/context N-Gram suffix lookup proposal (zero extra model weights).
+    /// Prompt/context N-Gram suffix lookup lookup proposal (zero extra model weights).
     NGram {
         max_lookup: usize,
         num_spec_tokens: usize,
@@ -20,6 +21,13 @@ pub enum SpeculativeConfig {
     /// Multi-Token Prediction (MTP) lookahead proposal verified by target in one step.
     Mtp {
         num_spec_tokens: usize,
+    },
+    /// EAGLE-2 / EAGLE-3 dynamic tree speculative decoding with single-pass tree verification.
+    Eagle {
+        model_path: String,
+        depth: usize,
+        top_k: usize,
+        max_tree_nodes: usize,
     },
 }
 
@@ -196,4 +204,132 @@ fn sample_categorical(weights: &[f32], sum: f32, rng: &mut ChaCha8Rng) -> u32 {
         r -= w;
     }
     0
+}
+
+/// Outcome of verifying a `DraftTree` against `N` target logit rows (`R_0..R_{N-1}`).
+#[derive(Debug, Clone)]
+pub struct TreeVerifyResult {
+    /// Accepted tree node indices along the verified path (excluding root node `0`).
+    pub accepted_node_indices: Vec<usize>,
+    /// Accepted draft tokens matching `accepted_node_indices`.
+    pub accepted_tokens: Vec<u32>,
+    /// Bonus or correction token emitted right after `accepted_tokens`.
+    pub bonus_token: u32,
+    /// Tree node index whose hidden state predicts the next step (`0` if all rejected, else last accepted node).
+    pub bonus_node_idx: usize,
+}
+
+/// Lossless greedy tree verification along the highest-matching path in `DraftTree`.
+pub fn verify_draft_tree_greedy(
+    target_logits_rows: &[f32],
+    vocab_size: usize,
+    tree: &DraftTree,
+) -> TreeVerifyResult {
+    let n = tree.token_ids.len();
+    let mut cur = 0usize;
+    let mut accepted_node_indices = Vec::new();
+    let mut accepted_tokens = Vec::new();
+
+    while cur < n {
+        let row = &target_logits_rows[cur * vocab_size..(cur + 1) * vocab_size];
+        let tgt = argmax_slice(row);
+        if let Some(child) = ((cur + 1)..n).find(|&c| {
+            tree.parent_indices[c] == cur as i32 && tree.token_ids[c] == tgt
+        }) {
+            accepted_node_indices.push(child);
+            accepted_tokens.push(tgt);
+            cur = child;
+        } else {
+            return TreeVerifyResult {
+                accepted_node_indices,
+                accepted_tokens,
+                bonus_token: tgt,
+                bonus_node_idx: cur,
+            };
+        }
+    }
+
+    TreeVerifyResult {
+        accepted_node_indices,
+        accepted_tokens,
+        bonus_token: 0,
+        bonus_node_idx: 0,
+    }
+}
+
+/// Exact lossless stochastic tree verification preserving target distribution along tree branches.
+pub fn verify_draft_tree_stochastic(
+    target_logits_rows: &[f32],
+    vocab_size: usize,
+    tree: &DraftTree,
+    temperature: f32,
+    rng: &mut ChaCha8Rng,
+) -> TreeVerifyResult {
+    if temperature <= 0.0 {
+        return verify_draft_tree_greedy(target_logits_rows, vocab_size, tree);
+    }
+    let inv_t = 1.0f32 / temperature.max(1e-5);
+    let n = tree.token_ids.len();
+    let mut cur = 0usize;
+    let mut accepted_node_indices = Vec::new();
+    let mut accepted_tokens = Vec::new();
+
+    while cur < n {
+        let row = &target_logits_rows[cur * vocab_size..(cur + 1) * vocab_size];
+        let mut p_res = softmax_slice(row, inv_t);
+        let children: Vec<usize> = ((cur + 1)..n)
+            .filter(|&c| tree.parent_indices[c] == cur as i32)
+            .collect();
+
+        let mut accepted_child = None;
+        for &c in &children {
+            let tok = tree.token_ids[c] as usize;
+            let q_vec = tree.draft_probs.as_ref().and_then(|dp| dp.get(c));
+            let q_tok = q_vec.and_then(|v| v.get(tok).copied()).unwrap_or(1.0);
+            let p_tok = *p_res.get(tok).unwrap_or(&0.0);
+            let accept_p = if q_tok <= 0.0 { 1.0 } else { (p_tok / q_tok).min(1.0) };
+            let u: f32 = rng.random();
+            if u <= accept_p {
+                accepted_child = Some(c);
+                break;
+            }
+            let mut sum = 0.0f32;
+            for j in 0..p_res.len() {
+                let qj = q_vec
+                    .and_then(|v| v.get(j).copied())
+                    .unwrap_or(if j == tok { 1.0 } else { 0.0 });
+                let diff = (p_res[j] - qj).max(0.0);
+                p_res[j] = diff;
+                sum += diff;
+            }
+            if sum > 1e-12 {
+                for v in &mut p_res {
+                    *v /= sum;
+                }
+            } else {
+                p_res = softmax_slice(row, inv_t);
+            }
+        }
+
+        if let Some(c) = accepted_child {
+            accepted_node_indices.push(c);
+            accepted_tokens.push(tree.token_ids[c]);
+            cur = c;
+        } else {
+            let bonus = sample_categorical(&p_res, 1.0, rng);
+            return TreeVerifyResult {
+                accepted_node_indices,
+                accepted_tokens,
+                bonus_token: bonus,
+                bonus_node_idx: cur,
+            };
+        }
+    }
+
+    TreeVerifyResult {
+        accepted_node_indices,
+        accepted_tokens,
+        bonus_token: 0,
+        bonus_node_idx: 0,
+    }
 }

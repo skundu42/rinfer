@@ -66,6 +66,7 @@ pub enum QuantScheme {
     GptqInt4,
     Fp8E4M3,
     MxFp4,
+    NvFp4,
     AffineInt4,
 }
 
@@ -80,6 +81,7 @@ impl QuantScheme {
             QuantScheme::GptqInt4 => "gptq_int4",
             QuantScheme::Fp8E4M3 => "fp8_e4m3",
             QuantScheme::MxFp4 => "mxfp4",
+            QuantScheme::NvFp4 => "nvfp4",
             QuantScheme::AffineInt4 => "affine_int4",
         }
     }

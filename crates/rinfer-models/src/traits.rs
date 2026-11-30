@@ -8,6 +8,8 @@ pub struct ForwardBatch {
     /// Total tokens in this step (`num_prefill_tokens + num_decode_seqs`).
     pub total_tokens: usize,
     pub input_ids: Vec<u32>,
+    /// Optional device-resident token IDs `[total_tokens]` U32 (used for 1-step async decode overlap).
+    pub device_input_ids: Option<Tensor>,
     /// Optional pre-merged embeddings `[total_tokens, hidden_size]` (for VLM multimodal tokens).
     /// Stored on host as F32 bytes so any device/worker can upload cleanly.
     pub input_embeds_f32: Option<Vec<f32>>,
@@ -35,6 +37,11 @@ pub struct ForwardBatch {
     pub cow_copies: Vec<(u32, u32)>,
     /// Optional per-token LoRA adapter ID (`None` = base model). Length = `total_tokens`.
     pub lora_ids: Option<Vec<Option<u32>>>,
+    /// Optional packed binary tree attention mask `[num_prefill_tokens, tree_mask_words]` U32
+    /// where bit `j` of row `i` is 1 iff tree node `j` is an ancestor of (or equals) node `i`.
+    pub tree_attn_mask: Option<Vec<u32>>,
+    /// Number of U32 words per row in `tree_attn_mask` (`ceil(num_prefill_tokens / 32)`).
+    pub tree_mask_words: usize,
 }
 
 /// Core text LLM interface.

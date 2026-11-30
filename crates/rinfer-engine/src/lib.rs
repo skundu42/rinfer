@@ -18,14 +18,17 @@ pub use engine::{
     default_auto_device, EngineConfig, EngineHandle, EngineMetrics, EngineTask, GenerateRequest,
     InferenceEngine, PromptInput,
 };
-pub use guided::{GuidedConstraint, GuidedState, RegexNfa, VocabTokenTable};
+pub use guided::{
+    json_schema_to_regex, CompiledCfg, CompiledDfa, DfaIntervalEdge, GrammarState,
+    GuidedConstraint, GuidedState, RegexNfa, TrieNode, VocabTokenTable,
+};
 pub use sampler::{
     sample_next_token, sample_next_token_with_logprobs, SamplerState, SamplingParams,
     StopStringMatcher, TokenLogprob,
 };
 pub use scheduler::{ContinuousScheduler, MultimodalData, StreamDelta};
 pub use speculative::{
-    propose_ngram_tokens, verify_draft_greedy, verify_draft_stochastic, SpecVerifyResult,
-    SpeculativeConfig,
+    propose_ngram_tokens, verify_draft_greedy, verify_draft_stochastic, verify_draft_tree_greedy,
+    verify_draft_tree_stochastic, SpecVerifyResult, SpeculativeConfig, TreeVerifyResult,
 };
 pub use tokenizer::{ChatMessage, RinferTokenizer, StreamingDecoder};

@@ -5,8 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+bytemuck.workspace = true
 rinfer-core.workspace = true
 
 [dev-dependencies]
-bytemuck.workspace = true
 rinfer-cpu.workspace = true

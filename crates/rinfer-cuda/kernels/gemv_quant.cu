@@ -2549,3 +2549,525 @@ extern "C" __global__ void quant_embedding_gather_affine4(
         }
     }
 }
+
+// ============================================================================
+// NVIDIA NVFP4: qdata [N, K/2] U8, block_scales [N, K/16] F8E4M3, scalar tensor_scale
+// ============================================================================
+extern "C" __global__ void quant_matmul_nvfp4_gemv(
+    const uint8_t* A,
+    const uint8_t* QData,
+    const uint8_t* BlockScales,
+    uint8_t* C,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    float tensor_scale,
+    int a_dtype,
+    int out_dtype
+) {
+    uint32_t n = blockIdx.x * 4u + threadIdx.y;
+    if (n >= N) return;
+    uint32_t lane = threadIdx.x;
+    uint32_t nb = K >> 4;
+    const uint32_t* qd_row = (const uint32_t*)(QData + (size_t)n * (K >> 1));
+    const uint8_t* sc_row = BlockScales + (size_t)n * nb;
+
+    float acc[8];
+    uint32_t m_cap = M < 8u ? M : 8u;
+    for (uint32_t m = 0u; m < m_cap; m++) acc[m] = 0.0f;
+
+    for (uint32_t b = lane; b < nb; b += 32u) {
+        float sc = fp8_e4m3_to_float_lut(sc_row[b]) * tensor_scale;
+        uint32_t w0_p = qd_row[b * 2u];
+        uint32_t w1_p = qd_row[b * 2u + 1u];
+        float w[16];
+        for (uint32_t j = 0u; j < 8u; j++) {
+            w[j] = sc * CUDA_FP4_E2M1_LUT[(w0_p >> (j * 4u)) & 0xFu];
+            w[8u + j] = sc * CUDA_FP4_E2M1_LUT[(w1_p >> (j * 4u)) & 0xFu];
+        }
+        uint32_t k0 = b * 16u;
+        for (uint32_t m = 0u; m < m_cap; m++) {
+            size_t a_base = (size_t)m * K + k0;
+            float bsum = 0.0f;
+            for (uint32_t j = 0u; j < 16u; j++) {
+                bsum += load_elem(A, a_base + j, a_dtype) * w[j];
+            }
+            acc[m] += bsum;
+        }
+    }
+    for (uint32_t m = 0u; m < m_cap; m++) {
+        float s = warp_reduce_sum(acc[m]);
+        if (lane == 0u) store_elem(C, (size_t)m * N + n, out_dtype, s);
+    }
+}
+
+extern "C" __global__ void quant_matmul_nvfp4(
+    const uint8_t* A,
+    const uint8_t* QData,
+    const uint8_t* BlockScales,
+    uint8_t* C,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    float tensor_scale,
+    int a_dtype,
+    int out_dtype
+) {
+    uint32_t m = blockIdx.y;
+    uint32_t n = blockIdx.x * 4u + threadIdx.y;
+    if (m >= M || n >= N) return;
+
+    uint32_t lane = threadIdx.x;
+    uint32_t nb = K / 16u;
+    const uint8_t* row_qd = QData + (size_t)n * (K / 2u);
+    const uint8_t* row_sc = BlockScales + (size_t)n * nb;
+    size_t a_base = (size_t)m * K;
+
+    float sum = 0.0f;
+    for (uint32_t b = lane; b < nb; b += 32u) {
+        float sc = fp8_e4m3_to_float_lut(row_sc[b]) * tensor_scale;
+        uint32_t base_b = b * 8u;
+        size_t base_k = a_base + (size_t)b * 16u;
+        float bsum = 0.0f;
+        for (uint32_t l = 0u; l < 8u; l++) {
+            uint8_t byte_v = row_qd[base_b + l];
+            float w0 = CUDA_FP4_E2M1_LUT[byte_v & 0x0Fu];
+            float w1 = CUDA_FP4_E2M1_LUT[(byte_v >> 4) & 0x0Fu];
+            bsum += load_elem(A, base_k + l * 2u, a_dtype) * w0
+                  + load_elem(A, base_k + l * 2u + 1u, a_dtype) * w1;
+        }
+        sum += bsum * sc;
+    }
+    sum = warp_reduce_sum(sum);
+    if (lane == 0u) store_elem(C, (size_t)m * N + n, out_dtype, sum);
+}
+
+extern "C" __global__ void quant_gemm_nvfp4_tc(
+    const uint8_t* A,
+    const uint8_t* QData,
+    const uint8_t* BlockScales,
+    uint8_t* C,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    float tensor_scale,
+    int a_dtype,
+    int out_dtype
+) {
+    uint32_t tid = threadIdx.y * blockDim.x + threadIdx.x;
+    uint32_t row0 = blockIdx.y * 32u;
+    uint32_t col0 = blockIdx.x * 32u;
+    uint32_t lr = tid >> 2;
+    uint32_t lc4 = tid & 3u;
+    uint32_t lc8 = lc4 << 3;
+    uint32_t gm = row0 + lr;
+    uint32_t gn = col0 + lr;
+    uint32_t nb = K >> 4;
+    const uint32_t* qd_row = (gn < N) ? (const uint32_t*)(QData + (size_t)gn * (K >> 1)) : (const uint32_t*)QData;
+    const uint8_t* sc_row = (gn < N) ? (BlockScales + (size_t)gn * nb) : BlockScales;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ uint16_t As16[32][40];
+    __shared__ uint16_t Bs16[32][40];
+    __shared__ float Cs32[32][32];
+    uint32_t warp_id = tid >> 5;
+    uint32_t lane = tid & 31u;
+    uint32_t wm = warp_id >> 1;
+    uint32_t wn = warp_id & 1u;
+    uint32_t grp = lane >> 2;
+    uint32_t t4 = lane & 3u;
+    float c_acc[2][4];
+    for (uint32_t j = 0u; j < 2u; j++)
+        for (uint32_t i = 0u; i < 4u; i++) c_acc[j][i] = 0.0f;
+
+    for (uint32_t k0 = 0u; k0 < K; k0 += 32u) {
+        for (uint32_t i = 0u; i < 8u; i++) {
+            uint32_t gk = k0 + lc8 + i;
+            float av = (gm < M && gk < K) ? load_elem(A, (size_t)gm * K + gk, a_dtype) : 0.0f;
+            As16[lr][lc8 + i] = f32_to_f16_bits(av);
+        }
+        if (gn < N) {
+            uint32_t gk = k0 + lc8;
+            float sc = fp8_e4m3_to_float_lut(sc_row[gk >> 4]) * tensor_scale;
+            uint32_t p = qd_row[gk >> 3];
+            for (uint32_t i = 0u; i < 8u; i++) {
+                Bs16[lr][lc8 + i] = f32_to_f16_bits(sc * CUDA_FP4_E2M1_LUT[(p >> (i * 4u)) & 0xFu]);
+            }
+        } else {
+            for (uint32_t i = 0u; i < 8u; i++) Bs16[lr][lc8 + i] = 0u;
+        }
+        __syncthreads();
+
+        for (uint32_t kk = 0u; kk < 32u; kk += 16u) {
+            uint32_t a0 = *(const uint32_t*)&As16[wm * 16u + grp][kk + t4 * 2u];
+            uint32_t a1 = *(const uint32_t*)&As16[wm * 16u + grp + 8u][kk + t4 * 2u];
+            uint32_t a2 = *(const uint32_t*)&As16[wm * 16u + grp][kk + t4 * 2u + 8u];
+            uint32_t a3 = *(const uint32_t*)&As16[wm * 16u + grp + 8u][kk + t4 * 2u + 8u];
+            for (uint32_t j = 0u; j < 2u; j++) {
+                uint32_t bcol = wn * 16u + j * 8u + grp;
+                uint32_t b0 = *(const uint32_t*)&Bs16[bcol][kk + t4 * 2u];
+                uint32_t b1 = *(const uint32_t*)&Bs16[bcol][kk + t4 * 2u + 8u];
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                    : "=f"(c_acc[j][0]), "=f"(c_acc[j][1]), "=f"(c_acc[j][2]), "=f"(c_acc[j][3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+                      "f"(c_acc[j][0]), "f"(c_acc[j][1]), "f"(c_acc[j][2]), "f"(c_acc[j][3])
+                );
+            }
+        }
+        __syncthreads();
+    }
+
+    for (uint32_t j = 0u; j < 2u; j++) {
+        uint32_t cr0 = wm * 16u + grp;
+        uint32_t cr1 = cr0 + 8u;
+        uint32_t cc0 = wn * 16u + j * 8u + t4 * 2u;
+        Cs32[cr0][cc0] = c_acc[j][0];
+        Cs32[cr0][cc0 + 1u] = c_acc[j][1];
+        Cs32[cr1][cc0] = c_acc[j][2];
+        Cs32[cr1][cc0 + 1u] = c_acc[j][3];
+    }
+    __syncthreads();
+    for (uint32_t idx = tid; idx < 1024u; idx += 128u) {
+        uint32_t cr = idx >> 5;
+        uint32_t cc = idx & 31u;
+        uint32_t r = row0 + cr;
+        uint32_t c = col0 + cc;
+        if (r < M && c < N) store_elem(C, (size_t)r * N + c, out_dtype, Cs32[cr][cc]);
+    }
+#else
+    __shared__ float As[32][33];
+    __shared__ float Bs[32][33];
+    uint32_t out_r = tid >> 2;
+    uint32_t out_c = (tid & 3u) << 3;
+    float acc[8];
+    for (uint32_t i = 0u; i < 8u; i++) acc[i] = 0.0f;
+
+    for (uint32_t k0 = 0u; k0 < K; k0 += 32u) {
+        for (uint32_t i = 0u; i < 8u; i++) {
+            uint32_t gk = k0 + lc8 + i;
+            As[lr][lc8 + i] = (gm < M && gk < K) ? load_elem(A, (size_t)gm * K + gk, a_dtype) : 0.0f;
+        }
+        if (gn < N) {
+            uint32_t gk = k0 + lc8;
+            float sc = fp8_e4m3_to_float_lut(sc_row[gk >> 4]) * tensor_scale;
+            uint32_t p = qd_row[gk >> 3];
+            for (uint32_t i = 0u; i < 8u; i++) {
+                Bs[lr][lc8 + i] = sc * CUDA_FP4_E2M1_LUT[(p >> (i * 4u)) & 0xFu];
+            }
+        } else {
+            for (uint32_t i = 0u; i < 8u; i++) Bs[lr][lc8 + i] = 0.0f;
+        }
+        __syncthreads();
+        for (uint32_t kk = 0u; kk < 32u; kk++) {
+            float va = As[out_r][kk];
+            for (uint32_t c = 0u; c < 8u; c++) acc[c] += va * Bs[out_c + c][kk];
+        }
+        __syncthreads();
+    }
+    uint32_t out_gm = row0 + out_r;
+    if (out_gm < M) {
+        for (uint32_t c = 0u; c < 8u; c++) {
+            uint32_t out_gn = col0 + out_c + c;
+            if (out_gn < N) store_elem(C, (size_t)out_gm * N + out_gn, out_dtype, acc[c]);
+        }
+    }
+#endif
+}
+
+// ============================================================================
+// Marlin-style W4A16 Tensor-Core GEMM (repack + SM80 m16n8k16 + lop3.b32)
+// Supports AWQ (tag=0), GPTQ without g_idx (tag=1), AffineInt4 (tag=2)
+// ============================================================================
+__device__ __constant__ uint32_t MARLIN_AWQ_COL_TO_NIB[8] = {0u, 4u, 1u, 5u, 2u, 6u, 3u, 7u};
+
+__device__ __forceinline__ uint32_t marlin_load_w4_nibble(
+    const uint32_t* qweight,
+    uint32_t k_idx,
+    uint32_t n_idx,
+    uint32_t N,
+    uint32_t K,
+    uint32_t tag
+) {
+    if (tag == 0u) {
+        uint32_t qw = qweight[(size_t)k_idx * (N >> 3) + (n_idx >> 3)];
+        uint32_t sh = MARLIN_AWQ_COL_TO_NIB[n_idx & 7u] * 4u;
+        return (qw >> sh) & 0xFu;
+    } else if (tag == 1u) {
+        uint32_t qw = qweight[(size_t)(k_idx >> 3) * N + n_idx];
+        return (qw >> ((k_idx & 7u) * 4u)) & 0xFu;
+    } else {
+        uint32_t qw = qweight[(size_t)n_idx * (K >> 3) + (k_idx >> 3)];
+        return (qw >> ((k_idx & 7u) * 4u)) & 0xFu;
+    }
+}
+
+extern "C" __global__ void repack_w4_to_marlin_kernel(
+    const uint32_t* qweight,
+    const uint8_t* scales,
+    const uint8_t* aux,
+    uint32_t* out_packed,
+    uint16_t* out_scales,
+    uint16_t* out_offsets,
+    uint32_t N,
+    uint32_t K,
+    uint32_t gs,
+    uint32_t tag,
+    int sc_dtype,
+    int aux_dtype
+) {
+    uint32_t nb = blockIdx.x;
+    uint32_t kb = blockIdx.y;
+    uint32_t lane = threadIdx.x;
+    uint32_t grp = lane >> 2;
+    uint32_t t4 = lane & 3u;
+    uint32_t k0 = kb * 16u + t4 * 2u;
+    uint32_t n0 = nb * 16u + grp;
+    uint32_t n1 = n0 + 8u;
+
+    uint32_t q0 = marlin_load_w4_nibble(qweight, k0 + 0u, n0, N, K, tag);
+    uint32_t q1 = marlin_load_w4_nibble(qweight, k0 + 8u, n0, N, K, tag);
+    uint32_t q2 = marlin_load_w4_nibble(qweight, k0 + 0u, n1, N, K, tag);
+    uint32_t q3 = marlin_load_w4_nibble(qweight, k0 + 8u, n1, N, K, tag);
+    uint32_t q4 = marlin_load_w4_nibble(qweight, k0 + 1u, n0, N, K, tag);
+    uint32_t q5 = marlin_load_w4_nibble(qweight, k0 + 9u, n0, N, K, tag);
+    uint32_t q6 = marlin_load_w4_nibble(qweight, k0 + 1u, n1, N, K, tag);
+    uint32_t q7 = marlin_load_w4_nibble(qweight, k0 + 9u, n1, N, K, tag);
+
+    uint32_t packed = q0 | (q1 << 4) | (q2 << 8) | (q3 << 12)
+                    | (q4 << 16) | (q5 << 20) | (q6 << 24) | (q7 << 28);
+    out_packed[((size_t)kb * (N >> 4) + nb) * 32u + lane] = packed;
+
+    if (((kb * 16u) % gs) == 0u && lane < 16u) {
+        uint32_t g = (kb * 16u) / gs;
+        uint32_t col = nb * 16u + lane;
+        float sc = 0.0f;
+        float off = 0.0f;
+        if (tag == 0u) {
+            const uint32_t* qzeros = (const uint32_t*)aux;
+            sc = load_elem(scales, (size_t)g * N + col, sc_dtype);
+            uint32_t qz = qzeros[(size_t)g * (N >> 3) + (col >> 3)];
+            uint32_t z = (qz >> (MARLIN_AWQ_COL_TO_NIB[col & 7u] * 4u)) & 0xFu;
+            off = -(float)z * sc;
+        } else if (tag == 1u) {
+            const uint32_t* qzeros = (const uint32_t*)aux;
+            sc = load_elem(scales, (size_t)g * N + col, sc_dtype);
+            uint32_t qz = qzeros[(size_t)g * (N >> 3) + (col >> 3)];
+            uint32_t z = ((qz >> ((col & 7u) * 4u)) & 0xFu) + 1u;
+            off = -(float)z * sc;
+        } else {
+            uint32_t ng = K / gs;
+            sc = load_elem(scales, (size_t)col * ng + g, sc_dtype);
+            off = load_elem(aux, (size_t)col * ng + g, aux_dtype);
+        }
+        out_scales[(size_t)g * N + col] = f32_to_f16_bits(sc);
+        out_offsets[(size_t)g * N + col] = f32_to_f16_bits(off);
+    }
+}
+
+__device__ __forceinline__ void marlin_load_a_stage(
+    uint16_t (*As)[32][24],
+    const uint8_t* A,
+    uint32_t row0,
+    uint32_t kb,
+    uint32_t stage,
+    uint32_t tid,
+    uint32_t M,
+    uint32_t K,
+    int a_dtype
+) {
+    uint32_t lr = tid >> 2;
+    uint32_t lc4 = (tid & 3u) << 2;
+    uint32_t gm = row0 + lr;
+    uint32_t gk = kb * 16u + lc4;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if (a_dtype == DTYPE_F16 && gm < M && (gk + 3u) < K) {
+        uint32_t smem_addr = (uint32_t)__cvta_generic_to_shared(&As[stage][lr][lc4]);
+        const uint64_t* src = (const uint64_t*)(A + ((size_t)gm * K + gk) * 2u);
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"(smem_addr), "l"(src));
+        return;
+    }
+#endif
+    for (uint32_t i = 0u; i < 4u; i++) {
+        float av = (gm < M && (gk + i) < K) ? load_elem(A, (size_t)gm * K + gk + i, a_dtype) : 0.0f;
+        As[stage][lr][lc4 + i] = f32_to_f16_bits(av);
+    }
+}
+
+extern "C" __global__ void quant_gemm_marlin_w4a16_kernel(
+    const uint8_t* A,
+    const uint32_t* packed_w,
+    const uint16_t* scales_f16,
+    const uint16_t* offsets_f16,
+    uint8_t* out_buf,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t gs,
+    uint32_t split_k,
+    int a_dtype,
+    int out_dtype
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ uint16_t As[2][32][24];
+    __shared__ float Cs[32][64];
+
+    uint32_t tid = threadIdx.y * blockDim.x + threadIdx.x;
+    uint32_t warp_id = tid >> 5;
+    uint32_t lane = tid & 31u;
+    uint32_t row0 = blockIdx.y * 32u;
+    uint32_t col0 = blockIdx.x * 64u;
+    uint32_t sk_idx = blockIdx.z;
+
+    uint32_t k_tiles = K >> 4;
+    uint32_t tiles_per_sk = (k_tiles + split_k - 1u) / split_k;
+    uint32_t kb_start = sk_idx * tiles_per_sk;
+    uint32_t kb_end = min(kb_start + tiles_per_sk, k_tiles);
+    if (kb_start >= kb_end) {
+        if (split_k > 1u) {
+            float* ws = (float*)out_buf;
+            for (uint32_t idx = tid; idx < 2048u; idx += 128u) {
+                uint32_t cr = idx >> 6;
+                uint32_t cc = idx & 63u;
+                uint32_t r = row0 + cr;
+                uint32_t c = col0 + cc;
+                if (r < M && c < N) {
+                    ws[((size_t)sk_idx * M + r) * N + c] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
+
+    uint32_t wm = warp_id >> 1;
+    uint32_t wn = warp_id & 1u;
+    uint32_t grp = lane >> 2;
+    uint32_t t4 = lane & 3u;
+    uint32_t n_blocks = N >> 4;
+    uint32_t gs_tiles = gs >> 4;
+
+    float acc[4][4];
+    for (uint32_t j = 0u; j < 4u; j++)
+        for (uint32_t i = 0u; i < 4u; i++) acc[j][i] = 0.0f;
+
+    marlin_load_a_stage(As, A, row0, kb_start, 0u, tid, M, K, a_dtype);
+    asm volatile("cp.async.commit_group;\n");
+
+    uint32_t stage = 0u;
+    for (uint32_t kb = kb_start; kb < kb_end; kb++) {
+        uint32_t next_stage = stage ^ 1u;
+        if (kb + 1u < kb_end) {
+            marlin_load_a_stage(As, A, row0, kb + 1u, next_stage, tid, M, K, a_dtype);
+        }
+        asm volatile("cp.async.commit_group;\n");
+        asm volatile("cp.async.wait_group 1;\n");
+        __syncthreads();
+
+        uint32_t a0 = *(const uint32_t*)&As[stage][wm * 16u + grp][t4 * 2u];
+        uint32_t a1 = *(const uint32_t*)&As[stage][wm * 16u + grp + 8u][t4 * 2u];
+        uint32_t a2 = *(const uint32_t*)&As[stage][wm * 16u + grp][t4 * 2u + 8u];
+        uint32_t a3 = *(const uint32_t*)&As[stage][wm * 16u + grp + 8u][t4 * 2u + 8u];
+
+        uint32_t g = kb / gs_tiles;
+        uint32_t nb0 = (col0 >> 4) + wn * 2u;
+
+        for (uint32_t nb_off = 0u; nb_off < 2u; nb_off++) {
+            uint32_t nb = nb0 + nb_off;
+            uint32_t q = packed_w[((size_t)kb * n_blocks + nb) * 32u + lane];
+            uint32_t lo0, lo1, hi0, hi1;
+            const uint32_t MASK = 0x000F000Fu;
+            const uint32_t BIAS = 0x64006400u;
+            asm("lop3.b32 %0, %1, %2, %3, 0xEA;\n" : "=r"(lo0) : "r"(q), "r"(MASK), "r"(BIAS));
+            asm("lop3.b32 %0, %1, %2, %3, 0xEA;\n" : "=r"(lo1) : "r"(q >> 4), "r"(MASK), "r"(BIAS));
+            asm("lop3.b32 %0, %1, %2, %3, 0xEA;\n" : "=r"(hi0) : "r"(q >> 8), "r"(MASK), "r"(BIAS));
+            asm("lop3.b32 %0, %1, %2, %3, 0xEA;\n" : "=r"(hi1) : "r"(q >> 12), "r"(MASK), "r"(BIAS));
+            asm("sub.f16x2 %0, %1, %2;\n" : "=r"(lo0) : "r"(lo0), "r"(BIAS));
+            asm("sub.f16x2 %0, %1, %2;\n" : "=r"(lo1) : "r"(lo1), "r"(BIAS));
+            asm("sub.f16x2 %0, %1, %2;\n" : "=r"(hi0) : "r"(hi0), "r"(BIAS));
+            asm("sub.f16x2 %0, %1, %2;\n" : "=r"(hi1) : "r"(hi1), "r"(BIAS));
+
+            uint32_t col_c0 = nb * 16u + grp;
+            uint32_t col_c1 = col_c0 + 8u;
+            uint16_t s0_b = scales_f16[(size_t)g * N + col_c0];
+            uint16_t o0_b = offsets_f16[(size_t)g * N + col_c0];
+            uint16_t s1_b = scales_f16[(size_t)g * N + col_c1];
+            uint16_t o1_b = offsets_f16[(size_t)g * N + col_c1];
+            uint32_t sc0 = (uint32_t)s0_b | ((uint32_t)s0_b << 16);
+            uint32_t of0 = (uint32_t)o0_b | ((uint32_t)o0_b << 16);
+            uint32_t sc1 = (uint32_t)s1_b | ((uint32_t)s1_b << 16);
+            uint32_t of1 = (uint32_t)o1_b | ((uint32_t)o1_b << 16);
+
+            asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(lo0) : "r"(lo0), "r"(sc0), "r"(of0));
+            asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(lo1) : "r"(lo1), "r"(sc0), "r"(of0));
+            asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(hi0) : "r"(hi0), "r"(sc1), "r"(of1));
+            asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(hi1) : "r"(hi1), "r"(sc1), "r"(of1));
+
+            uint32_t j0 = nb_off * 2u;
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                : "=f"(acc[j0][0]), "=f"(acc[j0][1]), "=f"(acc[j0][2]), "=f"(acc[j0][3])
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(lo0), "r"(lo1),
+                  "f"(acc[j0][0]), "f"(acc[j0][1]), "f"(acc[j0][2]), "f"(acc[j0][3])
+            );
+            uint32_t j1 = j0 + 1u;
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                : "=f"(acc[j1][0]), "=f"(acc[j1][1]), "=f"(acc[j1][2]), "=f"(acc[j1][3])
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(hi0), "r"(hi1),
+                  "f"(acc[j1][0]), "f"(acc[j1][1]), "f"(acc[j1][2]), "f"(acc[j1][3])
+            );
+        }
+        __syncthreads();
+        stage = next_stage;
+    }
+    asm volatile("cp.async.wait_all;\n");
+
+    for (uint32_t j = 0u; j < 4u; j++) {
+        uint32_t cr0 = wm * 16u + grp;
+        uint32_t cr1 = cr0 + 8u;
+        uint32_t cc0 = wn * 32u + j * 8u + t4 * 2u;
+        Cs[cr0][cc0] = acc[j][0];
+        Cs[cr0][cc0 + 1u] = acc[j][1];
+        Cs[cr1][cc0] = acc[j][2];
+        Cs[cr1][cc0 + 1u] = acc[j][3];
+    }
+    __syncthreads();
+
+    for (uint32_t idx = tid; idx < 2048u; idx += 128u) {
+        uint32_t cr = idx >> 6;
+        uint32_t cc = idx & 63u;
+        uint32_t r = row0 + cr;
+        uint32_t c = col0 + cc;
+        if (r < M && c < N) {
+            float val = Cs[cr][cc];
+            if (split_k > 1u) {
+                float* ws = (float*)out_buf;
+                ws[((size_t)sk_idx * M + r) * N + c] = val;
+            } else {
+                store_elem(out_buf, (size_t)r * N + c, out_dtype, val);
+            }
+        }
+    }
+#endif
+}
+
+extern "C" __global__ void marlin_splitk_reduce_kernel(
+    const float* ws,
+    uint8_t* C,
+    uint32_t M,
+    uint32_t N,
+    uint32_t split_k,
+    int out_dtype
+) {
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t total = M * N;
+    if (idx >= total) return;
+    float sum = 0.0f;
+    for (uint32_t s = 0u; s < split_k; s++) {
+        sum += ws[(size_t)s * total + idx];
+    }
+    store_elem(C, idx, out_dtype, sum);
+}

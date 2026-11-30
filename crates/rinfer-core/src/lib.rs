@@ -5,7 +5,9 @@ pub mod dtype;
 pub mod error;
 pub mod shape;
 
-pub use backend::{ComputeBackend, Conv2dParams, RopeConfig, RopeScaling, RopeStyle};
+pub use backend::{
+    ComputeBackend, Conv2dParams, RopeConfig, RopeScaling, RopeStyle, StepHandle, SyncStepHandle,
+};
 pub use comm::{Communicator, LocalChannelComm, SingleDeviceComm, TcpCommunicator};
 pub use device::{BufferPool, DeviceBuffer, DeviceId, QuantizedTensor, RawBuffer, Tensor};
 pub use dtype::{

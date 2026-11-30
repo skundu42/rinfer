@@ -531,4 +531,251 @@ impl ComputeBackend for CpuBackend {
         }
         Ok(())
     }
+
+    fn batched_head_matmul(&self, a: &Tensor, w: &Tensor, out: &mut Tensor) -> Result<()> {
+        ops::batched_head_matmul(a, w, out)
+    }
+
+    fn mla_cache_latent(
+        &self,
+        c_kv_norm: &Tensor,
+        k_pe: &Tensor,
+        latent_cache: &mut Tensor,
+        slot_mapping: &Tensor,
+        kv_scale: Option<f32>,
+    ) -> Result<()> {
+        attention::mla_cache_latent(c_kv_norm, k_pe, latent_cache, slot_mapping, kv_scale)
+    }
+
+    fn mla_paged_attention(
+        &self,
+        q_absorbed: &Tensor,
+        q_pe: &Tensor,
+        latent_cache: &Tensor,
+        block_tables: &Tensor,
+        seq_meta_a: &Tensor,
+        seq_meta_b: Option<&Tensor>,
+        scale: f32,
+        is_prefill: bool,
+        kv_scale: Option<f32>,
+        out_lat: &mut Tensor,
+    ) -> Result<()> {
+        attention::mla_paged_attention(
+            q_absorbed,
+            q_pe,
+            latent_cache,
+            block_tables,
+            seq_meta_a,
+            seq_meta_b,
+            scale,
+            is_prefill,
+            kv_scale,
+            out_lat,
+        )
+    }
+
+    fn moe_topk_route(
+        &self,
+        logits: &Tensor,
+        correction_bias: Option<&Tensor>,
+        top_k: usize,
+        is_sigmoid: bool,
+        norm_topk_prob: bool,
+        scaling_factor: f32,
+        out_expert_ids: &mut Tensor,
+        out_weights: &mut Tensor,
+    ) -> Result<()> {
+        ops::moe_topk_route(
+            logits,
+            correction_bias,
+            top_k,
+            is_sigmoid,
+            norm_topk_prob,
+            scaling_factor,
+            out_expert_ids,
+            out_weights,
+        )
+    }
+
+    fn moe_grouped_gemm(
+        &self,
+        x: &Tensor,
+        w_experts: &Tensor,
+        expert_ids: &Tensor,
+        ep_start: usize,
+        is_first_stage: bool,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        ops::moe_grouped_gemm(x, w_experts, expert_ids, ep_start, is_first_stage, out)
+    }
+
+    fn silu_mul_clamped(&self, gate_up: &Tensor, limit: f32, out: &mut Tensor) -> Result<()> {
+        ops::silu_mul_clamped(gate_up, limit, out)
+    }
+
+    fn moe_weighted_reduce(
+        &self,
+        expert_outs: &Tensor,
+        weights: &Tensor,
+        expert_ids: &Tensor,
+        ep_start: usize,
+        ep_end: usize,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        ops::moe_weighted_reduce(expert_outs, weights, expert_ids, ep_start, ep_end, out)
+    }
+
+    fn sigmoid_gate_add(&self, src: &Tensor, gate_logits: &Tensor, dst: &mut Tensor) -> Result<()> {
+        ops::sigmoid_gate_add(src, gate_logits, dst)
+    }
+
+    fn mamba2_ssd_step(
+        &self,
+        proj: &Tensor,
+        conv_w: &Tensor,
+        a_log: &Tensor,
+        d_skip: &Tensor,
+        dt_bias: &Tensor,
+        norm_w: &Tensor,
+        conv_state: &mut Tensor,
+        ssm_state: &mut Tensor,
+        num_heads: usize,
+        head_dim: usize,
+        d_state: usize,
+        d_conv: usize,
+        n_groups: usize,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        ops::mamba2_ssd_step(
+            proj, conv_w, a_log, d_skip, dt_bias, norm_w, conv_state, ssm_state, num_heads,
+            head_dim, d_state, d_conv, n_groups, out,
+        )
+    }
+
+    fn gated_deltanet_step(
+        &self,
+        qkv: &Tensor,
+        z: &Tensor,
+        a: &Tensor,
+        b_in: &Tensor,
+        conv_w: &Tensor,
+        a_log: &Tensor,
+        dt_bias: &Tensor,
+        norm_w: &Tensor,
+        conv_state: &mut Tensor,
+        s_state: &mut Tensor,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        k_head_dim: usize,
+        v_head_dim: usize,
+        conv_kernel_size: usize,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        ops::gated_deltanet_step(
+            qkv,
+            z,
+            a,
+            b_in,
+            conv_w,
+            a_log,
+            dt_bias,
+            norm_w,
+            conv_state,
+            s_state,
+            num_k_heads,
+            num_v_heads,
+            k_head_dim,
+            v_head_dim,
+            conv_kernel_size,
+            out,
+        )
+    }
+
+    fn lightning_linear_attn_step(
+        &self,
+        qkvg: &Tensor,
+        slopes: &Tensor,
+        norm_w: &Tensor,
+        s_state: &mut Tensor,
+        num_heads: usize,
+        head_dim: usize,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        ops::lightning_linear_attn_step(qkvg, slopes, norm_w, s_state, num_heads, head_dim, out)
+    }
+
+    fn apply_sampling_penalties(
+        &self,
+        logits: &mut Tensor,
+        history_tokens: &Tensor,
+        history_counts: &Tensor,
+        rep_penalties: &Tensor,
+        freq_penalties: &Tensor,
+        pres_penalties: &Tensor,
+    ) -> Result<()> {
+        ops::apply_sampling_penalties(
+            logits,
+            history_tokens,
+            history_counts,
+            rep_penalties,
+            freq_penalties,
+            pres_penalties,
+        )
+    }
+
+    fn apply_token_bitmask(&self, logits: &mut Tensor, bitmask: &Tensor) -> Result<()> {
+        ops::apply_token_bitmask(logits, bitmask)
+    }
+
+    fn sample_logits(
+        &self,
+        logits: &Tensor,
+        temperatures: &Tensor,
+        top_ks: &Tensor,
+        top_ps: &Tensor,
+        min_ps: &Tensor,
+        seeds: &Tensor,
+        out_tokens: &mut Tensor,
+    ) -> Result<()> {
+        ops::sample_logits(logits, temperatures, top_ks, top_ps, min_ps, seeds, out_tokens)
+    }
+
+    fn paged_attention_tree(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        block_tables: &Tensor,
+        prefix_len: usize,
+        tree_mask: &Tensor,
+        scale: f32,
+        sliding_window: Option<usize>,
+        logit_softcap: Option<f32>,
+        kv_scale: Option<(f32, f32)>,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        attention::paged_attention_tree(
+            q,
+            k_cache,
+            v_cache,
+            block_tables,
+            prefix_len,
+            tree_mask,
+            scale,
+            sliding_window,
+            logit_softcap,
+            kv_scale,
+            out,
+        )
+    }
+
+    fn compact_kv_slots(
+        &self,
+        k_caches: &mut [Tensor],
+        v_caches: &mut [Tensor],
+        src_slots: &[i32],
+        dst_slots: &[i32],
+    ) -> Result<()> {
+        attention::compact_kv_slots(k_caches, v_caches, src_slots, dst_slots)
+    }
 }

@@ -1,7 +1,7 @@
 use crate::config::{HiddenAct, RouterKind};
 use crate::linear::{load_linear, Linear, ParallelMode, WeightKind};
 use rinfer_core::{
-    read_f32_elem, write_f32_elem, Communicator, ComputeBackend, DType, Result, Shape,
+    read_f32_elem, Communicator, ComputeBackend, DType, Result, Shape,
     SingleDeviceComm, Tensor,
 };
 use rinfer_formats::WeightSource;
@@ -15,7 +15,10 @@ pub struct ExpertMlp {
 pub struct SparseMoE {
     pub router: Linear,
     pub e_score_correction_bias: Option<Vec<f32>>,
+    pub e_score_correction_bias_dev: Option<Tensor>,
     pub experts: Vec<ExpertMlp>,
+    pub stacked_gate_up: Option<Tensor>,
+    pub stacked_down: Option<Tensor>,
     pub shared_expert: Option<(ExpertMlp, Option<Linear>)>,
     pub top_k: usize,
     pub router_kind: RouterKind,
@@ -27,6 +30,86 @@ pub struct SparseMoE {
     pub ep_rank: usize,
     pub ep_size: usize,
     pub num_global_experts: usize,
+}
+
+fn upload_bias_dev(bias: Option<&[f32]>, backend: &dyn ComputeBackend) -> Result<Option<Tensor>> {
+    match bias {
+        Some(v) => Ok(Some(backend.from_host_bytes(
+            bytemuck::cast_slice(v),
+            Shape::new(&[v.len()])?,
+            DType::F32,
+        )?)),
+        None => Ok(None),
+    }
+}
+
+fn build_stacked_experts(
+    experts: &[ExpertMlp],
+    backend: &dyn ComputeBackend,
+) -> Result<Option<(Tensor, Tensor)>> {
+    if experts.is_empty() {
+        return Ok(None);
+    }
+    let first = &experts[0];
+    let (
+        WeightKind::Dense(ref g0),
+        WeightKind::Dense(ref u0),
+        WeightKind::Dense(ref d0),
+    ) = (
+        &first.gate_proj.weight,
+        &first.up_proj.weight,
+        &first.down_proj.weight,
+    ) else {
+        return Ok(None);
+    };
+    let dt = g0.dtype;
+    let inter = first.gate_proj.out_features;
+    let h = first.gate_proj.in_features;
+    if u0.dtype != dt
+        || d0.dtype != dt
+        || first.up_proj.out_features != inter
+        || first.down_proj.out_features != h
+        || first.down_proj.in_features != inter
+    {
+        return Ok(None);
+    }
+    for exp in experts {
+        if exp.gate_proj.bias.is_some()
+            || exp.up_proj.bias.is_some()
+            || exp.down_proj.bias.is_some()
+        {
+            return Ok(None);
+        }
+        let (
+            WeightKind::Dense(ref gt),
+            WeightKind::Dense(ref ut),
+            WeightKind::Dense(ref dt_t),
+        ) = (&exp.gate_proj.weight, &exp.up_proj.weight, &exp.down_proj.weight)
+        else {
+            return Ok(None);
+        };
+        if gt.dtype != dt || ut.dtype != dt || dt_t.dtype != dt {
+            return Ok(None);
+        }
+    }
+
+    let e_local = experts.len();
+    let es = dt.size_bytes();
+    let gu_each = inter * h * es;
+    let dn_each = h * inter * es;
+    let mut gu_bytes = Vec::with_capacity(e_local * 2 * gu_each);
+    let mut dn_bytes = Vec::with_capacity(e_local * dn_each);
+    for exp in experts {
+        let WeightKind::Dense(ref gt) = exp.gate_proj.weight else { unreachable!() };
+        let WeightKind::Dense(ref ut) = exp.up_proj.weight else { unreachable!() };
+        let WeightKind::Dense(ref dt_t) = exp.down_proj.weight else { unreachable!() };
+        gu_bytes.extend_from_slice(&backend.copy_to_host(gt)?);
+        gu_bytes.extend_from_slice(&backend.copy_to_host(ut)?);
+        dn_bytes.extend_from_slice(&backend.copy_to_host(dt_t)?);
+    }
+    let s_gu = backend.from_host_bytes(&gu_bytes, Shape::new(&[e_local, 2 * inter, h])?, dt)?;
+    let s_dn = backend.from_host_bytes(&dn_bytes, Shape::new(&[e_local, h, inter])?, dt)?;
+    Ok(Some((s_gu, s_dn)))
 }
 
 fn ep_expert_range(num_experts: usize, ep_rank: usize, ep_size: usize) -> (usize, usize) {
@@ -186,10 +269,20 @@ impl SparseMoE {
             None
         };
 
+        let e_score_correction_bias_dev =
+            upload_bias_dev(e_score_correction_bias.as_deref(), backend)?;
+        let stacked = build_stacked_experts(&experts, backend)?;
+        let (stacked_gate_up, stacked_down) = match stacked {
+            Some((gu, dn)) => (Some(gu), Some(dn)),
+            None => (None, None),
+        };
         Ok(Self {
             router,
             e_score_correction_bias,
+            e_score_correction_bias_dev,
             experts,
+            stacked_gate_up,
+            stacked_down,
             shared_expert,
             top_k: top_k.max(1).min(num_experts.max(1)),
             router_kind,
@@ -404,10 +497,20 @@ impl SparseMoE {
             None
         };
 
+        let e_score_correction_bias_dev =
+            upload_bias_dev(e_score_correction_bias.as_deref(), backend)?;
+        let stacked = build_stacked_experts(&experts, backend)?;
+        let (stacked_gate_up, stacked_down) = match stacked {
+            Some((gu, dn)) => (Some(gu), Some(dn)),
+            None => (None, None),
+        };
         Ok(Self {
             router,
             e_score_correction_bias,
+            e_score_correction_bias_dev,
             experts,
+            stacked_gate_up,
+            stacked_down,
             shared_expert,
             top_k: top_k.max(1).min(num_experts.max(1)),
             router_kind,
@@ -420,6 +523,10 @@ impl SparseMoE {
             ep_size,
             num_global_experts: num_experts,
         })
+    }
+
+    pub fn is_fully_device_resident(&self) -> bool {
+        self.stacked_gate_up.is_some() && self.stacked_down.is_some()
     }
 
     fn run_expert_mlp(
@@ -438,34 +545,17 @@ impl SparseMoE {
         exp.gate_proj.forward(b, comm, x, &mut g)?;
         exp.up_proj.forward(b, comm, x, &mut u)?;
 
-        let act = if let Some(limit) = self.swiglu_limit {
-            let gb = b.copy_to_host(&g)?;
-            let ub = b.copy_to_host(&u)?;
-            let mut out_f32 = vec![0.0f32; t * inter];
-            for i in 0..t * inter {
-                let gv = read_f32_elem(&gb, i, dt).min(limit);
-                let uv = read_f32_elem(&ub, i, dt).clamp(-limit, limit);
-                let silu_g = gv / (1.0 + (-gv).exp());
-                out_f32[i] = silu_g * (uv + 1.0);
-            }
-            let f = b.from_host_bytes(bytemuck::cast_slice(&out_f32), Shape::new(&[t, inter])?, DType::F32)?;
-            if dt == DType::F32 {
-                f
-            } else {
-                let mut o = b.alloc(Shape::new(&[t, inter])?, dt)?;
-                b.cast_dtype(&f, &mut o)?;
-                o
-            }
+        let mut gu = b.alloc(Shape::new(&[t, 2 * inter])?, dt)?;
+        b.concat_last_dim(&g, &u, &mut gu)?;
+        let mut act = b.alloc(Shape::new(&[t, inter])?, dt)?;
+        if let Some(limit) = self.swiglu_limit {
+            b.silu_mul_clamped(&gu, limit, &mut act)?;
         } else {
-            let mut gu = b.alloc(Shape::new(&[t, 2 * inter])?, dt)?;
-            b.concat_last_dim(&g, &u, &mut gu)?;
-            let mut o = b.alloc(Shape::new(&[t, inter])?, dt)?;
             match self.hidden_act {
-                HiddenAct::Silu => b.silu_mul(&gu, &mut o)?,
-                HiddenAct::GeluTanh => b.gelu_mul(&gu, &mut o)?,
+                HiddenAct::Silu => b.silu_mul(&gu, &mut act)?,
+                HiddenAct::GeluTanh => b.gelu_mul(&gu, &mut act)?,
             }
-            o
-        };
+        }
 
         let mut out = b.alloc(Shape::new(&[t, h])?, dt)?;
         exp.down_proj.forward(b, comm, &act, &mut out)?;
@@ -500,58 +590,51 @@ impl SparseMoE {
         }
         let (ep_start, ep_end) = ep_expert_range(ne, self.ep_rank, self.ep_size);
 
-        // Clamped SwiGLU (GPT-OSS) uses host clamping if present; standard MoE runs 100% on device.
-        let use_host_fallback = self.swiglu_limit.is_some();
-
         let mut logits = b.alloc(Shape::new(&[t, ne])?, dt)?;
         self.router.forward(b, comm, x, &mut logits)?;
-        let l_bytes = b.copy_to_host(&logits)?;
+        let mut expert_ids = b.alloc(Shape::new(&[t, self.top_k])?, DType::U32)?;
+        let mut weights = b.alloc(Shape::new(&[t, self.top_k])?, DType::F32)?;
+        b.moe_topk_route(
+            &logits,
+            self.e_score_correction_bias_dev.as_ref(),
+            self.top_k,
+            matches!(self.router_kind, RouterKind::Sigmoid),
+            self.norm_topk_prob,
+            self.routed_scaling_factor,
+            &mut expert_ids,
+            &mut weights,
+        )?;
 
-        // Route each token to top-k experts
-        let mut expert_assign: Vec<Vec<(usize, f32)>> = vec![Vec::new(); ne];
-        for ti in 0..t {
-            let mut scores = Vec::with_capacity(ne);
-            match self.router_kind {
-                RouterKind::Softmax => {
-                    let mut max_v = f32::NEG_INFINITY;
-                    for e in 0..ne {
-                        let v = read_f32_elem(&l_bytes, ti * ne + e, dt);
-                        if v > max_v { max_v = v; }
-                        scores.push(v);
-                    }
-                    let mut sum_e = 0.0f32;
-                    for s in &mut scores {
-                        *s = (*s - max_v).exp();
-                        sum_e += *s;
-                    }
-                    for s in &mut scores { *s /= sum_e.max(1e-12); }
-                }
-                RouterKind::Sigmoid => {
-                    for e in 0..ne {
-                        let v = read_f32_elem(&l_bytes, ti * ne + e, dt);
-                        scores.push(1.0 / (1.0 + (-v).exp()));
-                    }
+        if let (Some(s_gu), Some(s_dn)) = (&self.stacked_gate_up, &self.stacked_down) {
+            let slots = t * self.top_k;
+            let inter = s_dn.shape.dim(2)?;
+            let mut gu_buf = b.alloc(Shape::new(&[slots, 2 * inter])?, dt)?;
+            b.moe_grouped_gemm(x, s_gu, &expert_ids, ep_start, true, &mut gu_buf)?;
+            let mut act_buf = b.alloc(Shape::new(&[slots, inter])?, dt)?;
+            if let Some(limit) = self.swiglu_limit {
+                b.silu_mul_clamped(&gu_buf, limit, &mut act_buf)?;
+            } else {
+                match self.hidden_act {
+                    HiddenAct::Silu => b.silu_mul(&gu_buf, &mut act_buf)?,
+                    HiddenAct::GeluTanh => b.gelu_mul(&gu_buf, &mut act_buf)?,
                 }
             }
-
-            let mut ranked: Vec<(usize, f32, f32)> = (0..ne)
-                .map(|e| {
-                    let sel = scores[e] + self.e_score_correction_bias.as_ref().map_or(0.0, |c| c[e]);
-                    (e, sel, scores[e])
-                })
-                .collect();
-            ranked.sort_by(|a, c| c.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-            ranked.truncate(self.top_k);
-
-            let w_sum: f32 = ranked.iter().map(|r| r.2).sum::<f32>().max(1e-12);
-            for (e, _, raw_w) in ranked {
-                let w = if self.norm_topk_prob { raw_w / w_sum } else { raw_w } * self.routed_scaling_factor;
-                expert_assign[e].push((ti, w));
+            let mut dn_buf = b.alloc(Shape::new(&[slots, h])?, dt)?;
+            b.moe_grouped_gemm(&act_buf, s_dn, &expert_ids, ep_start, false, &mut dn_buf)?;
+            b.moe_weighted_reduce(&dn_buf, &weights, &expert_ids, ep_start, ep_end, out)?;
+        } else {
+            let eid_bytes = b.copy_to_host(&expert_ids)?;
+            let w_bytes = b.copy_to_host(&weights)?;
+            let eids: &[u32] = bytemuck::cast_slice(&eid_bytes);
+            let wts: &[f32] = bytemuck::cast_slice(&w_bytes);
+            let mut expert_assign: Vec<Vec<(usize, f32)>> = vec![Vec::new(); ne];
+            for ti in 0..t {
+                for ki in 0..self.top_k {
+                    let slot = ti * self.top_k + ki;
+                    expert_assign[eids[slot] as usize].push((ti, wts[slot]));
+                }
             }
-        }
-
-        if use_host_fallback {
-            let mut acc = vec![0.0f32; t * h];
+            b.zero_fill(out)?;
             for e in ep_start..ep_end {
                 let assign = &expert_assign[e];
                 if assign.is_empty() {
@@ -559,76 +642,22 @@ impl SparseMoE {
                 }
                 let local_e = e - ep_start;
                 let idx_u32: Vec<u32> = assign.iter().map(|&(ti, _)| ti as u32).collect();
-                let idx_t = b.from_host_bytes(bytemuck::cast_slice(&idx_u32), Shape::new(&[assign.len()])?, DType::U32)?;
+                let w_f32: Vec<f32> = assign.iter().map(|&(_, w)| w).collect();
+                let idx_t = b.from_host_bytes(
+                    bytemuck::cast_slice(&idx_u32),
+                    Shape::new(&[assign.len()])?,
+                    DType::U32,
+                )?;
+                let w_t = b.from_host_bytes(
+                    bytemuck::cast_slice(&w_f32),
+                    Shape::new(&[assign.len()])?,
+                    DType::F32,
+                )?;
                 let mut sub_x = b.alloc(Shape::new(&[assign.len(), h])?, dt)?;
                 b.select_rows(x, &idx_t, &mut sub_x)?;
                 let sub_out = self.run_expert_mlp(&self.experts[local_e], b, comm, &sub_x)?;
-                let sub_b = b.copy_to_host(&sub_out)?;
-                for (row_i, &(ti, w)) in assign.iter().enumerate() {
-                    for hi in 0..h {
-                        acc[ti * h + hi] += w * read_f32_elem(&sub_b, row_i * h + hi, dt);
-                    }
-                }
+                b.scatter_add_weighted(&sub_out, &idx_t, &w_t, out)?;
             }
-
-            if let Some((shared, gate_opt)) = &self.shared_expert {
-                let shared_out = self.run_expert_mlp(shared, b, comm, x)?;
-                let sh_b = b.copy_to_host(&shared_out)?;
-                let g_weights = if let Some(glin) = gate_opt {
-                    let mut gt = b.alloc(Shape::new(&[t, 1])?, dt)?;
-                    glin.forward(b, comm, x, &mut gt)?;
-                    let gb = b.copy_to_host(&gt)?;
-                    Some((0..t).map(|ti| 1.0 / (1.0 + (-read_f32_elem(&gb, ti, dt)).exp())).collect::<Vec<f32>>())
-                } else {
-                    None
-                };
-                for ti in 0..t {
-                    let gw = g_weights.as_ref().map_or(1.0, |v| v[ti]);
-                    for hi in 0..h {
-                        acc[ti * h + hi] += gw * read_f32_elem(&sh_b, ti * h + hi, dt);
-                    }
-                }
-            }
-
-            let mut out_bytes = vec![0u8; t * h * dt.size_bytes()];
-            for (i, &v) in acc.iter().enumerate() {
-                write_f32_elem(&mut out_bytes, i, dt, v);
-            }
-            let res = b.from_host_bytes(&out_bytes, Shape::new(&[t, h])?, dt)?;
-            b.copy_tensor(&res, out)?;
-            if self.tp_sharded && comm.world_size() > 1 {
-                comm.all_reduce_sum(b, out)?;
-            }
-            if self.ep_size > 1 && ep_comm.world_size() > 1 {
-                ep_comm.all_reduce_sum(b, out)?;
-            }
-            return Ok(());
-        }
-
-        // On-device scatter_add_weighted accumulation across local EP experts (zero per-expert host copies)
-        b.zero_fill(out)?;
-        for e in ep_start..ep_end {
-            let assign = &expert_assign[e];
-            if assign.is_empty() {
-                continue;
-            }
-            let local_e = e - ep_start;
-            let idx_u32: Vec<u32> = assign.iter().map(|&(ti, _)| ti as u32).collect();
-            let w_f32: Vec<f32> = assign.iter().map(|&(_, w)| w).collect();
-            let idx_t = b.from_host_bytes(
-                bytemuck::cast_slice(&idx_u32),
-                Shape::new(&[assign.len()])?,
-                DType::U32,
-            )?;
-            let w_t = b.from_host_bytes(
-                bytemuck::cast_slice(&w_f32),
-                Shape::new(&[assign.len()])?,
-                DType::F32,
-            )?;
-            let mut sub_x = b.alloc(Shape::new(&[assign.len(), h])?, dt)?;
-            b.select_rows(x, &idx_t, &mut sub_x)?;
-            let sub_out = self.run_expert_mlp(&self.experts[local_e], b, comm, &sub_x)?;
-            b.scatter_add_weighted(&sub_out, &idx_t, &w_t, out)?;
         }
 
         if let Some((shared, gate_opt)) = &self.shared_expert {
@@ -636,22 +665,7 @@ impl SparseMoE {
             if let Some(glin) = gate_opt {
                 let mut gt = b.alloc(Shape::new(&[t, 1])?, dt)?;
                 glin.forward(b, comm, x, &mut gt)?;
-                let gb = b.copy_to_host(&gt)?;
-                let gw: Vec<f32> = (0..t)
-                    .map(|ti| 1.0 / (1.0 + (-read_f32_elem(&gb, ti, dt)).exp()))
-                    .collect();
-                let idx_u32: Vec<u32> = (0..t as u32).collect();
-                let idx_t = b.from_host_bytes(
-                    bytemuck::cast_slice(&idx_u32),
-                    Shape::new(&[t])?,
-                    DType::U32,
-                )?;
-                let w_t = b.from_host_bytes(
-                    bytemuck::cast_slice(&gw),
-                    Shape::new(&[t])?,
-                    DType::F32,
-                )?;
-                b.scatter_add_weighted(&shared_out, &idx_t, &w_t, out)?;
+                b.sigmoid_gate_add(&shared_out, &gt, out)?;
             } else {
                 b.add_inplace(out, &shared_out)?;
             }
