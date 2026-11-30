@@ -120,6 +120,15 @@ impl ComputeBackend for CpuBackend {
         ops::embedding_gather(table, token_ids, out)
     }
 
+    fn quant_embedding_gather(
+        &self,
+        table: &QuantizedTensor,
+        token_ids: &Tensor,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        quant::quant_embedding_gather(table, token_ids, out)
+    }
+
     fn matmul(&self, a: &Tensor, b_t: &Tensor, out: &mut Tensor) -> Result<()> {
         gemm::matmul(a, b_t, out)
     }

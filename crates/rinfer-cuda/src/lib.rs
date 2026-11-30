@@ -5,12 +5,46 @@ pub mod nccl;
 mod cuda_backend {
     use crate::context::{cuda_buf, cuda_ptr, CudaBuffer, CudaRuntime};
     use cudarc::cublas::{result as cublas_res, sys as cublas_sys};
-    use cudarc::driver::{LaunchConfig, PushKernelArg};
+    use cudarc::cublaslt::{result as lt_res, sys as lt_sys};
+    use cudarc::driver::{DevicePtr, LaunchConfig, PushKernelArg};
     use rinfer_core::{
         ComputeBackend, Conv2dParams, DType, DeviceBuffer, DeviceId, QuantizedTensor, Result,
         RinferError, RopeConfig, RopeStyle, Shape, Tensor,
     };
     use std::sync::Arc;
+
+    struct LtMatmulDesc(lt_sys::cublasLtMatmulDesc_t);
+    impl Drop for LtMatmulDesc {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = lt_res::destroy_matmul_desc(self.0);
+                }
+            }
+        }
+    }
+
+    struct LtLayout(lt_sys::cublasLtMatrixLayout_t);
+    impl Drop for LtLayout {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = lt_res::destroy_matrix_layout(self.0);
+                }
+            }
+        }
+    }
+
+    struct LtPref(lt_sys::cublasLtMatmulPreference_t);
+    impl Drop for LtPref {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = lt_res::destroy_matmul_pref(self.0);
+                }
+            }
+        }
+    }
 
     #[inline]
     fn dtype_code(dt: DType) -> Result<i32> {
@@ -39,6 +73,220 @@ mod cuda_backend {
 
         pub fn stream(&self) -> Arc<cudarc::driver::CudaStream> {
             Arc::clone(&self.rt.stream)
+        }
+
+        fn try_cublaslt_fp8_w8a8(
+            &self,
+            a_fp8: &Tensor,
+            a_scales: &Tensor,
+            w_fp8: &Tensor,
+            w_scale_inv: &Tensor,
+            out: &mut Tensor,
+        ) -> Result<bool> {
+            let m = a_fp8.shape.dim(0)? as u64;
+            let k = a_fp8.shape.dim(1)? as u64;
+            let n = w_fp8.shape.dim(0)? as u64;
+            let scalar_scales = a_scales.numel() == 1
+                && w_scale_inv.numel() == 1
+                && a_scales.dtype == DType::F32
+                && w_scale_inv.dtype == DType::F32;
+
+            let out_lt_dt = if scalar_scales {
+                match out.dtype {
+                    DType::F32 => lt_sys::cudaDataType_t::CUDA_R_32F,
+                    DType::F16 => lt_sys::cudaDataType_t::CUDA_R_16F,
+                    DType::BF16 => lt_sys::cudaDataType_t::CUDA_R_16BF,
+                    _ => return Ok(false),
+                }
+            } else {
+                lt_sys::cudaDataType_t::CUDA_R_32F
+            };
+
+            let scratch_f32 = if !scalar_scales {
+                Some(self.alloc(Shape::new(&[m as usize, n as usize])?, DType::F32)?)
+            } else {
+                None
+            };
+
+            let _ = self.rt.ctx.bind_to_thread();
+            let desc = LtMatmulDesc(
+                lt_res::create_matmul_desc(
+                    lt_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                    lt_sys::cudaDataType_t::CUDA_R_32F,
+                )
+                .map_err(|e| RinferError::BackendError(format!("cublasLt desc: {e:?}")))?,
+            );
+
+            // Column-major C^T[N, M] = W[K, N]^T * A[K, M] requires TN layout for FP8 Tensor Cores
+            let trans_t: i32 = 1;
+            let trans_n: i32 = 0;
+            let fast_accum: i8 = 1;
+            let w_sc_ptr = cuda_ptr(w_scale_inv)?;
+            let a_sc_ptr = cuda_ptr(a_scales)?;
+            unsafe {
+                let _ = lt_res::set_matmul_desc_attribute(
+                    desc.0,
+                    lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSA,
+                    &trans_t as *const _ as *const _,
+                    std::mem::size_of::<u32>(),
+                );
+                let _ = lt_res::set_matmul_desc_attribute(
+                    desc.0,
+                    lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSB,
+                    &trans_n as *const _ as *const _,
+                    std::mem::size_of::<u32>(),
+                );
+                let _ = lt_res::set_matmul_desc_attribute(
+                    desc.0,
+                    lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_FAST_ACCUM,
+                    &fast_accum as *const _ as *const _,
+                    std::mem::size_of::<i8>(),
+                );
+                if scalar_scales {
+                    let _ = lt_res::set_matmul_desc_attribute(
+                        desc.0,
+                        lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                        &w_sc_ptr as *const u64 as *const _,
+                        std::mem::size_of::<u64>(),
+                    );
+                    let _ = lt_res::set_matmul_desc_attribute(
+                        desc.0,
+                        lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                        &a_sc_ptr as *const u64 as *const _,
+                        std::mem::size_of::<u64>(),
+                    );
+                }
+            }
+
+            let layout_a = LtLayout(
+                lt_res::create_matrix_layout(
+                    lt_sys::cudaDataType_t::CUDA_R_8F_E4M3,
+                    k,
+                    n,
+                    k as i64,
+                )
+                .map_err(|e| RinferError::BackendError(format!("cublasLt layout A: {e:?}")))?,
+            );
+            let layout_b = LtLayout(
+                lt_res::create_matrix_layout(
+                    lt_sys::cudaDataType_t::CUDA_R_8F_E4M3,
+                    k,
+                    m,
+                    k as i64,
+                )
+                .map_err(|e| RinferError::BackendError(format!("cublasLt layout B: {e:?}")))?,
+            );
+            let layout_c = LtLayout(
+                lt_res::create_matrix_layout(out_lt_dt, n, m, n as i64)
+                    .map_err(|e| RinferError::BackendError(format!("cublasLt layout C: {e:?}")))?,
+            );
+
+            let pref = LtPref(
+                lt_res::create_matmul_pref()
+                    .map_err(|e| RinferError::BackendError(format!("cublasLt pref: {e:?}")))?,
+            );
+            let ws_guard = self.rt.cublaslt_workspace.lock();
+            let ws_size = ws_guard.len();
+            unsafe {
+                let _ = lt_res::set_matmul_pref_attribute(
+                    pref.0,
+                    lt_sys::cublasLtMatmulPreferenceAttributes_t::CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                    &ws_size as *const usize as *const _,
+                    std::mem::size_of::<usize>(),
+                );
+            }
+
+            let heuristic = unsafe {
+                lt_res::get_matmul_algo_heuristic(
+                    self.rt.cublaslt_handle,
+                    desc.0,
+                    layout_a.0,
+                    layout_b.0,
+                    layout_c.0,
+                    layout_c.0,
+                    pref.0,
+                )
+            };
+            let Ok(heur) = heuristic else {
+                return Ok(false);
+            };
+
+            let w_p = cuda_ptr(w_fp8)?;
+            let a_p = cuda_ptr(a_fp8)?;
+            let c_p = if let Some(ref sc) = scratch_f32 {
+                cuda_ptr(sc)?
+            } else {
+                cuda_ptr(out)?
+            };
+            let alpha: f32 = 1.0;
+            let beta: f32 = 0.0;
+            let cu_stream = self.rt.stream.cu_stream() as *mut lt_sys::CUstream_st;
+
+            let mm_res = {
+                let (ws_ptr, _ws_sync) = ws_guard.device_ptr(&self.rt.stream);
+                unsafe {
+                    lt_res::matmul(
+                        self.rt.cublaslt_handle,
+                        desc.0,
+                        &alpha as *const f32 as *const _,
+                        &beta as *const f32 as *const _,
+                        w_p as *const _,
+                        layout_a.0,
+                        a_p as *const _,
+                        layout_b.0,
+                        c_p as *const _,
+                        layout_c.0,
+                        c_p as *mut _,
+                        layout_c.0,
+                        &heur.algo,
+                        ws_ptr as *mut _,
+                        ws_size,
+                        cu_stream,
+                    )
+                }
+            };
+            drop(ws_guard);
+            if mm_res.is_err() {
+                return Ok(false);
+            }
+
+            if let Some(sc_tensor) = scratch_f32 {
+                let f = self.rt.func("fp8_epilogue_scale_kernel")?;
+                let c_f32_p = cuda_ptr(&sc_tensor)?;
+                let out_p = cuda_ptr(out)?;
+                let mu = m as u32;
+                let nu = n as u32;
+                let total = mu * nu;
+                let a_elems = a_scales.numel() as u32;
+                let w_elems = w_scale_inv.numel() as u32;
+                let a_dt = dtype_code(a_scales.dtype)?;
+                let w_dt = dtype_code(w_scale_inv.dtype)?;
+                let o_dt = dtype_code(out.dtype)?;
+                let cfg = LaunchConfig {
+                    grid_dim: (total.div_ceil(256), 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                unsafe {
+                    self.rt
+                        .stream
+                        .launch_builder(&f)
+                        .arg(&c_f32_p)
+                        .arg(&a_sc_ptr)
+                        .arg(&w_sc_ptr)
+                        .arg(&out_p)
+                        .arg(&mu)
+                        .arg(&nu)
+                        .arg(&a_elems)
+                        .arg(&w_elems)
+                        .arg(&a_dt)
+                        .arg(&w_dt)
+                        .arg(&o_dt)
+                        .launch(cfg)
+                }
+                .map_err(|e| RinferError::BackendError(format!("cuda fp8_epilogue: {e:?}")))?;
+            }
+            Ok(true)
         }
     }
 
@@ -186,6 +434,61 @@ mod cuda_backend {
             Ok(())
         }
 
+        fn quant_embedding_gather(
+            &self,
+            table: &QuantizedTensor,
+            token_ids: &Tensor,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let num_tokens = token_ids.numel() as u32;
+            let (_vocab, hidden_us) = table.dims();
+            let hidden = hidden_us as u32;
+            if num_tokens == 0 || hidden == 0 {
+                return Ok(());
+            }
+            let (kname, data_buf, block_sz) = match table {
+                QuantizedTensor::GgufQ4_0 { data, .. } => ("quant_embedding_gather_q4_0", data, 32u32),
+                QuantizedTensor::GgufQ4K { data, .. } => ("quant_embedding_gather_q4_k", data, 256u32),
+                QuantizedTensor::GgufQ6K { data, .. } => ("quant_embedding_gather_q6_k", data, 256u32),
+                QuantizedTensor::GgufQ8_0 { data, .. } => ("quant_embedding_gather_q8_0", data, 32u32),
+                other => {
+                    return Err(RinferError::Unsupported(format!(
+                        "CUDA quant_embedding_gather unsupported for {:?}",
+                        other.scheme()
+                    )));
+                }
+            };
+            let cb = data_buf
+                .downcast_ref::<CudaBuffer>()
+                .ok_or_else(|| RinferError::BackendError("expected CudaBuffer".into()))?;
+            let tbl_p = cb.device_ptr_u64(0);
+            let ids_p = cuda_ptr(token_ids)?;
+            let out_p = cuda_ptr(out)?;
+            let ids_dt = dtype_code(token_ids.dtype)?;
+            let out_dt = dtype_code(out.dtype)?;
+            let f = self.rt.func(kname)?;
+            let cfg = LaunchConfig {
+                grid_dim: (hidden / block_sz, num_tokens, 1),
+                block_dim: (32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&tbl_p)
+                    .arg(&ids_p)
+                    .arg(&out_p)
+                    .arg(&num_tokens)
+                    .arg(&hidden)
+                    .arg(&ids_dt)
+                    .arg(&out_dt)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda quant_embedding_gather: {e:?}")))?;
+            Ok(())
+        }
+
         fn matmul(&self, a: &Tensor, b_t: &Tensor, out: &mut Tensor) -> Result<()> {
             let m = a.shape.dim(0)?;
             let k = a.shape.dim(1)?;
@@ -283,8 +586,23 @@ mod cuda_backend {
             if m == 0 || n == 0 || k == 0 {
                 return Ok(());
             }
-            let cfg = LaunchConfig {
+            let cfg_generic = LaunchConfig {
                 grid_dim: (n.div_ceil(4), m, 1),
+                block_dim: (32, 4, 1),
+                shared_mem_bytes: 0,
+            };
+            let cfg_batched = LaunchConfig {
+                grid_dim: (n.div_ceil(4), 1, 1),
+                block_dim: (32, 4, 1),
+                shared_mem_bytes: 0,
+            };
+            let cfg_m1_r2 = LaunchConfig {
+                grid_dim: (n.div_ceil(8), 1, 1),
+                block_dim: (32, 4, 1),
+                shared_mem_bytes: 0,
+            };
+            let cfg_gemm = LaunchConfig {
+                grid_dim: (n.div_ceil(32), m.div_ceil(32), 1),
                 block_dim: (32, 4, 1),
                 shared_mem_bytes: 0,
             };
@@ -299,7 +617,16 @@ mod cuda_backend {
                         .downcast_ref::<CudaBuffer>()
                         .ok_or_else(|| RinferError::BackendError("expected CudaBuffer".into()))?;
                     let w_p = cb.device_ptr_u64(0);
-                    let f = self.rt.func("quant_matmul_q4_0")?;
+                    let (kname, cfg) = if m == 1 && (k % 32) == 0 {
+                        ("quant_matmul_q4_0_m1", cfg_m1_r2)
+                    } else if m <= 8 && (k % 32) == 0 {
+                        ("quant_matmul_q4_0_batched", cfg_batched)
+                    } else if m > 8 && (k % 32) == 0 {
+                        ("quant_gemm_q4_0", cfg_gemm)
+                    } else {
+                        ("quant_matmul_q4_0", cfg_generic)
+                    };
+                    let f = self.rt.func(kname)?;
                     unsafe {
                         self.rt
                             .stream
@@ -320,7 +647,46 @@ mod cuda_backend {
                         .downcast_ref::<CudaBuffer>()
                         .ok_or_else(|| RinferError::BackendError("expected CudaBuffer".into()))?;
                     let w_p = cb.device_ptr_u64(0);
-                    let f = self.rt.func("quant_matmul_q4_k")?;
+                    let (kname, cfg) = if m == 1 && (k % 256) == 0 {
+                        ("quant_matmul_q4_k_m1", cfg_m1_r2)
+                    } else if m <= 8 && (k % 256) == 0 {
+                        ("quant_matmul_q4_k_batched", cfg_batched)
+                    } else if m > 8 && (k % 256) == 0 {
+                        ("quant_gemm_q4_k", cfg_gemm)
+                    } else {
+                        ("quant_matmul_q4_k", cfg_generic)
+                    };
+                    let f = self.rt.func(kname)?;
+                    unsafe {
+                        self.rt
+                            .stream
+                            .launch_builder(&f)
+                            .arg(&a_p)
+                            .arg(&w_p)
+                            .arg(&c_p)
+                            .arg(&m)
+                            .arg(&n)
+                            .arg(&k)
+                            .arg(&adt)
+                            .arg(&odt)
+                            .launch(cfg)
+                    }
+                }
+                QuantizedTensor::GgufQ6K { data, .. } => {
+                    let cb = data
+                        .downcast_ref::<CudaBuffer>()
+                        .ok_or_else(|| RinferError::BackendError("expected CudaBuffer".into()))?;
+                    let w_p = cb.device_ptr_u64(0);
+                    let (kname, cfg) = if m == 1 && (k % 256) == 0 {
+                        ("quant_matmul_q6_k_m1", cfg_m1_r2)
+                    } else if m <= 8 && (k % 256) == 0 {
+                        ("quant_matmul_q6_k_batched", cfg_batched)
+                    } else if m > 8 && (k % 256) == 0 {
+                        ("quant_gemm_q6_k", cfg_gemm)
+                    } else {
+                        ("quant_matmul_q6_k", cfg_generic)
+                    };
+                    let f = self.rt.func(kname)?;
                     unsafe {
                         self.rt
                             .stream
@@ -341,7 +707,16 @@ mod cuda_backend {
                         .downcast_ref::<CudaBuffer>()
                         .ok_or_else(|| RinferError::BackendError("expected CudaBuffer".into()))?;
                     let w_p = cb.device_ptr_u64(0);
-                    let f = self.rt.func("quant_matmul_q8_0")?;
+                    let (kname, cfg) = if m == 1 && (k % 32) == 0 {
+                        ("quant_matmul_q8_0_m1", cfg_m1_r2)
+                    } else if m <= 8 && (k % 32) == 0 {
+                        ("quant_matmul_q8_0_batched", cfg_batched)
+                    } else if m > 8 && (k % 32) == 0 {
+                        ("quant_gemm_q8_0", cfg_gemm)
+                    } else {
+                        ("quant_matmul_q8_0", cfg_generic)
+                    };
+                    let f = self.rt.func(kname)?;
                     unsafe {
                         self.rt
                             .stream
@@ -364,11 +739,35 @@ mod cuda_backend {
                     group_size,
                     ..
                 } => {
-                    let f = self.rt.func("quant_matmul_awq")?;
+                    let gs = *group_size as u32;
+                    let gs_ok = gs > 0 && (k % gs) == 0 && (n % 8) == 0;
+                    let (kname, cfg) = if m == 1 && gs_ok {
+                        (
+                            "quant_matmul_awq_m1",
+                            LaunchConfig {
+                                grid_dim: ((n / 8).div_ceil(16), 1, 1),
+                                block_dim: (16, 8, 1),
+                                shared_mem_bytes: 0,
+                            },
+                        )
+                    } else if m <= 8 && gs_ok {
+                        (
+                            "quant_matmul_awq_batched",
+                            LaunchConfig {
+                                grid_dim: ((n / 8).div_ceil(16), 1, 1),
+                                block_dim: (16, 8, 1),
+                                shared_mem_bytes: 0,
+                            },
+                        )
+                    } else if m > 8 && (n % 8) == 0 && gs > 0 {
+                        ("quant_gemm_awq", cfg_gemm)
+                    } else {
+                        ("quant_matmul_awq", cfg_generic)
+                    };
+                    let f = self.rt.func(kname)?;
                     let qw = cuda_ptr(qweight)?;
                     let qz = cuda_ptr(qzeros)?;
                     let sc = cuda_ptr(scales)?;
-                    let gs = *group_size as u32;
                     let sdt = dtype_code(scales.dtype)?;
                     unsafe {
                         self.rt
@@ -426,7 +825,7 @@ mod cuda_backend {
                             .arg(&adt)
                             .arg(&sdt)
                             .arg(&odt)
-                            .launch(cfg)
+                            .launch(cfg_generic)
                     }
                 }
                 QuantizedTensor::Fp8E4M3 {
@@ -435,7 +834,21 @@ mod cuda_backend {
                     block_size,
                     ..
                 } => {
-                    let f = self.rt.func("quant_matmul_fp8")?;
+                    let (kname, cfg) = if m == 1 {
+                        (
+                            "quant_matmul_fp8_vec1",
+                            LaunchConfig {
+                                grid_dim: (n.div_ceil(16), 1, 1),
+                                block_dim: (32, 4, 1),
+                                shared_mem_bytes: 0,
+                            },
+                        )
+                    } else if m <= 8 {
+                        ("quant_matmul_fp8_batched", cfg_batched)
+                    } else {
+                        ("quant_gemm_fp8", cfg_gemm)
+                    };
+                    let f = self.rt.func(kname)?;
                     let wp = cuda_ptr(weight)?;
                     let sp = cuda_ptr(scale_inv)?;
                     let br = block_size[0] as u32;
@@ -463,7 +876,16 @@ mod cuda_backend {
                     }
                 }
                 QuantizedTensor::MxFp4 { blocks, scales, .. } => {
-                    let f = self.rt.func("quant_matmul_mxfp4")?;
+                    let (kname, cfg) = if m == 1 && (k % 32) == 0 {
+                        ("quant_matmul_mxfp4_m1", cfg_m1_r2)
+                    } else if m <= 8 && (k % 32) == 0 {
+                        ("quant_matmul_mxfp4_batched", cfg_batched)
+                    } else if m > 8 && (k % 32) == 0 {
+                        ("quant_gemm_mxfp4", cfg_gemm)
+                    } else {
+                        ("quant_matmul_mxfp4", cfg_generic)
+                    };
+                    let f = self.rt.func(kname)?;
                     let bp = cuda_ptr(blocks)?;
                     let sp = cuda_ptr(scales)?;
                     unsafe {
@@ -1957,7 +2379,47 @@ mod cuda_backend {
             if m == 0 || n == 0 || k == 0 {
                 return Ok(());
             }
-            let f = self.rt.func("matmul_fp8_w8a8_kernel")?;
+            if self.rt.sm_version >= 89
+                && m >= 16
+                && block_size == [0, 0]
+                && (k & 15) == 0
+                && (n & 15) == 0
+                && matches!(out.dtype, DType::F32 | DType::F16 | DType::BF16)
+            {
+                if self.try_cublaslt_fp8_w8a8(a_fp8, a_scales, w_fp8, w_scale_inv, out)? {
+                    return Ok(());
+                }
+            }
+
+            let (kname, cfg) = if m == 1 {
+                (
+                    "matmul_fp8_w8a8_vec1",
+                    LaunchConfig {
+                        grid_dim: (n.div_ceil(16), 1, 1),
+                        block_dim: (32, 4, 1),
+                        shared_mem_bytes: 0,
+                    },
+                )
+            } else if m <= 8 {
+                (
+                    "matmul_fp8_w8a8_batched",
+                    LaunchConfig {
+                        grid_dim: (n.div_ceil(4), 1, 1),
+                        block_dim: (32, 4, 1),
+                        shared_mem_bytes: 0,
+                    },
+                )
+            } else {
+                (
+                    "matmul_fp8_w8a8_gemm",
+                    LaunchConfig {
+                        grid_dim: (n.div_ceil(32), m.div_ceil(32), 1),
+                        block_dim: (32, 4, 1),
+                        shared_mem_bytes: 0,
+                    },
+                )
+            };
+            let f = self.rt.func(kname)?;
             let (ap, asp, wp, wsp, cp) = (
                 cuda_ptr(a_fp8)?,
                 cuda_ptr(a_scales)?,
@@ -1973,11 +2435,6 @@ mod cuda_backend {
                 dtype_code(w_scale_inv.dtype)?,
                 dtype_code(out.dtype)?,
             );
-            let cfg = LaunchConfig {
-                grid_dim: (n.div_ceil(4), m, 1),
-                block_dim: (32, 4, 1),
-                shared_mem_bytes: 0,
-            };
             unsafe {
                 self.rt
                     .stream

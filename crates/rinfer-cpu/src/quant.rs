@@ -1,7 +1,11 @@
 use crate::allocator::{cpu_bytes, cpu_bytes_mut, cpu_raw_buf};
+use crate::ops::read_id;
 use half::{bf16, f16};
 use rayon::prelude::*;
-use rinfer_core::{e4m3_to_f32, read_f32_elem, write_f32_elem, DType, QuantizedTensor, Result, RinferError, Tensor};
+use rinfer_core::{
+    e4m3_to_f32, read_f32_elem, write_f32_elem, DType, QuantizedTensor, Result, RinferError,
+    Tensor,
+};
 
 fn load_a_f32(a: &Tensor, m: usize, k: usize) -> Result<Vec<f32>> {
     let bytes = cpu_bytes(a)?;
@@ -129,6 +133,56 @@ pub fn quant_matmul(a: &Tensor, w: &QuantizedTensor, out: &mut Tensor) -> Result
                                 let v0 = d1 * ((q & 0x0F) as f32) - min1;
                                 let v1 = d2 * ((q >> 4) as f32) - min2;
                                 sum += a_row[a_off + l] * v0 + a_row[a_off + 32 + l] * v1;
+                            }
+                        }
+                    }
+                    *dst = sum;
+                });
+            }
+        }
+        QuantizedTensor::GgufQ6K { data, .. } => {
+            if k % 256 != 0 {
+                return Err(RinferError::ShapeMismatch("Q6_K requires K % 256 == 0".into()));
+            }
+            let raw = cpu_raw_buf(data)?.as_slice();
+            let nb = k / 256;
+            let row_bytes = nb * 210;
+            for mi in 0..m {
+                let a_row = &a_f32[mi * k..(mi + 1) * k];
+                let c_row = &mut c_f32[mi * n..(mi + 1) * n];
+                c_row.par_iter_mut().enumerate().for_each(|(ni, dst)| {
+                    let row_ptr = &raw[ni * row_bytes..(ni + 1) * row_bytes];
+                    let mut sum = 0.0f32;
+                    for b in 0..nb {
+                        let blk = &row_ptr[b * 210..(b + 1) * 210];
+                        let ql = &blk[0..128];
+                        let qh = &blk[128..192];
+                        let scales = &blk[192..208];
+                        let d = f16::from_le_bytes([blk[208], blk[209]]).to_f32();
+                        let base = b * 256;
+                        for h in 0..2 {
+                            let ql_h = &ql[h * 64..(h + 1) * 64];
+                            let qh_h = &qh[h * 32..(h + 1) * 32];
+                            let sc_h = &scales[h * 8..(h + 1) * 8];
+                            let a_h = &a_row[base + h * 128..base + (h + 1) * 128];
+                            for l in 0..32 {
+                                let is = l / 16;
+                                let q_lo0 = ql_h[l];
+                                let q_lo1 = ql_h[l + 32];
+                                let q_hi = qh_h[l];
+                                let q1 = (((q_lo0 & 0xF) | ((q_hi & 3) << 4)) as i32) - 32;
+                                let q2 = (((q_lo1 & 0xF) | (((q_hi >> 2) & 3) << 4)) as i32) - 32;
+                                let q3 = (((q_lo0 >> 4) | (((q_hi >> 4) & 3) << 4)) as i32) - 32;
+                                let q4 = (((q_lo1 >> 4) | (((q_hi >> 6) & 3) << 4)) as i32) - 32;
+                                let s1 = (sc_h[is] as i8) as f32;
+                                let s2 = (sc_h[is + 2] as i8) as f32;
+                                let s3 = (sc_h[is + 4] as i8) as f32;
+                                let s4 = (sc_h[is + 6] as i8) as f32;
+                                sum += d
+                                    * (s1 * (q1 as f32) * a_h[l]
+                                        + s2 * (q2 as f32) * a_h[l + 32]
+                                        + s3 * (q3 as f32) * a_h[l + 64]
+                                        + s4 * (q4 as f32) * a_h[l + 96]);
                             }
                         }
                     }
@@ -319,6 +373,186 @@ pub fn quant_matmul(a: &Tensor, w: &QuantizedTensor, out: &mut Tensor) -> Result
     }
 
     store_out_f32(out, &c_f32)
+}
+
+pub fn quant_embedding_gather(
+    table: &QuantizedTensor,
+    token_ids: &Tensor,
+    out: &mut Tensor,
+) -> Result<()> {
+    if out.shape.rank() != 2 {
+        return Err(RinferError::ShapeMismatch(
+            "quant_embedding_gather expects 2D output".into(),
+        ));
+    }
+    let (vocab, hidden) = table.dims();
+    let num_tokens = token_ids.numel();
+    if out.shape.dim(0)? != num_tokens || out.shape.dim(1)? != hidden {
+        return Err(RinferError::ShapeMismatch(format!(
+            "quant_embedding_gather output mismatch: expected [{num_tokens},{hidden}], got {}",
+            out.shape
+        )));
+    }
+    if num_tokens == 0 || hidden == 0 {
+        return Ok(());
+    }
+
+    let ids_bytes = cpu_bytes(token_ids)?;
+    let ids_dtype = token_ids.dtype;
+    let out_dtype = out.dtype;
+    let out_bytes = cpu_bytes_mut(out)?;
+    let row_out_bytes = hidden * out_dtype.size_bytes();
+
+    match table {
+        QuantizedTensor::GgufQ4_0 { data, .. } => {
+            let raw = cpu_raw_buf(data)?.as_slice();
+            let nb = hidden / 32;
+            let row_bytes = nb * 18;
+            out_bytes
+                .par_chunks_mut(row_out_bytes)
+                .enumerate()
+                .try_for_each(|(ti, dst)| -> Result<()> {
+                    let tid = read_id(ids_bytes, ti, ids_dtype)?;
+                    if tid >= vocab {
+                        return Err(RinferError::InvalidArgument(format!(
+                            "token_id {tid} >= vocab {vocab}"
+                        )));
+                    }
+                    let row = &raw[tid * row_bytes..(tid + 1) * row_bytes];
+                    for b in 0..nb {
+                        let blk = &row[b * 18..(b + 1) * 18];
+                        let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                        let qs = &blk[2..18];
+                        let base = b * 32;
+                        for l in 0..16 {
+                            let byte = qs[l];
+                            write_f32_elem(dst, base + l, out_dtype, d * ((byte & 0x0F) as i32 - 8) as f32);
+                            write_f32_elem(dst, base + 16 + l, out_dtype, d * (((byte >> 4) & 0x0F) as i32 - 8) as f32);
+                        }
+                    }
+                    Ok(())
+                })
+        }
+        QuantizedTensor::GgufQ4K { data, .. } => {
+            let raw = cpu_raw_buf(data)?.as_slice();
+            let nb = hidden / 256;
+            let row_bytes = nb * 144;
+            out_bytes
+                .par_chunks_mut(row_out_bytes)
+                .enumerate()
+                .try_for_each(|(ti, dst)| -> Result<()> {
+                    let tid = read_id(ids_bytes, ti, ids_dtype)?;
+                    if tid >= vocab {
+                        return Err(RinferError::InvalidArgument(format!(
+                            "token_id {tid} >= vocab {vocab}"
+                        )));
+                    }
+                    let row = &raw[tid * row_bytes..(tid + 1) * row_bytes];
+                    for b in 0..nb {
+                        let blk = &row[b * 144..(b + 1) * 144];
+                        let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                        let dmin = f16::from_le_bytes([blk[2], blk[3]]).to_f32();
+                        let scales = &blk[4..16];
+                        let qs = &blk[16..144];
+                        let base = b * 256;
+                        for chunk in 0..4 {
+                            let is = chunk * 2;
+                            let (sc1, m1) = get_scale_min_k4(is, scales);
+                            let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+                            let d1 = d * sc1 as f32;
+                            let min1 = dmin * m1 as f32;
+                            let d2 = d * sc2 as f32;
+                            let min2 = dmin * m2 as f32;
+                            let q_chunk = &qs[chunk * 32..(chunk + 1) * 32];
+                            let a_off = base + chunk * 64;
+                            for l in 0..32 {
+                                let q = q_chunk[l];
+                                write_f32_elem(dst, a_off + l, out_dtype, d1 * ((q & 0x0F) as f32) - min1);
+                                write_f32_elem(dst, a_off + 32 + l, out_dtype, d2 * ((q >> 4) as f32) - min2);
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+        }
+        QuantizedTensor::GgufQ6K { data, .. } => {
+            let raw = cpu_raw_buf(data)?.as_slice();
+            let nb = hidden / 256;
+            let row_bytes = nb * 210;
+            out_bytes
+                .par_chunks_mut(row_out_bytes)
+                .enumerate()
+                .try_for_each(|(ti, dst)| -> Result<()> {
+                    let tid = read_id(ids_bytes, ti, ids_dtype)?;
+                    if tid >= vocab {
+                        return Err(RinferError::InvalidArgument(format!(
+                            "token_id {tid} >= vocab {vocab}"
+                        )));
+                    }
+                    let row = &raw[tid * row_bytes..(tid + 1) * row_bytes];
+                    for b in 0..nb {
+                        let blk = &row[b * 210..(b + 1) * 210];
+                        let ql = &blk[0..128];
+                        let qh = &blk[128..192];
+                        let scales = &blk[192..208];
+                        let d = f16::from_le_bytes([blk[208], blk[209]]).to_f32();
+                        let base = b * 256;
+                        for h in 0..2 {
+                            let ql_h = &ql[h * 64..(h + 1) * 64];
+                            let qh_h = &qh[h * 32..(h + 1) * 32];
+                            let sc_h = &scales[h * 8..(h + 1) * 8];
+                            let off = base + h * 128;
+                            for l in 0..32 {
+                                let is = l / 16;
+                                let q_lo0 = ql_h[l];
+                                let q_lo1 = ql_h[l + 32];
+                                let q_hi = qh_h[l];
+                                let q1 = (((q_lo0 & 0xF) | ((q_hi & 3) << 4)) as i32) - 32;
+                                let q2 = (((q_lo1 & 0xF) | (((q_hi >> 2) & 3) << 4)) as i32) - 32;
+                                let q3 = (((q_lo0 >> 4) | (((q_hi >> 4) & 3) << 4)) as i32) - 32;
+                                let q4 = (((q_lo1 >> 4) | (((q_hi >> 6) & 3) << 4)) as i32) - 32;
+                                write_f32_elem(dst, off + l, out_dtype, d * ((sc_h[is] as i8) as f32) * (q1 as f32));
+                                write_f32_elem(dst, off + 32 + l, out_dtype, d * ((sc_h[is + 2] as i8) as f32) * (q2 as f32));
+                                write_f32_elem(dst, off + 64 + l, out_dtype, d * ((sc_h[is + 4] as i8) as f32) * (q3 as f32));
+                                write_f32_elem(dst, off + 96 + l, out_dtype, d * ((sc_h[is + 6] as i8) as f32) * (q4 as f32));
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+        }
+        QuantizedTensor::GgufQ8_0 { data, .. } => {
+            let raw = cpu_raw_buf(data)?.as_slice();
+            let nb = hidden / 32;
+            let row_bytes = nb * 34;
+            out_bytes
+                .par_chunks_mut(row_out_bytes)
+                .enumerate()
+                .try_for_each(|(ti, dst)| -> Result<()> {
+                    let tid = read_id(ids_bytes, ti, ids_dtype)?;
+                    if tid >= vocab {
+                        return Err(RinferError::InvalidArgument(format!(
+                            "token_id {tid} >= vocab {vocab}"
+                        )));
+                    }
+                    let row = &raw[tid * row_bytes..(tid + 1) * row_bytes];
+                    for b in 0..nb {
+                        let blk = &row[b * 34..(b + 1) * 34];
+                        let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                        let qs = &blk[2..34];
+                        let base = b * 32;
+                        for l in 0..32 {
+                            write_f32_elem(dst, base + l, out_dtype, d * ((qs[l] as i8) as f32));
+                        }
+                    }
+                    Ok(())
+                })
+        }
+        other => Err(RinferError::Unsupported(format!(
+            "quant_embedding_gather unsupported for {:?}",
+            other.scheme()
+        ))),
+    }
 }
 
 #[allow(dead_code)]

@@ -1,5 +1,6 @@
 use rinfer_core::{
-    Communicator, ComputeBackend, QuantizedTensor, Result, RinferError, Shape, Tensor,
+    Communicator, ComputeBackend, DType, QuantScheme, QuantizedTensor, Result, RinferError, Shape,
+    Tensor,
 };
 use rinfer_formats::{EitherWeight, WeightSource};
 
@@ -179,45 +180,309 @@ pub fn load_linear(
     }
 }
 
-/// Concatenates dense `Linears` along output dimension `0` for fused QKV or Gate+Up projections.
+/// Concatenates dense or same-scheme quantized `Linears` along output dimension `0`
+/// for fused QKV or Gate+Up projections.
 pub fn try_fuse_linears(
     parts: Vec<Linear>,
     backend: &dyn ComputeBackend,
 ) -> Result<std::result::Result<Linear, Vec<Linear>>> {
+    if parts.is_empty() {
+        return Ok(Err(parts));
+    }
+    let parallel = parts[0].parallel;
+    let in_features = parts[0].in_features;
+    if parts
+        .iter()
+        .any(|p| p.in_features != in_features || p.parallel != parallel)
+    {
+        return Ok(Err(parts));
+    }
+
     let all_dense = parts
         .iter()
         .all(|p| matches!(p.weight, WeightKind::Dense(_)));
-    if !all_dense {
+    if all_dense {
+        let dtype = match &parts[0].weight {
+            WeightKind::Dense(t) => t.dtype,
+            _ => unreachable!(),
+        };
+        if parts.iter().any(|p| match &p.weight {
+            WeightKind::Dense(t) => t.dtype != dtype,
+            _ => true,
+        }) {
+            return Ok(Err(parts));
+        }
+        let total_out: usize = parts.iter().map(|p| p.out_features).sum();
+        let has_any_bias = parts.iter().any(|p| p.bias.is_some());
+
+        let mut w_bytes = Vec::with_capacity(total_out * in_features * dtype.size_bytes());
+        let mut b_bytes = Vec::new();
+        for p in &parts {
+            if let WeightKind::Dense(w) = &p.weight {
+                w_bytes.extend_from_slice(&backend.copy_to_host(w)?);
+            }
+            if has_any_bias {
+                if let Some(b) = &p.bias {
+                    b_bytes.extend_from_slice(&backend.copy_to_host(b)?);
+                } else {
+                    b_bytes.extend(std::iter::repeat_n(0u8, p.out_features * dtype.size_bytes()));
+                }
+            }
+        }
+        let fused_w = backend.from_host_bytes(&w_bytes, Shape::new(&[total_out, in_features])?, dtype)?;
+        let fused_b = if has_any_bias {
+            Some(backend.from_host_bytes(&b_bytes, Shape::new(&[total_out])?, dtype)?)
+        } else {
+            None
+        };
+        return Ok(Ok(Linear::from_dense(fused_w, fused_b, parallel)?));
+    }
+
+    let first_scheme = match &parts[0].weight {
+        WeightKind::Quantized(qt) => qt.scheme(),
+        WeightKind::Dense(_) => return Ok(Err(parts)),
+    };
+    let all_same_quant = parts.iter().all(|p| match &p.weight {
+        WeightKind::Quantized(qt) => qt.scheme() == first_scheme,
+        WeightKind::Dense(_) => false,
+    });
+    if !all_same_quant {
         return Ok(Err(parts));
     }
-    let dtype = match &parts[0].weight {
-        WeightKind::Dense(t) => t.dtype,
-        _ => unreachable!(),
-    };
-    let in_features = parts[0].in_features;
-    let total_out: usize = parts.iter().map(|p| p.out_features).sum();
-    let parallel = parts[0].parallel;
-    let has_any_bias = parts.iter().any(|p| p.bias.is_some());
 
-    let mut w_bytes = Vec::with_capacity(total_out * in_features * dtype.size_bytes());
-    let mut b_bytes = Vec::new();
-    for p in &parts {
-        if let WeightKind::Dense(w) = &p.weight {
-            w_bytes.extend_from_slice(&backend.copy_to_host(w)?);
+    let has_any_bias = parts.iter().any(|p| p.bias.is_some());
+    let total_out: usize = parts.iter().map(|p| p.out_features).sum();
+
+    let fused_qt = match first_scheme {
+        QuantScheme::GgufQ4_0
+        | QuantScheme::GgufQ4K
+        | QuantScheme::GgufQ6K
+        | QuantScheme::GgufQ8_0 => {
+            let mut fused_bytes = Vec::new();
+            for p in &parts {
+                let data = match &p.weight {
+                    WeightKind::Quantized(
+                        QuantizedTensor::GgufQ4_0 { data, .. }
+                        | QuantizedTensor::GgufQ4K { data, .. }
+                        | QuantizedTensor::GgufQ6K { data, .. }
+                        | QuantizedTensor::GgufQ8_0 { data, .. },
+                    ) => data,
+                    _ => unreachable!(),
+                };
+                let tmp = Tensor::from_buffer(
+                    data.clone(),
+                    Shape::new(&[data.len_bytes()])?,
+                    DType::U8,
+                )?;
+                fused_bytes.extend_from_slice(&backend.copy_to_host(&tmp)?);
+            }
+            let buf_t = backend.from_host_bytes(
+                &fused_bytes,
+                Shape::new(&[fused_bytes.len()])?,
+                DType::U8,
+            )?;
+            match first_scheme {
+                QuantScheme::GgufQ4_0 => QuantizedTensor::GgufQ4_0 {
+                    data: buf_t.buffer,
+                    out_features: total_out,
+                    in_features,
+                },
+                QuantScheme::GgufQ4K => QuantizedTensor::GgufQ4K {
+                    data: buf_t.buffer,
+                    out_features: total_out,
+                    in_features,
+                },
+                QuantScheme::GgufQ6K => QuantizedTensor::GgufQ6K {
+                    data: buf_t.buffer,
+                    out_features: total_out,
+                    in_features,
+                },
+                QuantScheme::GgufQ8_0 => QuantizedTensor::GgufQ8_0 {
+                    data: buf_t.buffer,
+                    out_features: total_out,
+                    in_features,
+                },
+                _ => unreachable!(),
+            }
         }
-        if has_any_bias {
+        QuantScheme::MxFp4 => {
+            let mut blk_bytes = Vec::new();
+            let mut sc_bytes = Vec::new();
+            for p in &parts {
+                if let WeightKind::Quantized(QuantizedTensor::MxFp4 { blocks, scales, .. }) = &p.weight
+                {
+                    blk_bytes.extend_from_slice(&backend.copy_to_host(blocks)?);
+                    sc_bytes.extend_from_slice(&backend.copy_to_host(scales)?);
+                }
+            }
+            let blocks = backend.from_host_bytes(
+                &blk_bytes,
+                Shape::new(&[total_out, in_features / 2])?,
+                DType::U8,
+            )?;
+            let scales = backend.from_host_bytes(
+                &sc_bytes,
+                Shape::new(&[total_out, in_features / 32])?,
+                DType::U8,
+            )?;
+            QuantizedTensor::MxFp4 {
+                blocks,
+                scales,
+                out_features: total_out,
+                in_features,
+            }
+        }
+        QuantScheme::AwqInt4 => {
+            let (gs, sc_dtype) = match &parts[0].weight {
+                WeightKind::Quantized(QuantizedTensor::AwqInt4 {
+                    group_size, scales, ..
+                }) => (*group_size, scales.dtype),
+                _ => unreachable!(),
+            };
+            let ok = parts.iter().all(|p| match &p.weight {
+                WeightKind::Quantized(QuantizedTensor::AwqInt4 {
+                    group_size,
+                    scales,
+                    out_features,
+                    ..
+                }) => *group_size == gs && scales.dtype == sc_dtype && (*out_features % 8) == 0,
+                _ => false,
+            });
+            if !ok || gs == 0 || (in_features % gs) != 0 {
+                return Ok(Err(parts));
+            }
+            let ng = in_features / gs;
+            let total_n8 = total_out / 8;
+            let mut part_qw = Vec::with_capacity(parts.len());
+            let mut part_qz = Vec::with_capacity(parts.len());
+            let mut part_sc = Vec::with_capacity(parts.len());
+            for p in &parts {
+                if let WeightKind::Quantized(QuantizedTensor::AwqInt4 {
+                    qweight,
+                    qzeros,
+                    scales,
+                    out_features,
+                    ..
+                }) = &p.weight
+                {
+                    part_qw.push((backend.copy_to_host(qweight)?, *out_features / 8 * 4));
+                    part_qz.push((backend.copy_to_host(qzeros)?, *out_features / 8 * 4));
+                    part_sc.push((
+                        backend.copy_to_host(scales)?,
+                        *out_features * sc_dtype.size_bytes(),
+                    ));
+                }
+            }
+            let mut qw_all = Vec::with_capacity(in_features * total_n8 * 4);
+            for k_row in 0..in_features {
+                for (bytes, rb) in &part_qw {
+                    qw_all.extend_from_slice(&bytes[k_row * rb..(k_row + 1) * rb]);
+                }
+            }
+            let mut qz_all = Vec::with_capacity(ng * total_n8 * 4);
+            let mut sc_all = Vec::with_capacity(ng * total_out * sc_dtype.size_bytes());
+            for g in 0..ng {
+                for (bytes, rb) in &part_qz {
+                    qz_all.extend_from_slice(&bytes[g * rb..(g + 1) * rb]);
+                }
+                for (bytes, rb) in &part_sc {
+                    sc_all.extend_from_slice(&bytes[g * rb..(g + 1) * rb]);
+                }
+            }
+            let qweight = backend.from_host_bytes(
+                &qw_all,
+                Shape::new(&[in_features, total_n8])?,
+                DType::U32,
+            )?;
+            let qzeros =
+                backend.from_host_bytes(&qz_all, Shape::new(&[ng, total_n8])?, DType::U32)?;
+            let scales =
+                backend.from_host_bytes(&sc_all, Shape::new(&[ng, total_out])?, sc_dtype)?;
+            QuantizedTensor::AwqInt4 {
+                qweight,
+                qzeros,
+                scales,
+                group_size: gs,
+                out_features: total_out,
+                in_features,
+            }
+        }
+        QuantScheme::Fp8E4M3 => {
+            let (bs0, sc_dtype) = match &parts[0].weight {
+                WeightKind::Quantized(QuantizedTensor::Fp8E4M3 {
+                    block_size,
+                    scale_inv,
+                    ..
+                }) => (*block_size, scale_inv.dtype),
+                _ => unreachable!(),
+            };
+            let ok = bs0 == [0, 0]
+                && parts.iter().all(|p| match &p.weight {
+                    WeightKind::Quantized(QuantizedTensor::Fp8E4M3 {
+                        block_size,
+                        scale_inv,
+                        out_features,
+                        ..
+                    }) => {
+                        *block_size == [0, 0]
+                            && scale_inv.dtype == sc_dtype
+                            && scale_inv.numel() == *out_features
+                    }
+                    _ => false,
+                });
+            if !ok {
+                return Ok(Err(parts));
+            }
+            let mut w_bytes = Vec::with_capacity(total_out * in_features);
+            let mut s_bytes = Vec::with_capacity(total_out * sc_dtype.size_bytes());
+            for p in &parts {
+                if let WeightKind::Quantized(QuantizedTensor::Fp8E4M3 {
+                    weight, scale_inv, ..
+                }) = &p.weight
+                {
+                    w_bytes.extend_from_slice(&backend.copy_to_host(weight)?);
+                    s_bytes.extend_from_slice(&backend.copy_to_host(scale_inv)?);
+                }
+            }
+            let weight = backend.from_host_bytes(
+                &w_bytes,
+                Shape::new(&[total_out, in_features])?,
+                DType::F8E4M3,
+            )?;
+            let scale_inv =
+                backend.from_host_bytes(&s_bytes, Shape::new(&[total_out])?, sc_dtype)?;
+            QuantizedTensor::Fp8E4M3 {
+                weight,
+                scale_inv,
+                block_size: [0, 0],
+                out_features: total_out,
+                in_features,
+            }
+        }
+        QuantScheme::GptqInt4 => return Ok(Err(parts)),
+    };
+
+    let fused_b = if has_any_bias {
+        let mut b_dtype = None;
+        for p in &parts {
+            if let Some(b) = &p.bias {
+                b_dtype = Some(b.dtype);
+                break;
+            }
+        }
+        let dt = b_dtype.unwrap();
+        let mut b_bytes = Vec::new();
+        for p in &parts {
             if let Some(b) = &p.bias {
                 b_bytes.extend_from_slice(&backend.copy_to_host(b)?);
             } else {
-                b_bytes.extend(std::iter::repeat_n(0u8, p.out_features * dtype.size_bytes()));
+                b_bytes.extend(std::iter::repeat_n(0u8, p.out_features * dt.size_bytes()));
             }
         }
-    }
-    let fused_w = backend.from_host_bytes(&w_bytes, Shape::new(&[total_out, in_features])?, dtype)?;
-    let fused_b = if has_any_bias {
-        Some(backend.from_host_bytes(&b_bytes, Shape::new(&[total_out])?, dtype)?)
+        Some(backend.from_host_bytes(&b_bytes, Shape::new(&[total_out])?, dt)?)
     } else {
         None
     };
-    Ok(Ok(Linear::from_dense(fused_w, fused_b, parallel)?))
+
+    Ok(Ok(Linear::from_quantized(fused_qt, fused_b, parallel)))
 }

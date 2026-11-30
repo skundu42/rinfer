@@ -54,6 +54,19 @@ impl WeightSource {
         }
     }
 
+    pub fn load_dense_or_quant(
+        &self,
+        name: &str,
+        backend: &dyn ComputeBackend,
+    ) -> Result<EitherWeight> {
+        match self {
+            WeightSource::Safetensors { archive, .. } => {
+                Ok(EitherWeight::Dense(archive.load_tensor(name, backend)?))
+            }
+            WeightSource::Gguf { archive } => archive.load_dense_or_quant(name, None, backend),
+        }
+    }
+
     pub fn load_tensor(&self, name: &str, backend: &dyn ComputeBackend) -> Result<Tensor> {
         match self {
             WeightSource::Safetensors { archive, .. } => archive.load_tensor(name, backend),

@@ -14,6 +14,7 @@ pub enum GgmlType {
     Q4_0 = 2,
     Q8_0 = 8,
     Q4K = 12,
+    Q6K = 14,
     BF16 = 30,
 }
 
@@ -25,6 +26,7 @@ impl GgmlType {
             2 => Ok(Self::Q4_0),
             8 => Ok(Self::Q8_0),
             12 => Ok(Self::Q4K),
+            14 => Ok(Self::Q6K),
             30 => Ok(Self::BF16),
             other => Err(RinferError::FormatError(format!(
                 "unsupported ggml tensor type {other}"
@@ -36,7 +38,7 @@ impl GgmlType {
         match self {
             Self::F32 | Self::F16 | Self::BF16 => 1,
             Self::Q4_0 | Self::Q8_0 => 32,
-            Self::Q4K => 256,
+            Self::Q4K | Self::Q6K => 256,
         }
     }
 
@@ -47,6 +49,7 @@ impl GgmlType {
             Self::Q4_0 => 18,
             Self::Q8_0 => 34,
             Self::Q4K => 144,
+            Self::Q6K => 210,
         }
     }
 
@@ -54,6 +57,7 @@ impl GgmlType {
         match self {
             Self::Q4_0 => Some(QuantScheme::GgufQ4_0),
             Self::Q4K => Some(QuantScheme::GgufQ4K),
+            Self::Q6K => Some(QuantScheme::GgufQ6K),
             Self::Q8_0 => Some(QuantScheme::GgufQ8_0),
             Self::F32 | Self::F16 | Self::BF16 => None,
         }
@@ -377,7 +381,7 @@ impl GgufArchive {
                 Shape::new(&out_shape)?,
                 DType::BF16,
             )?)),
-            GgmlType::Q4_0 | GgmlType::Q4K | GgmlType::Q8_0 => {
+            GgmlType::Q4_0 | GgmlType::Q4K | GgmlType::Q6K | GgmlType::Q8_0 => {
                 if out_shape.len() != 2 {
                     return Err(RinferError::FormatError(format!(
                         "quantized GGUF tensor '{name}' expected 2D, got {:?}",
@@ -398,6 +402,11 @@ impl GgufArchive {
                         in_features: in_f,
                     },
                     GgmlType::Q4K => QuantizedTensor::GgufQ4K {
+                        data: buf_t.buffer,
+                        out_features: out_f,
+                        in_features: in_f,
+                    },
+                    GgmlType::Q6K => QuantizedTensor::GgufQ6K {
                         data: buf_t.buffer,
                         out_features: out_f,
                         in_features: in_f,

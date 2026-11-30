@@ -17,6 +17,7 @@ fn main() {
         "gemm.metal",
         "gemv.metal",
         "quant_gemv.metal",
+        "quant_gemm.metal",
         "paged_attention.metal",
         "elementwise.metal",
     ];

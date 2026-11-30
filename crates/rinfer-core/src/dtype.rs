@@ -60,6 +60,7 @@ impl fmt::Display for DType {
 pub enum QuantScheme {
     GgufQ4_0,
     GgufQ4K,
+    GgufQ6K,
     GgufQ8_0,
     AwqInt4,
     GptqInt4,
@@ -72,6 +73,7 @@ impl QuantScheme {
         match self {
             QuantScheme::GgufQ4_0 => "q4_0",
             QuantScheme::GgufQ4K => "q4_k",
+            QuantScheme::GgufQ6K => "q6_k",
             QuantScheme::GgufQ8_0 => "q8_0",
             QuantScheme::AwqInt4 => "awq_int4",
             QuantScheme::GptqInt4 => "gptq_int4",

@@ -289,6 +289,12 @@ pub enum QuantizedTensor {
         out_features: usize,
         in_features: usize,
     },
+    /// GGUF Q6_K: super-blocks of 256 weights (210 bytes/superblock), row-major `[N, K/256]`.
+    GgufQ6K {
+        data: DeviceBuffer,
+        out_features: usize,
+        in_features: usize,
+    },
     /// GGUF Q8_0: blocks of 32 weights (34 bytes/block), row-major `[N, K/32]`.
     GgufQ8_0 {
         data: DeviceBuffer,
@@ -336,6 +342,7 @@ impl QuantizedTensor {
         match self {
             QuantizedTensor::GgufQ4_0 { .. } => QuantScheme::GgufQ4_0,
             QuantizedTensor::GgufQ4K { .. } => QuantScheme::GgufQ4K,
+            QuantizedTensor::GgufQ6K { .. } => QuantScheme::GgufQ6K,
             QuantizedTensor::GgufQ8_0 { .. } => QuantScheme::GgufQ8_0,
             QuantizedTensor::AwqInt4 { .. } => QuantScheme::AwqInt4,
             QuantizedTensor::GptqInt4 { .. } => QuantScheme::GptqInt4,
@@ -348,6 +355,7 @@ impl QuantizedTensor {
         match self {
             QuantizedTensor::GgufQ4_0 { out_features, in_features, .. }
             | QuantizedTensor::GgufQ4K { out_features, in_features, .. }
+            | QuantizedTensor::GgufQ6K { out_features, in_features, .. }
             | QuantizedTensor::GgufQ8_0 { out_features, in_features, .. }
             | QuantizedTensor::AwqInt4 { out_features, in_features, .. }
             | QuantizedTensor::GptqInt4 { out_features, in_features, .. }
@@ -360,6 +368,7 @@ impl QuantizedTensor {
         match self {
             QuantizedTensor::GgufQ4_0 { data, .. }
             | QuantizedTensor::GgufQ4K { data, .. }
+            | QuantizedTensor::GgufQ6K { data, .. }
             | QuantizedTensor::GgufQ8_0 { data, .. } => data.device(),
             QuantizedTensor::AwqInt4 { qweight, .. }
             | QuantizedTensor::GptqInt4 { qweight, .. } => qweight.device(),
@@ -372,6 +381,7 @@ impl QuantizedTensor {
         match self {
             QuantizedTensor::GgufQ4_0 { data, .. }
             | QuantizedTensor::GgufQ4K { data, .. }
+            | QuantizedTensor::GgufQ6K { data, .. }
             | QuantizedTensor::GgufQ8_0 { data, .. } => data.len_bytes(),
             QuantizedTensor::AwqInt4 { qweight, qzeros, scales, .. } => {
                 qweight.size_bytes() + qzeros.size_bytes() + scales.size_bytes()

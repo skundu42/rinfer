@@ -811,14 +811,15 @@ impl ModelConfig {
         let head_dim =
             get_u("attention.key_length").unwrap_or(hidden_size / num_attention_heads);
         let vocab_size = gguf
-            .metadata
-            .get("tokenizer.ggml.tokens")
-            .and_then(|v| v.as_array())
-            .map(|a| a.len())
+            .tensors
+            .get("output.weight")
+            .or_else(|| gguf.tensors.get("token_embd.weight"))
+            .and_then(|t| t.shape.first().copied())
             .or_else(|| {
-                gguf.tensors
-                    .get("token_embd.weight")
-                    .and_then(|t| t.shape.first().copied())
+                gguf.metadata
+                    .get("tokenizer.ggml.tokens")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
             })
             .unwrap_or(32000);
         let rms_norm_eps = get_f("attention.layer_norm_rms_epsilon").unwrap_or(1e-6);

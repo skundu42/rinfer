@@ -309,6 +309,37 @@ mod cuda_parity {
         cpu.quant_matmul(&ca, &cw_mx, &mut co).unwrap();
         gpu.quant_matmul(&ga, &gw_mx, &mut go).unwrap();
         assert!(max_abs_diff(&cpu, &gpu, &co, &go) < 1e-3);
+
+        // Q6_K + quant_embedding_gather
+        let mut q6k_bytes = Vec::with_capacity(n * 210);
+        for ni in 0..n {
+            for j in 0..128 { q6k_bytes.push(((ni * 7 + j * 11) & 0xFF) as u8); }
+            for j in 0..64 { q6k_bytes.push(((ni * 13 + j * 5) & 0xFF) as u8); }
+            for j in 0..16 { q6k_bytes.push((((ni + j) % 21) as i8 - 10) as u8); }
+            q6k_bytes.extend_from_slice(&f16::from_f32(0.03).to_le_bytes());
+        }
+        let c_q6k = QuantizedTensor::GgufQ6K {
+            data: cpu.from_host_bytes(&q6k_bytes, Shape::from_dims(&[q6k_bytes.len()]), DType::U8).unwrap().buffer,
+            out_features: n,
+            in_features: k,
+        };
+        let g_q6k = QuantizedTensor::GgufQ6K {
+            data: gpu.from_host_bytes(&q6k_bytes, Shape::from_dims(&[q6k_bytes.len()]), DType::U8).unwrap().buffer,
+            out_features: n,
+            in_features: k,
+        };
+        cpu.quant_matmul(&ca, &c_q6k, &mut co).unwrap();
+        gpu.quant_matmul(&ga, &g_q6k, &mut go).unwrap();
+        assert!(max_abs_diff(&cpu, &gpu, &co, &go) < 1e-2);
+
+        let tids = [1u32, 6u32];
+        let c_ids = cpu.from_host_bytes(bytemuck::cast_slice(&tids), Shape::from_dims(&[2]), DType::U32).unwrap();
+        let g_ids = gpu.from_host_bytes(bytemuck::cast_slice(&tids), Shape::from_dims(&[2]), DType::U32).unwrap();
+        let mut c_emb = cpu.alloc_zeros(Shape::from_dims(&[2, k]), DType::F32).unwrap();
+        let mut g_emb = gpu.alloc_zeros(Shape::from_dims(&[2, k]), DType::F32).unwrap();
+        cpu.quant_embedding_gather(&c_q6k, &c_ids, &mut c_emb).unwrap();
+        gpu.quant_embedding_gather(&g_q6k, &g_ids, &mut g_emb).unwrap();
+        assert!(max_abs_diff(&cpu, &gpu, &c_emb, &g_emb) < 1e-3);
     }
 
     #[test]

@@ -52,6 +52,15 @@ mod backend_impl {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    struct QuantEmbedParams {
+        num_tokens: u32,
+        hidden: u32,
+        ids_dtype: i32,
+        out_dtype: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
     struct ReshapeCacheParams {
         num_tokens: u32,
         num_kv_heads: u32,
@@ -583,6 +592,55 @@ mod backend_impl {
             )
         }
 
+        fn quant_embedding_gather(
+            &self,
+            table: &QuantizedTensor,
+            token_ids: &Tensor,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let num_tokens = token_ids.numel();
+            let (_vocab, hidden) = table.dims();
+            if num_tokens == 0 || hidden == 0 {
+                return Ok(());
+            }
+            let p = QuantEmbedParams {
+                num_tokens: num_tokens as u32,
+                hidden: hidden as u32,
+                ids_dtype: dtype_code(token_ids.dtype)?,
+                out_dtype: dtype_code(out.dtype)?,
+            };
+            let (kname, data_buf, block_sz) = match table {
+                QuantizedTensor::GgufQ4_0 { data, .. } => ("quant_embedding_gather_q4_0", data, 32usize),
+                QuantizedTensor::GgufQ4K { data, .. } => ("quant_embedding_gather_q4_k", data, 256usize),
+                QuantizedTensor::GgufQ6K { data, .. } => ("quant_embedding_gather_q6_k", data, 256usize),
+                QuantizedTensor::GgufQ8_0 { data, .. } => ("quant_embedding_gather_q8_0", data, 32usize),
+                other => {
+                    return Err(RinferError::Unsupported(format!(
+                        "Metal quant_embedding_gather unsupported for {:?}",
+                        other.scheme()
+                    )));
+                }
+            };
+            let mb = data_buf.downcast_ref::<MetalBuffer>().ok_or_else(|| {
+                RinferError::DeviceMismatch {
+                    expected: "metal".into(),
+                    got: data_buf.device().to_string(),
+                }
+            })?;
+            let nb = hidden / block_sz;
+            self.ctx.dispatch(
+                kname,
+                mtl_size(nb, num_tokens, 1),
+                mtl_size(32, 1, 1),
+                |enc| unsafe {
+                    enc.setBuffer_offset_atIndex(Some(mb.mtl_buffer()), 0, 0);
+                    let _ = set_tensor(enc, token_ids, 1);
+                    let _ = set_tensor(enc, out, 2);
+                    set_bytes(enc, &p, 3);
+                },
+            )
+        }
+
         fn matmul(&self, a: &Tensor, b_t: &Tensor, out: &mut Tensor) -> Result<()> {
             let m = a.shape.dim(0)?;
             let k = a.shape.dim(1)?;
@@ -788,8 +846,12 @@ mod backend_impl {
             if m == 0 || n == 0 || k == 0 {
                 return Ok(());
             }
-            let grid = mtl_size(n.div_ceil(4), m, 1);
-            let tg = mtl_size(32, 4, 1);
+            let grid_generic = mtl_size(n.div_ceil(4), m, 1);
+            let tg_generic = mtl_size(32, 4, 1);
+            let grid_gemm = mtl_size(n.div_ceil(32), m.div_ceil(32), 1);
+            let tg_gemm = mtl_size(128, 1, 1);
+            let same_typed_m1 =
+                m == 1 && a.dtype == out.dtype && matches!(a.dtype, DType::F16 | DType::BF16 | DType::F32);
 
             match w {
                 QuantizedTensor::GgufQ4_0 { data, .. } => {
@@ -811,7 +873,21 @@ mod backend_impl {
                         scale_dtype: 0,
                         out_dtype: dtype_code(out.dtype)?,
                     };
-                    self.ctx.dispatch("quant_matmul_q4_0", grid, tg, |enc| unsafe {
+                    let (kname, grid, tg) = if same_typed_m1 && (k % 32) == 0 {
+                        let kn = match a.dtype {
+                            DType::F16 => "quant_matmul_q4_0_m1_f16_r2",
+                            DType::BF16 => "quant_matmul_q4_0_m1_bf16_r2",
+                            _ => "quant_matmul_q4_0_m1_f32_r2",
+                        };
+                        (kn, mtl_size(n.div_ceil(4), 1, 1), mtl_size(32, 2, 1))
+                    } else if m <= 8 && (k % 32) == 0 {
+                        ("quant_matmul_q4_0_batched_8", mtl_size(n.div_ceil(4), 1, 1), tg_generic)
+                    } else if m > 8 && (k % 32) == 0 {
+                        ("quant_gemm_q4_0", grid_gemm, tg_gemm)
+                    } else {
+                        ("quant_matmul_q4_0", grid_generic, tg_generic)
+                    };
+                    self.ctx.dispatch(kname, grid, tg, |enc| unsafe {
                         let _ = set_tensor(enc, a, 0);
                         enc.setBuffer_offset_atIndex(Some(mb.mtl_buffer()), 0, 1);
                         let _ = set_tensor(enc, out, 2);
@@ -837,7 +913,117 @@ mod backend_impl {
                         scale_dtype: 0,
                         out_dtype: dtype_code(out.dtype)?,
                     };
-                    self.ctx.dispatch("quant_matmul_q4_k", grid, tg, |enc| unsafe {
+                    let (kname, grid, tg) = if same_typed_m1 && (k % 256) == 0 {
+                        if n >= 1024 {
+                            let kn = match a.dtype {
+                                DType::F16 => "quant_matmul_q4_k_m1_f16_r4",
+                                DType::BF16 => "quant_matmul_q4_k_m1_bf16_r4",
+                                _ => "quant_matmul_q4_k_m1_f32_r4",
+                            };
+                            (kn, mtl_size(n.div_ceil(8), 1, 1), mtl_size(32, 2, 1))
+                        } else {
+                            let kn = match a.dtype {
+                                DType::F16 => "quant_matmul_q4_k_m1_f16_r2",
+                                DType::BF16 => "quant_matmul_q4_k_m1_bf16_r2",
+                                _ => "quant_matmul_q4_k_m1_f32_r2",
+                            };
+                            (kn, mtl_size(n.div_ceil(4), 1, 1), mtl_size(32, 2, 1))
+                        }
+                    } else if m <= 4 && (k % 256) == 0 {
+                        let kn = if a.dtype == DType::F16 && out.dtype == DType::F16 {
+                            "quant_matmul_q4_k_b4_f16"
+                        } else {
+                            "quant_matmul_q4_k_batched_4"
+                        };
+                        (kn, mtl_size(n.div_ceil(4), 1, 1), tg_generic)
+                    } else if m <= 8 && (k % 256) == 0 {
+                        ("quant_matmul_q4_k_batched_8", mtl_size(n.div_ceil(4), 1, 1), tg_generic)
+                    } else if m > 48 && a.dtype == DType::F16 && (k % 256) == 0 {
+                        (
+                            "quant_gemm_q4_k_64x64_f16",
+                            mtl_size(n.div_ceil(64), m.div_ceil(64), 1),
+                            tg_gemm,
+                        )
+                    } else if m > 8 && a.dtype == DType::F16 && (k % 256) == 0 {
+                        (
+                            "quant_gemm_q4_k_32x64_f16",
+                            mtl_size(n.div_ceil(64), m.div_ceil(32), 1),
+                            tg_gemm,
+                        )
+                    } else if m > 8 && (k % 256) == 0 {
+                        ("quant_gemm_q4_k_f32", grid_gemm, tg_gemm)
+                    } else {
+                        ("quant_matmul_q4_k", grid_generic, tg_generic)
+                    };
+                    self.ctx.dispatch(kname, grid, tg, |enc| unsafe {
+                        let _ = set_tensor(enc, a, 0);
+                        enc.setBuffer_offset_atIndex(Some(mb.mtl_buffer()), 0, 1);
+                        let _ = set_tensor(enc, out, 2);
+                        set_bytes(enc, &p, 3);
+                    })
+                }
+                QuantizedTensor::GgufQ6K { data, .. } => {
+                    let mb = data.downcast_ref::<MetalBuffer>().ok_or_else(|| {
+                        RinferError::DeviceMismatch {
+                            expected: "metal".into(),
+                            got: data.device().to_string(),
+                        }
+                    })?;
+                    let p = QuantParams {
+                        m: m as u32,
+                        n: n as u32,
+                        k: k as u32,
+                        group_size: 256,
+                        block_rows: 0,
+                        block_cols: 0,
+                        scale_elems: 0,
+                        a_dtype: dtype_code(a.dtype)?,
+                        scale_dtype: 0,
+                        out_dtype: dtype_code(out.dtype)?,
+                    };
+                    let (kname, grid, tg) = if same_typed_m1 && (k % 256) == 0 {
+                        if n >= 1024 {
+                            let kn = match a.dtype {
+                                DType::F16 => "quant_matmul_q6_k_m1_f16_r4",
+                                DType::BF16 => "quant_matmul_q6_k_m1_bf16_r4",
+                                _ => "quant_matmul_q6_k_m1_f32_r4",
+                            };
+                            (kn, mtl_size(n.div_ceil(8), 1, 1), mtl_size(32, 2, 1))
+                        } else {
+                            let kn = match a.dtype {
+                                DType::F16 => "quant_matmul_q6_k_m1_f16_r2",
+                                DType::BF16 => "quant_matmul_q6_k_m1_bf16_r2",
+                                _ => "quant_matmul_q6_k_m1_f32_r2",
+                            };
+                            (kn, mtl_size(n.div_ceil(4), 1, 1), mtl_size(32, 2, 1))
+                        }
+                    } else if m <= 4 && (k % 256) == 0 {
+                        let kn = if a.dtype == DType::F16 && out.dtype == DType::F16 {
+                            "quant_matmul_q6_k_b4_f16"
+                        } else {
+                            "quant_matmul_q6_k_batched_4"
+                        };
+                        (kn, mtl_size(n.div_ceil(4), 1, 1), tg_generic)
+                    } else if m <= 8 && (k % 256) == 0 {
+                        ("quant_matmul_q6_k_batched_8", mtl_size(n.div_ceil(4), 1, 1), tg_generic)
+                    } else if m > 48 && a.dtype == DType::F16 && (k % 256) == 0 {
+                        (
+                            "quant_gemm_q6_k_64x64_f16",
+                            mtl_size(n.div_ceil(64), m.div_ceil(64), 1),
+                            tg_gemm,
+                        )
+                    } else if m > 8 && a.dtype == DType::F16 && (k % 256) == 0 {
+                        (
+                            "quant_gemm_q6_k_32x64_f16",
+                            mtl_size(n.div_ceil(64), m.div_ceil(32), 1),
+                            tg_gemm,
+                        )
+                    } else if m > 8 && (k % 256) == 0 {
+                        ("quant_gemm_q6_k_f32", grid_gemm, tg_gemm)
+                    } else {
+                        ("quant_matmul_q6_k", grid_generic, tg_generic)
+                    };
+                    self.ctx.dispatch(kname, grid, tg, |enc| unsafe {
                         let _ = set_tensor(enc, a, 0);
                         enc.setBuffer_offset_atIndex(Some(mb.mtl_buffer()), 0, 1);
                         let _ = set_tensor(enc, out, 2);
@@ -863,7 +1049,21 @@ mod backend_impl {
                         scale_dtype: 0,
                         out_dtype: dtype_code(out.dtype)?,
                     };
-                    self.ctx.dispatch("quant_matmul_q8_0", grid, tg, |enc| unsafe {
+                    let (kname, grid, tg) = if same_typed_m1 && (k % 32) == 0 {
+                        let kn = match a.dtype {
+                            DType::F16 => "quant_matmul_q8_0_m1_f16_r2",
+                            DType::BF16 => "quant_matmul_q8_0_m1_bf16_r2",
+                            _ => "quant_matmul_q8_0_m1_f32_r2",
+                        };
+                        (kn, mtl_size(n.div_ceil(4), 1, 1), mtl_size(32, 2, 1))
+                    } else if m <= 8 && (k % 32) == 0 {
+                        ("quant_matmul_q8_0_batched_8", mtl_size(n.div_ceil(4), 1, 1), tg_generic)
+                    } else if m > 8 && (k % 32) == 0 {
+                        ("quant_gemm_q8_0", grid_gemm, tg_gemm)
+                    } else {
+                        ("quant_matmul_q8_0", grid_generic, tg_generic)
+                    };
+                    self.ctx.dispatch(kname, grid, tg, |enc| unsafe {
                         let _ = set_tensor(enc, a, 0);
                         enc.setBuffer_offset_atIndex(Some(mb.mtl_buffer()), 0, 1);
                         let _ = set_tensor(enc, out, 2);
@@ -889,7 +1089,24 @@ mod backend_impl {
                         scale_dtype: dtype_code(scales.dtype)?,
                         out_dtype: dtype_code(out.dtype)?,
                     };
-                    self.ctx.dispatch("quant_matmul_awq", grid, tg, |enc| unsafe {
+                    let gs_ok = *group_size > 0 && (k % *group_size) == 0 && (n % 8) == 0;
+                    let (kname, grid, tg) = if m == 1 && gs_ok {
+                        ("quant_matmul_awq_m1", mtl_size((n / 8).div_ceil(16), 1, 1), mtl_size(16, 8, 1))
+                    } else if m <= 4 && gs_ok {
+                        ("quant_matmul_awq_batched_4", mtl_size((n / 8).div_ceil(16), 1, 1), mtl_size(16, 8, 1))
+                    } else if m <= 8 && gs_ok {
+                        ("quant_matmul_awq_batched_8", mtl_size((n / 8).div_ceil(16), 1, 1), mtl_size(16, 8, 1))
+                    } else if m > 8 && (n % 8) == 0 && *group_size > 0 {
+                        let kn = if a.dtype == DType::F16 {
+                            "quant_gemm_awq_f16"
+                        } else {
+                            "quant_gemm_awq_f32"
+                        };
+                        (kn, grid_gemm, tg_gemm)
+                    } else {
+                        ("quant_matmul_awq", grid_generic, tg_generic)
+                    };
+                    self.ctx.dispatch(kname, grid, tg, |enc| unsafe {
                         let _ = set_tensor(enc, a, 0);
                         let _ = set_tensor(enc, qweight, 1);
                         let _ = set_tensor(enc, qzeros, 2);
@@ -920,7 +1137,7 @@ mod backend_impl {
                         scale_dtype: dtype_code(scales.dtype)?,
                         out_dtype: dtype_code(out.dtype)?,
                     };
-                    self.ctx.dispatch("quant_matmul_gptq", grid, tg, |enc| unsafe {
+                    self.ctx.dispatch("quant_matmul_gptq", grid_generic, tg_generic, |enc| unsafe {
                         let _ = set_tensor(enc, a, 0);
                         let _ = set_tensor(enc, qweight, 1);
                         let _ = set_tensor(enc, qzeros, 2);
@@ -948,14 +1165,25 @@ mod backend_impl {
                         scale_dtype: dtype_code(scale_inv.dtype)?,
                         out_dtype: dtype_code(out.dtype)?,
                     };
-                    let (kname, g) = if m == 1 {
-                        ("quant_matmul_fp8_vec1", mtl_size(n.div_ceil(16), 1, 1))
+                    let (kname, g, tg) = if m == 1 {
+                        ("quant_matmul_fp8_vec1", mtl_size(n.div_ceil(16), 1, 1), tg_generic)
                     } else if m <= 4 {
-                        ("quant_matmul_fp8_batched_4", mtl_size(n.div_ceil(4), 1, 1))
+                        let kn = if a.dtype == DType::F16 && out.dtype == DType::F16 && (k & 3) == 0 {
+                            "quant_matmul_fp8_b4_f16"
+                        } else {
+                            "quant_matmul_fp8_batched_4"
+                        };
+                        (kn, mtl_size(n.div_ceil(4), 1, 1), tg_generic)
                     } else if m <= 8 {
-                        ("quant_matmul_fp8_batched_8", mtl_size(n.div_ceil(4), 1, 1))
+                        ("quant_matmul_fp8_batched_8", mtl_size(n.div_ceil(4), 1, 1), tg_generic)
+                    } else if m > 48 && a.dtype == DType::F16 {
+                        (
+                            "quant_gemm_fp8_64x64_f16",
+                            mtl_size(n.div_ceil(64), m.div_ceil(64), 1),
+                            tg_gemm,
+                        )
                     } else {
-                        ("quant_matmul_fp8", grid)
+                        ("quant_gemm_fp8", grid_gemm, tg_gemm)
                     };
                     self.ctx.dispatch(kname, g, tg, |enc| unsafe {
                         let _ = set_tensor(enc, a, 0);
@@ -978,7 +1206,48 @@ mod backend_impl {
                         scale_dtype: 0,
                         out_dtype: dtype_code(out.dtype)?,
                     };
-                    self.ctx.dispatch("quant_matmul_mxfp4", grid, tg, |enc| unsafe {
+                    let (kname, grid, tg) = if same_typed_m1 && (k % 32) == 0 {
+                        if n > 2048 {
+                            let kn = match a.dtype {
+                                DType::F16 => "quant_matmul_mxfp4_m1_f16_r4",
+                                DType::BF16 => "quant_matmul_mxfp4_m1_bf16_r4",
+                                _ => "quant_matmul_mxfp4_m1_f32_r4",
+                            };
+                            (kn, mtl_size(n.div_ceil(8), 1, 1), mtl_size(32, 2, 1))
+                        } else {
+                            let kn = match a.dtype {
+                                DType::F16 => "quant_matmul_mxfp4_m1_f16_r2",
+                                DType::BF16 => "quant_matmul_mxfp4_m1_bf16_r2",
+                                _ => "quant_matmul_mxfp4_m1_f32_r2",
+                            };
+                            (kn, mtl_size(n.div_ceil(4), 1, 1), mtl_size(32, 2, 1))
+                        }
+                    } else if m <= 4 && (k % 32) == 0 {
+                        let kn = if a.dtype == DType::F16 && out.dtype == DType::F16 {
+                            "quant_matmul_mxfp4_b4_f16"
+                        } else {
+                            "quant_matmul_mxfp4_batched_4"
+                        };
+                        (kn, mtl_size(n.div_ceil(4), 1, 1), tg_generic)
+                    } else if m <= 8 && (k % 32) == 0 {
+                        ("quant_matmul_mxfp4_batched_8", mtl_size(n.div_ceil(4), 1, 1), tg_generic)
+                    } else if m > 48 && a.dtype == DType::F16 && (k % 32) == 0 {
+                        (
+                            "quant_gemm_mxfp4_64x64_f16",
+                            mtl_size(n.div_ceil(64), m.div_ceil(64), 1),
+                            tg_gemm,
+                        )
+                    } else if m > 8 && (k % 32) == 0 {
+                        let kn = if a.dtype == DType::F16 {
+                            "quant_gemm_mxfp4_f16"
+                        } else {
+                            "quant_gemm_mxfp4_f32"
+                        };
+                        (kn, grid_gemm, tg_gemm)
+                    } else {
+                        ("quant_matmul_mxfp4", grid_generic, tg_generic)
+                    };
+                    self.ctx.dispatch(kname, grid, tg, |enc| unsafe {
                         let _ = set_tensor(enc, a, 0);
                         let _ = set_tensor(enc, blocks, 1);
                         let _ = set_tensor(enc, scales, 2);
@@ -1015,8 +1284,17 @@ mod backend_impl {
                 has_weight: 1,
                 has_bias: 0,
             };
+            let kname = if x.dtype == DType::F16
+                && out.dtype == DType::F16
+                && matches!(weight.dtype, DType::F32 | DType::F16)
+                && (hidden & 3) == 0
+            {
+                "rmsnorm_f16_kernel"
+            } else {
+                "rmsnorm_kernel"
+            };
             self.ctx.dispatch(
-                "rmsnorm_kernel",
+                kname,
                 mtl_size(rows, 1, 1),
                 mtl_size(256, 1, 1),
                 |enc| unsafe {
@@ -1055,8 +1333,18 @@ mod backend_impl {
                 has_weight: 1,
                 has_bias: 0,
             };
+            let kname = if x.dtype == DType::F16
+                && residual.dtype == DType::F16
+                && norm_out.dtype == DType::F16
+                && matches!(weight.dtype, DType::F32 | DType::F16)
+                && (hidden & 3) == 0
+            {
+                "add_rmsnorm_f16_kernel"
+            } else {
+                "add_rmsnorm_kernel"
+            };
             self.ctx.dispatch(
-                "add_rmsnorm_kernel",
+                kname,
                 mtl_size(rows, 1, 1),
                 mtl_size(256, 1, 1),
                 |enc| unsafe {
@@ -2355,10 +2643,19 @@ mod backend_impl {
                 scale_dtype: dtype_code(w_scale_inv.dtype)?,
                 out_dtype: dtype_code(out.dtype)?,
             };
+            let (kname, grid, tg) = if m == 1 {
+                ("matmul_fp8_w8a8_vec1", mtl_size(n.div_ceil(16), 1, 1), mtl_size(32, 4, 1))
+            } else if m <= 4 {
+                ("matmul_fp8_w8a8_batched_4", mtl_size(n.div_ceil(4), 1, 1), mtl_size(32, 4, 1))
+            } else if m <= 8 {
+                ("matmul_fp8_w8a8_batched_8", mtl_size(n.div_ceil(4), 1, 1), mtl_size(32, 4, 1))
+            } else {
+                ("matmul_fp8_w8a8_gemm", mtl_size(n.div_ceil(32), m.div_ceil(32), 1), mtl_size(128, 1, 1))
+            };
             self.ctx.dispatch(
-                "matmul_fp8_w8a8_kernel",
-                mtl_size(n.div_ceil(4), m, 1),
-                mtl_size(32, 4, 1),
+                kname,
+                grid,
+                tg,
                 |enc| unsafe {
                     let _ = set_tensor(enc, a_fp8, 0);
                     let _ = set_tensor(enc, a_scales, 1);

@@ -1,6 +1,7 @@
 #[cfg(feature = "cuda")]
 mod cuda_ctx {
     use cudarc::cublas::CudaBlas;
+    use cudarc::cublaslt;
     use cudarc::driver::{
         sys, CudaContext as DriverCtx, CudaFunction, CudaGraph, CudaModule, CudaSlice, CudaStream,
         DevicePtr,
@@ -123,9 +124,12 @@ mod cuda_ctx {
 
     pub struct CudaRuntime {
         pub device_id: DeviceId,
+        pub sm_version: i32,
         pub ctx: Arc<DriverCtx>,
         pub stream: Arc<CudaStream>,
         pub blas: CudaBlas,
+        pub cublaslt_handle: cublaslt::sys::cublasLtHandle_t,
+        pub cublaslt_workspace: Mutex<CudaSlice<u8>>,
         pub pool: Arc<BufferPool<CudaRawAlloc>>,
         pub decode_graphs: DecodeGraphCache,
         modules: Vec<Arc<CudaModule>>,
@@ -136,11 +140,43 @@ mod cuda_ctx {
     unsafe impl Send for CudaRuntime {}
     unsafe impl Sync for CudaRuntime {}
 
-    fn compile_or_load_ptx(ctx: &Arc<DriverCtx>, cu_src: &str) -> Result<Arc<CudaModule>> {
+    impl Drop for CudaRuntime {
+        fn drop(&mut self) {
+            if !self.cublaslt_handle.is_null() {
+                let h = std::mem::replace(&mut self.cublaslt_handle, std::ptr::null_mut());
+                unsafe {
+                    let _ = cublaslt::result::destroy_handle(h);
+                }
+            }
+        }
+    }
+
+    fn nvrtc_arch_for_sm(sm: i32) -> Option<&'static str> {
+        if sm >= 90 {
+            Some("sm_90")
+        } else if sm >= 89 {
+            Some("sm_89")
+        } else if sm >= 86 {
+            Some("sm_86")
+        } else if sm >= 80 {
+            Some("sm_80")
+        } else if sm >= 75 {
+            Some("sm_75")
+        } else {
+            None
+        }
+    }
+
+    fn compile_or_load_ptx(
+        ctx: &Arc<DriverCtx>,
+        cu_src: &str,
+        sm_version: i32,
+    ) -> Result<Arc<CudaModule>> {
         // Inline common.cuh so NVRTC needs zero external include paths
         let combined = cu_src.replace("#include \"common.cuh\"", COMMON_CUH);
         let opts = CompileOptions {
             use_fast_math: Some(true),
+            arch: nvrtc_arch_for_sm(sm_version),
             ..Default::default()
         };
         let ptx: Ptx = compile_ptx_with_opts(combined, opts)
@@ -153,14 +189,28 @@ mod cuda_ctx {
         pub fn new(ordinal: usize) -> Result<Self> {
             let ctx = DriverCtx::new(ordinal)
                 .map_err(|e| RinferError::BackendError(format!("CudaContext::new({ordinal}): {e:?}")))?;
+            let major = ctx
+                .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+                .unwrap_or(8);
+            let minor = ctx
+                .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
+                .unwrap_or(0);
+            let sm_version = major * 10 + minor;
+
             let stream = ctx.default_stream();
             let blas = CudaBlas::new(Arc::clone(&stream))
                 .map_err(|e| RinferError::BackendError(format!("CudaBlas::new: {e:?}")))?;
+            let cublaslt_handle = cublaslt::result::create_handle()
+                .map_err(|e| RinferError::BackendError(format!("cublasLtCreate: {e:?}")))?;
+            let ws_bytes = if major >= 9 { 33_554_432 } else { 4_194_304 };
+            let cublaslt_workspace = stream
+                .alloc_zeros::<u8>(ws_bytes)
+                .map_err(|e| RinferError::OutOfMemory(format!("CUDA lt workspace: {e:?}")))?;
 
             let modules = vec![
-                compile_or_load_ptx(&ctx, GEMV_QUANT_CU)?,
-                compile_or_load_ptx(&ctx, PAGED_ATTN_CU)?,
-                compile_or_load_ptx(&ctx, ELEMENTWISE_CU)?,
+                compile_or_load_ptx(&ctx, GEMV_QUANT_CU, sm_version)?,
+                compile_or_load_ptx(&ctx, PAGED_ATTN_CU, sm_version)?,
+                compile_or_load_ptx(&ctx, ELEMENTWISE_CU, sm_version)?,
             ];
 
             let total = ctx.total_mem().unwrap_or(8 * 1024 * 1024 * 1024);
@@ -168,9 +218,12 @@ mod cuda_ctx {
 
             Ok(Self {
                 device_id: DeviceId::Cuda(ordinal),
+                sm_version,
                 ctx,
                 stream,
                 blas,
+                cublaslt_handle,
+                cublaslt_workspace: Mutex::new(cublaslt_workspace),
                 pool: Arc::new(BufferPool::new(pool_budget)),
                 decode_graphs: DecodeGraphCache::default(),
                 modules,

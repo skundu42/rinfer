@@ -1,5 +1,5 @@
 use crate::config::{HiddenAct, LayerKind, ModelConfig};
-use crate::linear::{load_linear, try_fuse_linears, Linear, ParallelMode};
+use crate::linear::{load_linear, try_fuse_linears, Linear, ParallelMode, WeightKind};
 use crate::linear_attn::{GatedDeltaNetLayer, LightningLinearAttnLayer};
 use crate::lora::{apply_lora_sgmv, LoraRegistry};
 use crate::mamba2::Mamba2SsmLayer;
@@ -10,7 +10,7 @@ use rinfer_core::{
     read_f32_elem, write_f32_elem, Communicator, ComputeBackend, DType, Result, RinferError,
     RopeConfig, Shape, SingleDeviceComm, Tensor,
 };
-use rinfer_formats::{LoraTarget, WeightSource};
+use rinfer_formats::{EitherWeight, LoraTarget, WeightSource};
 use rinfer_kv::{KvBlockPool, KvLayerSpec};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -207,7 +207,7 @@ pub struct DecoderTransformer {
     pub local_kv_heads: usize,
     pub max_q_dim: usize,
     pub max_kv_dim: usize,
-    embed_tokens: Option<Tensor>,
+    embed_tokens: Option<WeightKind>,
     layers: Vec<TransformerLayer>,
     final_norm: Option<Tensor>,
     lm_head: Option<Linear>,
@@ -335,11 +335,15 @@ impl DecoderTransformer {
         let local_kv_heads = config.layer_kv_heads(0, tp_size);
 
         let embed_tokens = if pp_rank == 0 {
-            if source.contains("model.embed_tokens.weight") {
-                Some(source.load_tensor("model.embed_tokens.weight", backend.as_ref())?)
+            let emb_key = if source.contains("model.embed_tokens.weight") {
+                "model.embed_tokens.weight"
             } else {
-                Some(source.load_tensor("model.language_model.embed_tokens.weight", backend.as_ref())?)
-            }
+                "model.language_model.embed_tokens.weight"
+            };
+            Some(match source.load_dense_or_quant(emb_key, backend.as_ref())? {
+                EitherWeight::Dense(t) => WeightKind::Dense(t),
+                EitherWeight::Quantized(q) => WeightKind::Quantized(q),
+            })
         } else {
             None
         };
@@ -717,11 +721,18 @@ impl DecoderTransformer {
                     backend.as_ref(),
                 )?)
             } else if config.tie_word_embeddings {
-                let emb = match &embed_tokens {
-                    Some(t) => t.clone(),
-                    None => source.load_tensor(&format!("{prefix_root}.embed_tokens.weight"), backend.as_ref())?,
+                let emb_w = match &embed_tokens {
+                    Some(WeightKind::Dense(t)) => EitherWeight::Dense(t.clone()),
+                    Some(WeightKind::Quantized(q)) => EitherWeight::Quantized(q.clone()),
+                    None => source.load_dense_or_quant(
+                        &format!("{prefix_root}.embed_tokens.weight"),
+                        backend.as_ref(),
+                    )?,
                 };
-                Some(Linear::from_dense(emb, None, ParallelMode::Replicated)?)
+                Some(match emb_w {
+                    EitherWeight::Dense(t) => Linear::from_dense(t, None, ParallelMode::Replicated)?,
+                    EitherWeight::Quantized(q) => Linear::from_quantized(q, None, ParallelMode::Replicated),
+                })
             } else if score.is_some() {
                 None
             } else {
@@ -839,7 +850,13 @@ impl DecoderTransformer {
         };
 
         let embed_tokens = if pp_rank == 0 {
-            Some(make_synth_tensor(backend.as_ref(), config.vocab_size, h, seed + 1, dt)?)
+            Some(WeightKind::Dense(make_synth_tensor(
+                backend.as_ref(),
+                config.vocab_size,
+                h,
+                seed + 1,
+                dt,
+            )?))
         } else {
             None
         };
@@ -1789,7 +1806,14 @@ impl DecoderTransformer {
                     .embed_tokens
                     .as_ref()
                     .ok_or_else(|| RinferError::ConfigError("pp_rank 0 missing embed_tokens".into()))?;
-                b.embedding_gather(emb_tbl, ids_t_pre.as_ref().unwrap(), &mut hidden)?;
+                match emb_tbl {
+                    WeightKind::Dense(t) => {
+                        b.embedding_gather(t, ids_t_pre.as_ref().unwrap(), &mut hidden)?;
+                    }
+                    WeightKind::Quantized(qt) => {
+                        b.quant_embedding_gather(qt, ids_t_pre.as_ref().unwrap(), &mut hidden)?;
+                    }
+                }
             }
         } else {
             self.pp_comm.recv(b, &mut hidden, self.pp_comm.rank() - 1)?;
@@ -2227,7 +2251,10 @@ impl TextModel for DecoderTransformer {
         b.begin_step()?;
         let ids_t = b.from_host_bytes(bytemuck::cast_slice(token_ids), Shape::new(&[t])?, DType::U32)?;
         let mut out = b.alloc(Shape::new(&[t, h])?, self.config.compute_dtype)?;
-        b.embedding_gather(emb, &ids_t, &mut out)?;
+        match emb {
+            WeightKind::Dense(tbl) => b.embedding_gather(tbl, &ids_t, &mut out)?,
+            WeightKind::Quantized(qt) => b.quant_embedding_gather(qt, &ids_t, &mut out)?,
+        }
         let out_f32 = if out.dtype == DType::F32 {
             out
         } else {

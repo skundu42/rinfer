@@ -8,11 +8,12 @@ mod metal_parity {
     use rinfer_cpu::CpuBackend;
     use rinfer_metal::MetalBackend;
 
-    fn max_abs_diff(cpu: &CpuBackend, mtl: &MetalBackend, ct: &Tensor, mt: &Tensor) -> f32 {
+    fn max_abs_and_rel_diff(cpu: &CpuBackend, mtl: &MetalBackend, ct: &Tensor, mt: &Tensor) -> (f32, f32) {
         let cb = cpu.copy_to_host(ct).unwrap();
         let mb = mtl.copy_to_host(mt).unwrap();
         assert_eq!(ct.numel(), mt.numel());
         let mut max_d = 0.0f32;
+        let mut max_rel = 0.0f32;
         for i in 0..ct.numel() {
             let cv = read_f32_elem(&cb, i, ct.dtype);
             let mv = read_f32_elem(&mb, i, mt.dtype);
@@ -20,8 +21,16 @@ mod metal_parity {
             if d > max_d {
                 max_d = d;
             }
+            let rel = d / cv.abs().max(1.0);
+            if rel > max_rel {
+                max_rel = rel;
+            }
         }
-        max_d
+        (max_d, max_rel)
+    }
+
+    fn max_abs_diff(cpu: &CpuBackend, mtl: &MetalBackend, ct: &Tensor, mt: &Tensor) -> f32 {
+        max_abs_and_rel_diff(cpu, mtl, ct, mt).0
     }
 
     fn upload_f32_as(b: &dyn ComputeBackend, data: &[f32], shape: &[usize], dt: DType) -> Tensor {
@@ -776,6 +785,334 @@ mod metal_parity {
             mtl.paged_attention_decode(&m_q, &mk, &mv, &m_bt, &m_cl, 1.0 / (hd as f32).sqrt(), None, None, None, &mut m_ao).unwrap();
 
             assert!(max_abs_diff(&cpu, &mtl, &c_ao, &m_ao) < 0.02, "4-sg decode attn diff failed for {dt}");
+        }
+    }
+
+    #[test]
+    fn parity_quantized_all_shapes_and_gemm() {
+        let cpu = CpuBackend::new();
+        let mtl = MetalBackend::new(0).unwrap();
+        let k = 256usize;
+
+        for (m, n) in [
+            (1usize, 64usize),
+            (1, 1024),
+            (2, 64),
+            (3, 64),
+            (4, 64),
+            (8, 64),
+            (35, 72),
+            (65, 72),
+        ] {
+            for dt in [DType::F32, DType::F16, DType::BF16] {
+                let a_data: Vec<f32> = (0..m * k)
+                    .map(|i| (((i * 7 + 3) % 19) as f32 - 9.0) * 0.025)
+                    .collect();
+                let ca = upload_f32_as(&cpu, &a_data, &[m, k], dt);
+                let ma = upload_f32_as(&mtl, &a_data, &[m, k], dt);
+                let mut co = cpu.alloc_zeros(Shape::from_dims(&[m, n]), dt).unwrap();
+                let mut mo = mtl.alloc_zeros(Shape::from_dims(&[m, n]), dt).unwrap();
+                let (abs_tol, rel_tol) = match dt {
+                    DType::F32 => (2e-2, 1e-3),
+                    DType::F16 => (0.15, 0.01),
+                    DType::BF16 => (0.25, 0.025),
+                    _ => unreachable!(),
+                };
+                let check = |tag: &str, c_ref: &Tensor, m_ref: &Tensor| {
+                    let (d, rel) = max_abs_and_rel_diff(&cpu, &mtl, c_ref, m_ref);
+                    assert!(
+                        d <= abs_tol || rel <= rel_tol,
+                        "{tag} m={m} n={n} dt={dt} abs={d} rel={rel}"
+                    );
+                };
+
+                // 1. GgufQ4_0
+                let mut q4_0 = Vec::with_capacity(n * (k / 32) * 18);
+                for ni in 0..n {
+                    for bi in 0..(k / 32) {
+                        q4_0.extend_from_slice(&f16::from_f32(0.08).to_le_bytes());
+                        for l in 0..16 {
+                            q4_0.push((((ni + bi + l) % 15) as u8) | ((((ni * 3 + l) % 15) as u8) << 4));
+                        }
+                    }
+                }
+                let cw = QuantizedTensor::GgufQ4_0 {
+                    data: cpu.from_host_bytes(&q4_0, Shape::from_dims(&[q4_0.len()]), DType::U8).unwrap().buffer,
+                    out_features: n,
+                    in_features: k,
+                };
+                let mw = QuantizedTensor::GgufQ4_0 {
+                    data: mtl.from_host_bytes(&q4_0, Shape::from_dims(&[q4_0.len()]), DType::U8).unwrap().buffer,
+                    out_features: n,
+                    in_features: k,
+                };
+                cpu.quant_matmul(&ca, &cw, &mut co).unwrap();
+                mtl.quant_matmul(&ma, &mw, &mut mo).unwrap();
+                check("Q4_0", &co, &mo);
+
+                // 2. GgufQ4K
+                let mut q4k = Vec::with_capacity(n * 144);
+                for ni in 0..n {
+                    q4k.extend_from_slice(&f16::from_f32(0.15).to_le_bytes());
+                    q4k.extend_from_slice(&f16::from_f32(0.04).to_le_bytes());
+                    for j in 0..12 {
+                        q4k.push(((ni * 3 + j) % 60) as u8);
+                    }
+                    for j in 0..128 {
+                        q4k.push(((ni * 5 + j * 3) & 0xFF) as u8);
+                    }
+                }
+                let cw = QuantizedTensor::GgufQ4K {
+                    data: cpu.from_host_bytes(&q4k, Shape::from_dims(&[q4k.len()]), DType::U8).unwrap().buffer,
+                    out_features: n,
+                    in_features: k,
+                };
+                let mw = QuantizedTensor::GgufQ4K {
+                    data: mtl.from_host_bytes(&q4k, Shape::from_dims(&[q4k.len()]), DType::U8).unwrap().buffer,
+                    out_features: n,
+                    in_features: k,
+                };
+                cpu.quant_matmul(&ca, &cw, &mut co).unwrap();
+                mtl.quant_matmul(&ma, &mw, &mut mo).unwrap();
+                check("Q4_K", &co, &mo);
+
+                // 3. GgufQ6K
+                let mut q6k = Vec::with_capacity(n * 210);
+                for ni in 0..n {
+                    for j in 0..128 {
+                        q6k.push(((ni * 7 + j * 11) & 0xFF) as u8);
+                    }
+                    for j in 0..64 {
+                        q6k.push(((ni * 13 + j * 5) & 0xFF) as u8);
+                    }
+                    for j in 0..16 {
+                        let s = (((ni + j) % 21) as i8) - 10;
+                        q6k.push(s as u8);
+                    }
+                    q6k.extend_from_slice(&f16::from_f32(0.03).to_le_bytes());
+                }
+                let cw = QuantizedTensor::GgufQ6K {
+                    data: cpu.from_host_bytes(&q6k, Shape::from_dims(&[q6k.len()]), DType::U8).unwrap().buffer,
+                    out_features: n,
+                    in_features: k,
+                };
+                let mw = QuantizedTensor::GgufQ6K {
+                    data: mtl.from_host_bytes(&q6k, Shape::from_dims(&[q6k.len()]), DType::U8).unwrap().buffer,
+                    out_features: n,
+                    in_features: k,
+                };
+                cpu.quant_matmul(&ca, &cw, &mut co).unwrap();
+                mtl.quant_matmul(&ma, &mw, &mut mo).unwrap();
+                check("Q6_K", &co, &mo);
+
+                // 4. GgufQ8_0
+                let mut q8 = Vec::with_capacity(n * (k / 32) * 34);
+                for ni in 0..n {
+                    for bi in 0..(k / 32) {
+                        q8.extend_from_slice(&f16::from_f32(0.02).to_le_bytes());
+                        for l in 0..32 {
+                            let v = (((ni * 5 + bi * 3 + l) % 31) as i8) - 15;
+                            q8.push(v as u8);
+                        }
+                    }
+                }
+                let cw = QuantizedTensor::GgufQ8_0 {
+                    data: cpu.from_host_bytes(&q8, Shape::from_dims(&[q8.len()]), DType::U8).unwrap().buffer,
+                    out_features: n,
+                    in_features: k,
+                };
+                let mw = QuantizedTensor::GgufQ8_0 {
+                    data: mtl.from_host_bytes(&q8, Shape::from_dims(&[q8.len()]), DType::U8).unwrap().buffer,
+                    out_features: n,
+                    in_features: k,
+                };
+                cpu.quant_matmul(&ca, &cw, &mut co).unwrap();
+                mtl.quant_matmul(&ma, &mw, &mut mo).unwrap();
+                check("Q8_0", &co, &mo);
+
+                // 5. MxFp4
+                let mx_blk: Vec<u8> = (0..n * (k / 2)).map(|i| ((i * 11 + 3) & 0xFF) as u8).collect();
+                let mx_sc: Vec<u8> = (0..n * (k / 32)).map(|i| 124 + (i % 5) as u8).collect();
+                let cw = QuantizedTensor::MxFp4 {
+                    blocks: cpu.from_host_bytes(&mx_blk, Shape::from_dims(&[n, k / 2]), DType::U8).unwrap(),
+                    scales: cpu.from_host_bytes(&mx_sc, Shape::from_dims(&[n, k / 32]), DType::U8).unwrap(),
+                    out_features: n,
+                    in_features: k,
+                };
+                let mw = QuantizedTensor::MxFp4 {
+                    blocks: mtl.from_host_bytes(&mx_blk, Shape::from_dims(&[n, k / 2]), DType::U8).unwrap(),
+                    scales: mtl.from_host_bytes(&mx_sc, Shape::from_dims(&[n, k / 32]), DType::U8).unwrap(),
+                    out_features: n,
+                    in_features: k,
+                };
+                cpu.quant_matmul(&ca, &cw, &mut co).unwrap();
+                mtl.quant_matmul(&ma, &mw, &mut mo).unwrap();
+                check("MXFP4", &co, &mo);
+
+                // 6. AwqInt4 (n is multiple of 8 in all pairs)
+                let gs = 64usize;
+                let ng = k / gs;
+                let n8 = n / 8;
+                let qw_awq: Vec<u32> = (0..k * n8).map(|i| 0x1357_2468u32.wrapping_add(i as u32 * 17)).collect();
+                let qz_awq: Vec<u32> = vec![0x8888_8888u32; ng * n8];
+                let sc_awq: Vec<f32> = (0..ng * n).map(|i| 0.03 + ((i % 7) as f32) * 0.01).collect();
+                let cw = QuantizedTensor::AwqInt4 {
+                    qweight: cpu.from_host_bytes(bytemuck::cast_slice(&qw_awq), Shape::from_dims(&[k, n8]), DType::U32).unwrap(),
+                    qzeros: cpu.from_host_bytes(bytemuck::cast_slice(&qz_awq), Shape::from_dims(&[ng, n8]), DType::U32).unwrap(),
+                    scales: upload_f32_as(&cpu, &sc_awq, &[ng, n], DType::F16),
+                    group_size: gs,
+                    out_features: n,
+                    in_features: k,
+                };
+                let mw = QuantizedTensor::AwqInt4 {
+                    qweight: mtl.from_host_bytes(bytemuck::cast_slice(&qw_awq), Shape::from_dims(&[k, n8]), DType::U32).unwrap(),
+                    qzeros: mtl.from_host_bytes(bytemuck::cast_slice(&qz_awq), Shape::from_dims(&[ng, n8]), DType::U32).unwrap(),
+                    scales: upload_f32_as(&mtl, &sc_awq, &[ng, n], DType::F16),
+                    group_size: gs,
+                    out_features: n,
+                    in_features: k,
+                };
+                cpu.quant_matmul(&ca, &cw, &mut co).unwrap();
+                mtl.quant_matmul(&ma, &mw, &mut mo).unwrap();
+                check("AWQ", &co, &mo);
+
+                // 7. FP8 weight-only (per-channel & 2D block) + W8A8 FP8
+                let fp8_w: Vec<u8> = (0..n * k).map(|i| f32_to_e4m3(((i % 13) as f32 - 6.0) * 0.25)).collect();
+                let w_sc_pc: Vec<f32> = (0..n).map(|i| 0.1 + ((i % 5) as f32) * 0.02).collect();
+                let cw_fp8_pc = QuantizedTensor::Fp8E4M3 {
+                    weight: cpu.from_host_bytes(&fp8_w, Shape::from_dims(&[n, k]), DType::F8E4M3).unwrap(),
+                    scale_inv: upload_f32_as(&cpu, &w_sc_pc, &[n], DType::F16),
+                    block_size: [0, 0],
+                    out_features: n,
+                    in_features: k,
+                };
+                let mw_fp8_pc = QuantizedTensor::Fp8E4M3 {
+                    weight: mtl.from_host_bytes(&fp8_w, Shape::from_dims(&[n, k]), DType::F8E4M3).unwrap(),
+                    scale_inv: upload_f32_as(&mtl, &w_sc_pc, &[n], DType::F16),
+                    block_size: [0, 0],
+                    out_features: n,
+                    in_features: k,
+                };
+                cpu.quant_matmul(&ca, &cw_fp8_pc, &mut co).unwrap();
+                mtl.quant_matmul(&ma, &mw_fp8_pc, &mut mo).unwrap();
+                check("FP8 per-ch", &co, &mo);
+
+                let (br, bc) = (32usize, 64usize);
+                let (sr, sc) = (n.div_ceil(br), k.div_ceil(bc));
+                let w_sc_2d: Vec<f32> = (0..sr * sc).map(|i| 0.08 + ((i % 7) as f32) * 0.02).collect();
+                let cw_fp8_2d = QuantizedTensor::Fp8E4M3 {
+                    weight: cpu.from_host_bytes(&fp8_w, Shape::from_dims(&[n, k]), DType::F8E4M3).unwrap(),
+                    scale_inv: upload_f32_as(&cpu, &w_sc_2d, &[sr, sc], DType::F32),
+                    block_size: [br, bc],
+                    out_features: n,
+                    in_features: k,
+                };
+                let mw_fp8_2d = QuantizedTensor::Fp8E4M3 {
+                    weight: mtl.from_host_bytes(&fp8_w, Shape::from_dims(&[n, k]), DType::F8E4M3).unwrap(),
+                    scale_inv: upload_f32_as(&mtl, &w_sc_2d, &[sr, sc], DType::F32),
+                    block_size: [br, bc],
+                    out_features: n,
+                    in_features: k,
+                };
+                cpu.quant_matmul(&ca, &cw_fp8_2d, &mut co).unwrap();
+                mtl.quant_matmul(&ma, &mw_fp8_2d, &mut mo).unwrap();
+                check("FP8 2D-blk", &co, &mo);
+
+                if m == 1 || m == 4 || m == 35 {
+                    let a_fp8: Vec<u8> = (0..m * k).map(|i| f32_to_e4m3(((i % 11) as f32 - 5.0) * 0.3)).collect();
+                    let a_sc: Vec<f32> = (0..m).map(|i| 0.1 + (i as f32) * 0.02).collect();
+                    let ca8 = cpu.from_host_bytes(&a_fp8, Shape::from_dims(&[m, k]), DType::F8E4M3).unwrap();
+                    let cas = upload_f32_as(&cpu, &a_sc, &[m], DType::F32);
+                    let cw8 = cpu.from_host_bytes(&fp8_w, Shape::from_dims(&[n, k]), DType::F8E4M3).unwrap();
+                    let cws = upload_f32_as(&cpu, &w_sc_2d, &[sr, sc], DType::F32);
+                    cpu.matmul_fp8_w8a8(&ca8, &cas, &cw8, &cws, [br, bc], &mut co).unwrap();
+
+                    let ma8 = mtl.from_host_bytes(&a_fp8, Shape::from_dims(&[m, k]), DType::F8E4M3).unwrap();
+                    let mas = upload_f32_as(&mtl, &a_sc, &[m], DType::F32);
+                    let mw8 = mtl.from_host_bytes(&fp8_w, Shape::from_dims(&[n, k]), DType::F8E4M3).unwrap();
+                    let mws = upload_f32_as(&mtl, &w_sc_2d, &[sr, sc], DType::F32);
+                    mtl.matmul_fp8_w8a8(&ma8, &mas, &mw8, &mws, [br, bc], &mut mo).unwrap();
+                    check("W8A8 FP8 2D-blk", &co, &mo);
+                }
+            }
+        }
+
+        // 8. quant_embedding_gather parity (Q4_K & Q6_K)
+        let vocab = 8usize;
+        let tok_ids = [5u32, 0u32, 7u32];
+        let mut q4k = Vec::with_capacity(vocab * 144);
+        let mut q6k = Vec::with_capacity(vocab * 210);
+        for vi in 0..vocab {
+            q4k.extend_from_slice(&f16::from_f32(0.25).to_le_bytes());
+            q4k.extend_from_slice(&f16::from_f32(0.05).to_le_bytes());
+            for j in 0..12 { q4k.push(((vi * 3 + j) % 60) as u8); }
+            for j in 0..128 { q4k.push(((vi * 7 + j) & 0xFF) as u8); }
+
+            for j in 0..128 { q6k.push(((vi * 5 + j) & 0xFF) as u8); }
+            for j in 0..64 { q6k.push(((vi * 11 + j) & 0xFF) as u8); }
+            for j in 0..16 { q6k.push((((vi + j) % 15) as i8 - 7) as u8); }
+            q6k.extend_from_slice(&f16::from_f32(0.04).to_le_bytes());
+        }
+        let c_ids = cpu.from_host_bytes(bytemuck::cast_slice(&tok_ids), Shape::from_dims(&[3]), DType::U32).unwrap();
+        let m_ids = mtl.from_host_bytes(bytemuck::cast_slice(&tok_ids), Shape::from_dims(&[3]), DType::U32).unwrap();
+        let c_q4k_t = QuantizedTensor::GgufQ4K {
+            data: cpu.from_host_bytes(&q4k, Shape::from_dims(&[q4k.len()]), DType::U8).unwrap().buffer,
+            out_features: vocab,
+            in_features: k,
+        };
+        let m_q4k_t = QuantizedTensor::GgufQ4K {
+            data: mtl.from_host_bytes(&q4k, Shape::from_dims(&[q4k.len()]), DType::U8).unwrap().buffer,
+            out_features: vocab,
+            in_features: k,
+        };
+        let c_q6k_t = QuantizedTensor::GgufQ6K {
+            data: cpu.from_host_bytes(&q6k, Shape::from_dims(&[q6k.len()]), DType::U8).unwrap().buffer,
+            out_features: vocab,
+            in_features: k,
+        };
+        let m_q6k_t = QuantizedTensor::GgufQ6K {
+            data: mtl.from_host_bytes(&q6k, Shape::from_dims(&[q6k.len()]), DType::U8).unwrap().buffer,
+            out_features: vocab,
+            in_features: k,
+        };
+        for dt in [DType::F16, DType::F32] {
+            let mut ce = cpu.alloc_zeros(Shape::from_dims(&[3, k]), dt).unwrap();
+            let mut me = mtl.alloc_zeros(Shape::from_dims(&[3, k]), dt).unwrap();
+            cpu.quant_embedding_gather(&c_q4k_t, &c_ids, &mut ce).unwrap();
+            mtl.quant_embedding_gather(&m_q4k_t, &m_ids, &mut me).unwrap();
+            assert!(max_abs_diff(&cpu, &mtl, &ce, &me) < 1e-2, "q4k embed diff {dt}");
+
+            cpu.quant_embedding_gather(&c_q6k_t, &c_ids, &mut ce).unwrap();
+            mtl.quant_embedding_gather(&m_q6k_t, &m_ids, &mut me).unwrap();
+            assert!(max_abs_diff(&cpu, &mtl, &ce, &me) < 1e-2, "q6k embed diff {dt}");
+        }
+
+        // 9. Vectorized F16 rmsnorm / add_rmsnorm parity (F32 & F16 norm weights)
+        for hidden in [1024usize, 5120usize] {
+            for w_dt in [DType::F32, DType::F16] {
+                let rows = 5usize;
+                let x_vals: Vec<f32> = (0..rows * hidden).map(|i| ((i % 23) as f32 - 11.0) * 0.1).collect();
+                let r_vals: Vec<f32> = (0..rows * hidden).map(|i| ((i % 17) as f32 - 8.0) * 0.1).collect();
+                let w_vals: Vec<f32> = (0..hidden).map(|i| 0.5 + ((i % 11) as f32) * 0.1).collect();
+                let cx = upload_f32_as(&cpu, &x_vals, &[rows, hidden], DType::F16);
+                let mx = upload_f32_as(&mtl, &x_vals, &[rows, hidden], DType::F16);
+                let cr = upload_f32_as(&cpu, &r_vals, &[rows, hidden], DType::F16);
+                let mr = upload_f32_as(&mtl, &r_vals, &[rows, hidden], DType::F16);
+                let cw = upload_f32_as(&cpu, &w_vals, &[hidden], w_dt);
+                let mw = upload_f32_as(&mtl, &w_vals, &[hidden], w_dt);
+                let mut co = cpu.alloc_zeros(Shape::from_dims(&[rows, hidden]), DType::F16).unwrap();
+                let mut mo = mtl.alloc_zeros(Shape::from_dims(&[rows, hidden]), DType::F16).unwrap();
+                cpu.rmsnorm(&cx, &cw, 1e-6, 0.0, &mut co).unwrap();
+                mtl.rmsnorm(&mx, &mw, 1e-6, 0.0, &mut mo).unwrap();
+                assert!(max_abs_diff(&cpu, &mtl, &co, &mo) < 1e-2, "rmsnorm_f16 h={hidden} w={w_dt}");
+
+                let mut cx2 = upload_f32_as(&cpu, &x_vals, &[rows, hidden], DType::F16);
+                let mut mx2 = upload_f32_as(&mtl, &x_vals, &[rows, hidden], DType::F16);
+                cpu.add_rmsnorm(&mut cx2, &cr, &cw, 1e-6, 0.0, &mut co).unwrap();
+                mtl.add_rmsnorm(&mut mx2, &mr, &mw, 1e-6, 0.0, &mut mo).unwrap();
+                assert!(max_abs_diff(&cpu, &mtl, &co, &mo) < 1e-2, "add_rmsnorm_f16 out h={hidden} w={w_dt}");
+                assert!(max_abs_diff(&cpu, &mtl, &cx2, &mx2) < 1e-2, "add_rmsnorm_f16 x h={hidden} w={w_dt}");
+            }
         }
     }
 }

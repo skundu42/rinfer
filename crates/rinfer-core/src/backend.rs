@@ -90,6 +90,14 @@ pub trait ComputeBackend: Send + Sync {
     /// `table [vocab, hidden]`, `token_ids [T] U32/I32` -> `out [T, hidden]`
     fn embedding_gather(&self, table: &Tensor, token_ids: &Tensor, out: &mut Tensor) -> Result<()>;
 
+    /// Quantized embedding gather from `QuantizedTensor` table `[vocab, hidden]` -> `out [T, hidden]`.
+    fn quant_embedding_gather(
+        &self,
+        table: &QuantizedTensor,
+        token_ids: &Tensor,
+        out: &mut Tensor,
+    ) -> Result<()>;
+
     /// Dense matrix multiplication: `a [M, K] @ b_t [N, K]^T -> out [M, N]`.
     fn matmul(&self, a: &Tensor, b_t: &Tensor, out: &mut Tensor) -> Result<()>;
 
