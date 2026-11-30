@@ -1,84 +1,93 @@
-# Models & Quantization
+# Models, Quantization & LoRA Adapters
 
-`rinfer-models` classifies HuggingFace `config.json` and GGUF metadata into 21 architecture families with full 2026 vLLM coverage, and supports 10 weight and KV precision formats across Apple Metal, NVIDIA CUDA, and CPU.
-
----
-
-## Supported Model Families (21 Families)
-
-Run `rinfer models` at any time to display this registry directly from the binary.
-
-| Family | HF `model_type` Identifiers | Token Mixers | Channel Mixers | Key Architectural Features |
-|---|---|---|---|---|
-| **Llama** | `llama`, `llama3` | GQA | SwiGLU Dense | Llama3 / YaRN RoPE scaling |
-| **Llama-4** | `llama4`, `llama4_text` | Chunked Local + NoPE Global | Interleaved MoE + Shared | iRoPE temperature tuning, QK-norm, Early Vision Fusion |
-| **Qwen2 / Qwen2.5-VL** | `qwen2`, `qwen2_vl`, `qwen2_5_vl` | GQA (QKV bias) | SwiGLU Dense | 3D M-RoPE VLM, native dynamic resolution |
-| **Qwen3 / Qwen3-MoE / Qwen3-VL** | `qwen3`, `qwen3_moe`, `qwen3_vl`, `qwen3_vl_moe` | GQA (QK-RMSNorm) | SwiGLU Dense / Top-K MoE | `<think>` reasoning, 3D M-RoPE VL |
-| **Qwen3.5 / 3.6 / 3.8 / Next** | `qwen3_next`, `qwen3_5`, `qwen3_5_text`, `qwen3_5_moe`, `qwen3_6`, `qwen3_8`, `qwen4_exp`, `qwen4_exp_text` | Gated DeltaNet + FullAttn | Dense / Fine-Grained MoE + Shared Gate | 3:1 linear/full hybrid, `attn_output_gate`, partial interleaved M-RoPE |
-| **Gemma-2** | `gemma2` | Alternating SWA + Global GQA | GeGLU Dense | RMSNorm(+1), attention & final logit softcapping |
-| **Gemma-3** | `gemma3`, `gemma3_text` | 5:1 SWA + Global GQA | GeGLU Dense | QK-RMSNorm(+1), SigLIP vision encoder |
-| **Gemma-4** | `gemma4`, `gemma4_text`, `gemma4_unified_text` | SWA (`hd=256`) + Global (`hd=512`, `k=v`) | GeGLU / Parallel Dense+128-Exp MoE | Per-type proportional RoPE, KV-layer sharing (`SharedFrom`), PLE, softcap 30.0 |
-| **DeepSeek-V2 / V3 / V4** | `deepseek_v2`, `deepseek_v3`, `deepseek_v4` | Multi-Head Latent Attn (`MLA`) | Sigmoid Bias-Corrected MoE + Shared | Low-rank KV+Q LoRA compression, decoupled RoPE, FP8 |
-| **GLM-4.5 / GLM-5 (DSA)** | `glm4`, `glm4_moe`, `glm_moe_dsa`, `glm5` | `MLA` + Sparse DSA | Sigmoid MoE + Shared Expert | DeepSeek-style MLA + MoE routing, thinking tokens |
-| **Kimi K2 / K2.5 / K3 / Linear** | `kimi_k2`, `kimi_k3`, `kimi_linear`, `moonlight` | `MLA` / Kimi Delta Linear Attn | Sigmoid MoE + Shared Expert | Kimi Delta Rule hybrid or full MLA, tool calling |
-| **OpenAI GPT-OSS** | `gpt_oss` | Alternating SWA + Learned Attention Sinks | Clamped SwiGLU MoE (`MXFP4`) | Per-head sink logits, clamped SwiGLU, MXFP4 E2M1+E8M0 |
-| **Mistral-3 / Large-3 / Mixtral** | `mistral`, `mixtral`, `mistral3`, `mistral_large_3`, `ministral` | GQA / SWA / `MLA` | SwiGLU Dense / Top-K MoE | Mistral3 VL & Large-3 MoE/MLA |
-| **NVIDIA Nemotron-H / 3** | `nemotron`, `nemotron_h`, `nemotron_3` | Mamba-2 SSM + GQA | ReLU2 / SwiGLU Dense & MoE | Causal Conv1D + SSD Mamba-2 state + hybrid attention |
-| **IBM Granite-4 Hybrid** | `granite`, `granite_moe`, `granite_moe_hybrid` | Mamba-2 SSM + GQA (NoPE) | Dense / Top-K MoE + Shared | Scaling multipliers + Granite 4 hybrid SSM |
-| **MiniMax-M2 / M3** | `minimax_text_01`, `minimax_m2`, `minimax_m3` | Lightning Linear Attn + Softmax FullAttn | Top-K MoE | Per-head exponential decay linear recurrence + gated norm |
-| **ERNIE-4.5 / 5** | `ernie4_5`, `ernie4_5_moe`, `ernie5` | GQA / SWA | Dense / Top-K MoE | Heterogeneous modality MoE routing |
-| **SmolLM3 / SmolVLM** | `smollm3`, `idefics3` | GQA w/ NoPE interval | SwiGLU Dense | Perceiver / SigLIP SmolVLM multimodal |
-| **Cohere Command-A / 2** | `cohere`, `cohere2` | Sliding Window + NoPE Global GQA | Parallel Residual Dense | Post-norm parallel residual |
-| **AI21 Jamba** | `jamba` | Mamba-2 SSM + GQA | Interleaved Top-K MoE | SSM-Attention-MoE hybrid blocks |
-| **Phi-3 / Phi-4** | `phi3`, `phi4` | GQA (SuRoPE/LongRoPE) | Fused SwiGLU Dense | Phi-4 reasoning & multimodal |
+`rinfer` natively parses HuggingFace `config.json` and GGUF metadata to construct a composable layer graph supporting dense transformers, Mixture-of-Experts (MoE), Multi-Head Latent Attention (MLA), Linear / State-Space hybrid mixers, encoder embeddings, cross-encoder rerankers, vision-language models, audio encoders, and diffusion transformers.
 
 ---
 
-## Architectural Building Blocks (`DecoderTransformer`)
+## Supported 2026 Architecture Families (27 Families)
 
-Each transformer layer in `DecoderTransformer` is parameterized via `LayerKind`:
+Run `rinfer models` to view the full matrix directly in your terminal, or `rinfer inspect <MODEL>` to analyze any local directory or HuggingFace snapshot (even config-only snapshots without weights).
 
-- **`FullAttention`**: Multi-Head or Grouped-Query Attention with optional QKV biases, QK-RMSNorm (`+1.0` offset supported for Gemma), NoPE (`skip_rope`), attention output gating (`attn_output_gate`), learned attention sinks (`attention_sinks`), iRoPE temperature scaling, and logit softcapping.
-- **`SlidingAttention`**: Sliding-window attention with per-layer `sliding_window` bounds enforced directly inside CPU, Metal, and CUDA PagedAttention kernels.
-- **`ChunkedAttention`**: Fixed chunk-bounded local attention used in Llama-4 text models.
-- **`MultiHeadLatentAttn` (`MLA`)**: DeepSeek/GLM/Kimi low-rank KV+Q LoRA projection (`q_lora_rank`, `kv_lora_rank`) with decoupled `qk_nope_head_dim` and `qk_rope_head_dim`, tensor-parallel head sharding across GPUs.
-- **`GatedDeltaNet`**: Linear delta-rule recurrence with causal depthwise `Conv1dState` and per-sequence `RecurrentMatrixState` in `HybridStatePool` (`KvLayerSpec::None` consumes zero KV cache blocks).
-- **`LightningLinearAttn`**: Per-head exponential decay linear attention with gated RMSNorm used by MiniMax-M2/M3.
-- **`Mamba2Ssm`**: Causal Conv1D + State-Space Duality (SSD) `Mamba2SsmLayer` stored per sequence inside `HybridStatePool`.
+### 1. Hybrid Linear / State-Space + Attention
 
-Channel mixers support:
-- Standard Dense MLP (`SwiGLU` / `GeGLU` / `ReLU2`)
-- `SparseMoE` with Top-K Softmax or Sigmoid bias-corrected routing (`RouterKind`), optional shared experts, clamped SwiGLU (GPT-OSS), and optional Parallel Dense + MoE branch (Gemma-4).
-- Per-Layer KV Sharing (`KvLayerSpec::SharedFrom(idx)`) as used in Gemma-4, reusing physical KV cache blocks from an earlier layer without duplicate memory allocation.
-
----
-
-## Quantization & Precision Formats
-
-| Format | Weight Loader | GPU Kernel Support | Notes |
+| Family | `model_type` examples | Token Mixers | Channel Mixers & Key Features |
 |---|---|---|---|
-| `BF16` | Safetensors, GGUF | CPU, Metal, CUDA | Default compute and KV cache format |
-| `F16` | Safetensors, GGUF | CPU, Metal, CUDA | IEEE float16 compute and KV cache |
-| `F32` | Safetensors, GGUF | CPU, Metal, CUDA | Full precision reference & VAE/Vision parity |
-| `FP8 (E4M3)` | Safetensors | CPU, Metal, CUDA | Weight matmul (per-tensor / per-channel / 2D block scales) + FP8 KV cache |
-| `Q4_0` | GGUF v2/v3 | CPU, Metal, CUDA | Zero-materialization dequantizing GEMV kernels (32-weight blocks) |
-| `Q4_K` | GGUF v2/v3 | CPU, Metal, CUDA | K-quant 256-weight superblocks |
-| `Q8_0` | GGUF v2/v3 | CPU, Metal, CUDA | 8-bit GGUF block quantization |
-| `AWQ (INT4)` | Safetensors | CPU, Metal, CUDA | Packed `qweight`, `qzeros`, `scales` (`quant_method: "awq"`) |
-| `GPTQ (INT4)` | Safetensors | CPU, Metal, CUDA | Packed `qweight`, `qzeros`, `scales`, optional `g_idx` (`quant_method: "gptq"`) |
-| `MXFP4` | Safetensors | CPU, Metal, CUDA | Microscaling FP4 (`E2M1` nibbles + shared `E8M0` block-32 exponents, e.g., GPT-OSS) |
+| **Qwen3.5 / 3.6 / 3.8 / Next** | `qwen3_next`, `qwen3_5`, `qwen3_5_text` | `GatedDeltaNet` + `FullAttn` | Sparse MoE / Shared Expert / SwiGLU, `attn_output_gate`, `zero_centered_rmsnorm`, M-RoPE |
+| **MiniMax-M2 / M3** | `minimax_m2`, `minimax_text_01` | `LightningLinearAttn` + `FullAttn` | Sigmoid-gated Sparse MoE, partial RoPE |
+| **NVIDIA Nemotron-H / 3** | `nemotron_h` | `Mamba-2 SSM` + `GQA` | Squared-ReLU MoE, hybrid recurrent state pool |
+| **IBM Granite-4 Hybrid** | `granite_hybrid`, `granitemoehybrid` | `Mamba-2 SSM` + `GQA (NoPE)` | Residual multiplier & MoE scaling |
+| **AI21 Jamba** | `jamba` | `Mamba-2 SSM` + `GQA` | Interleaved SSM + Attention + MoE |
+| **Kimi K2 / K2.5 / K3 / Linear** | `kimi_k2`, `kimi_linear` | `MLA` / `KDA Linear` + `NoPE FullAttn` | Sigmoid-gated DeepSeek-style MoE |
 
-### File Format Details (`rinfer-formats`)
+### 2. Multi-Head Latent Attention (MLA) & MoE
 
-- **Safetensors**: Memory-mapped via `memmap2`. Reads single `model.safetensors`, sharded `model.safetensors.index.json`, and TP column/row slices directly from mmap without materializing full unsharded matrices on rank 0.
-- **GGUF**: Native pure-Rust parser supporting GGUF v2 and v3 headers, metadata arrays, tokenizer vocabularies, and direct block extraction into `QuantizedTensor`.
+| Family | `model_type` examples | Token Mixers | Key Features |
+|---|---|---|---|
+| **DeepSeek-V2 / V3 / V4** | `deepseek_v2`, `deepseek_v3` | `MLA` (`q_lora_rank`, `kv_lora_rank`) | Decoupled RoPE + YaRN, sigmoid-routed MoE, Multi-Token Prediction (MTP) |
+| **GLM-4.5 / GLM-5 (DSA)** | `glm4_moe`, `glm_moe_dsa` | `MLA` + Indexer (`DSA`) | Sparse MoE, MTP support |
+| **Mistral-3 / Large-3 / Mixtral** | `mistral`, `mixtral`, `mistral3` | `GQA` / `SWA` / `MLA` | Softmax MoE (`Mixtral`) & Pixtral vision bridge |
+
+### 3. Next-Gen Attention & KV Sharing
+
+| Family | `model_type` examples | Token Mixers | Key Features |
+|---|---|---|---|
+| **Gemma-4** | `gemma4`, `gemma4_text` | `SlidingAttn` + `FullAttn (hd=512, k=v)` | `SharedFrom` cross-layer KV sharing, parallel Dense + MoE (`moe_intermediate_size`), logit softcapping, dual RoPE theta |
+| **Llama-4** | `llama4`, `llama4_text` | `ChunkedAttn` + `NoPE FullAttn` | `iRoPE` temperature tuning, QK-norm, interleaved MoE + Shared, early vision fusion |
+| **OpenAI GPT-OSS** | `gpt_oss` | `SlidingAttn` + Learned `Sinks` | Clamped SwiGLU MoE, `MXFP4` packed 4-bit weights |
+
+### 4. Dense, Reasoning & Multimodal
+
+| Family | `model_type` examples | Key Features |
+|---|---|---|
+| **Llama** | `llama`, `llama3` | Standard GQA + SwiGLU + Llama3 RoPE scaling |
+| **Qwen2 / Qwen2.5-VL** | `qwen2`, `qwen2_5_vl` | QKV biases, window-attention Vision Encoder + 2D M-RoPE |
+| **Qwen3 / Qwen3-MoE / Qwen3-VL** | `qwen3`, `qwen3_moe`, `qwen3_vl` | QK-RMSNorm, SwiGLU / MoE, spatial vision projector + `<think>` reasoning |
+| **Gemma-2** | `gemma2` | Sliding/global interleaving, attention + final logit softcapping |
+| **Gemma-3** | `gemma3`, `gemma3_text` | Alternating SWA (`5:1`) + SigLIP vision + `mm_input_projection_weight` RMSNorm projector |
+| **ERNIE-4.5 / 5** | `ernie4_5`, `ernie4_5_moe` | Dense and multimodal MoE |
+| **SmolLM3 / SmolVLM** | `smollm3`, `smolvlm` | Periodic `NoPE` layers, pixel-shuffle VLM patcher |
+| **Cohere Command-A / 2** | `cohere2` | Parallel Attn+MLP, logit softcapping |
+| **Phi-3 / Phi-4** | `phi3`, `phi4` | Fused gate-up & QKV projections, LongRoPE scaling |
+
+### 5. Embeddings, Rerankers & Sequence Classification
+
+| Family | `model_type` examples | Encoder / Pooling Path |
+|---|---|---|
+| **BERT / BGE Embedding** | `bert` | Bidirectional `BertEncoderModel` (QKV bias, Post-Norm LayerNorm, GELU) + CLS/mean pooling |
+| **RoBERTa** | `roberta` | Bidirectional encoder with RoBERTa token/position offsets |
+| **ModernBERT** | `modernbert` | Bidirectional encoder with Pre-Norm RMSNorm, RoPE, GeGLU MLP, Alternating Global/Local attention |
+| **XLM-RoBERTa / BGE-M3** | `xlm-roberta` | Multilingual dense/sparse embedding & cross-encoder support |
+| **Qwen3-Embedding** | `qwen3_embedding` | Causal `DecoderTransformer::forward_hidden_states` with Last-Token pooling + Matryoshka slice |
+| **BGE-Reranker** | `bge-reranker` | Encoder/Decoder cross-encoder paired with learned `score_head` (`classifier.out_proj`) |
 
 ---
 
-## Inspecting KV Footprint
+## Hybrid Recurrent State & Cross-Layer KV Optimization
 
-Use `rinfer inspect <MODEL>` to inspect exact per-token KV cache usage before launching a server. Hybrid models automatically report zero KV allocation for their recurrent/SSM layers:
+`rinfer-kv` allocates memory strictly on a per-layer need basis (`KvLayerSpec`):
+- **Standard KV layers** (`FullAttn`, `SlidingAttn`, `ChunkedAttn`) allocate paged KV blocks of configurable precision (`bf16`, `f16`, `fp8`, `f32`).
+- **KV-sharing layers** (`SharedFrom(target)`) reuse another layer's physical KV blocks with zero extra memory.
+- **Recurrent layers** (`GatedDeltaNet`, `LightningLinearAttn`, `Mamba-2 SSM`) hold fixed-size O(1)-per-sequence states in `HybridStatePool` (`Conv1dState` + `RecurrentMatrixState`) that remain independent of prompt/output length.
+- **Encoder models** (`--task embed`/`rerank`/`score`) allocate `KvBlockPool::empty` with zero paged KV overhead.
 
-- `Qwen/Qwen3-0.6B` (28 layers `FullAttention`): `112.0 KiB/tok` (`BF16`)
-- `Qwen/Qwen3.5-9B` (8 layers `FullAttention`, 24 layers `GatedDeltaNet`): `32.0 KiB/tok` (`BF16`, 24 recurrent)
-- `google/gemma-4-26B-A4B-it` (5 `FullAttention`, 25 `SlidingAttention` with KV sharing + MoE): `220.0 KiB/tok` (`BF16`)
+---
+
+## Weight Formats & Quantization
+
+| Format | Target Backend Support | Details |
+|---|---|---|
+| **Safetensors** (`F32`, `BF16`, `F16`, `FP8 E4M3`) | CPU, Metal, CUDA | Zero-copy `memmap2` sharded loading + direct TP column/row slicing |
+| **Dynamic W8A8 FP8 GEMM** | Metal, CUDA, CPU | On-the-fly FP8 matrix weights + block scale factors |
+| **MXFP4 (`FP4 E2M1 + E8M0`)** | CPU, Metal, CUDA | Microscaling 4-bit weights (GPT-OSS checkpoints & quantized models) |
+| **AWQ / GPTQ INT4** | CPU, Metal, CUDA | 4-bit packed `qweight`, `qzeros`, group `scales` (+ `g_idx` on GPTQ) |
+| **GGUF v2 / v3** | CPU, Metal, CUDA | Quantized block formats: `Q4_0`, `Q4_K`, `Q6_K`, `Q8_0`, plus `F16`/`F32` |
+
+---
+
+## Dynamic Multi-LoRA Serving (`rinfer-engine/src/lora.rs`)
+
+`rinfer` loads PEFT LoRA adapters (`adapter_config.json` + `adapter_model.safetensors`) dynamically without restarting the engine:
+- **Startup pre-load**: `--lora sql-lora=/path/to/adapter` (repeatable)
+- **Runtime load/unload**: `POST /v1/load_lora_adapter` and `POST /v1/unload_lora_adapter`
+- **Execution**: Batched `LoraRegistry` dispatch with TP-sharded SGMV (`lora_A` + `lora_B` + `alpha / r` scaling across `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`).
+- **Cache safety**: Requests routed to an adapter automatically salt their Automatic Prefix Caching (`APC`) key with the adapter identity so different adapters never cross-contaminate KV prefixes.

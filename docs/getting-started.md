@@ -1,6 +1,6 @@
 # Getting Started
 
-This guide covers prerequisites, Cargo build options, model discovery, and running your first text, vision, and image workloads with `rinfer`.
+This guide covers prerequisites, Cargo build options, model discovery, and running your first text, embedding, vision, audio, and image workloads with `rinfer`.
 
 ---
 
@@ -30,25 +30,25 @@ cd rinfer
 Metal and Apple Accelerate are enabled automatically on `target_os = "macos"`:
 
 ```bash
-cargo build --release --bin rinfer
+cargo build --release -p rinfer-cli
 ```
 
 ### NVIDIA CUDA (Single GPU)
 
 ```bash
-cargo build --release --bin rinfer --features cuda
+cargo build --release -p rinfer-cli --features cuda
 ```
 
-### NVIDIA CUDA + NCCL (Multi-GPU `TP` and `PP`)
+### NVIDIA CUDA + NCCL (Multi-GPU `TP`, `PP`, `EP`)
 
 ```bash
-cargo build --release --bin rinfer --features cuda,nccl
+cargo build --release -p rinfer-cli --features cuda,nccl
 ```
 
 ### CPU Only (Linux / x86_64 / aarch64)
 
 ```bash
-cargo build --release --bin rinfer
+cargo build --release -p rinfer-cli
 ```
 
 Optionally install the binary into `~/.cargo/bin`:
@@ -63,20 +63,14 @@ cargo install --path crates/rinfer-cli --features cuda,nccl
 
 ## Model Resolution & Supported Sources
 
-`rinfer` does not perform implicit network downloads inside `rinfer-formats`. Instead, `resolve_model_path` resolves a `<MODEL>` argument in the following order:
+`rinfer-formats` resolves a `<MODEL>` argument in the following order:
 
 1. **Direct file path**:
    - A `.gguf` file (`ResolvedModel::GgufFile`)
    - A `.safetensors` file (resolves to its parent directory as `ResolvedModel::SafetensorsDir`)
 2. **Local directory**: Any directory containing `config.json` and `model.safetensors` / `model.safetensors.index.json` (or Diffusers pipeline subdirectories such as `transformer/`, `unet/`, `vae/`, `text_encoder/`, `scheduler/`).
 3. **Local HuggingFace cache**: Matches `models--org--repo` under `$HF_HOME/hub/models--<org>--<repo>/snapshots/<rev>`, preferring snapshots that contain both `config.json` and weight files (`model.safetensors` or `model.safetensors.index.json` or `.gguf`). Defaults to `~/.cache/huggingface` when `HF_HOME` is unset.
-
-To cache a HuggingFace model locally beforehand:
-
-```bash
-pip install huggingface_hub
-huggingface-cli download Qwen/Qwen3-0.6B
-```
+4. **Optional auto-download (`--download`)**: When `--download` is passed on `run`, `serve`, `embed`, or `transcribe`, missing HuggingFace repositories are fetched automatically from HuggingFace Hub using `curl` / `hf` into the local HF cache.
 
 > **Note**: `rinfer inspect <MODEL>` works even on config-only HuggingFace snapshots (when `config.json` is cached without downloading weights), reporting exact layer structure, mixer types, and KV cache memory per token.
 
@@ -95,15 +89,24 @@ For quick smoke tests without downloading checkpoints, diffusion subcommands (`r
 ./target/release/rinfer inspect Qwen/Qwen3-0.6B
 ```
 
-### One-Shot Text Generation
+### One-Shot Text Generation & Speculative Decoding
 
 ```bash
+# Standard BF16 run
 ./target/release/rinfer run Qwen/Qwen3-0.6B \
   --device auto \
   --kv-dtype bf16 \
   --max-tokens 128 \
   --temp 0 \
   --prompt "Summarize continuous batching in two sentences."
+
+# N-gram speculative decoding with zero quality loss
+./target/release/rinfer run Qwen/Qwen3-0.6B \
+  --device auto \
+  --speculative-method ngram \
+  --num-speculative-tokens 4 \
+  --max-tokens 128 \
+  --prompt "Repeat the phrase Rust inference engine five times."
 ```
 
 ### Interactive Chat & Multimodal REPL
@@ -119,21 +122,48 @@ Inside the REPL:
 - Type `/image /path/to/image.png` to attach an image to your next message.
 - Type `/exit` or `/quit` to exit.
 
+You can also pass `--image`, `--audio`, or `--video-frames` directly on `rinfer run`.
+
+### Embeddings & Audio Transcription
+
+```bash
+# Compute normalized text embeddings from encoder or decoder models
+./target/release/rinfer embed BAAI/bge-m3 --input "Rust GPU inference" --json
+
+# Transcribe a 16kHz PCM WAV file with Whisper
+./target/release/rinfer transcribe openai/whisper-small --audio sample.wav --language en
+```
+
 ### OpenAI-Compatible API Server
 
 ```bash
 ./target/release/rinfer serve Qwen/Qwen3-0.6B \
   --host 0.0.0.0 \
   --port 8000 \
-  --kv-dtype fp8
+  --kv-dtype fp8 \
+  --api-key dev-secret
 ```
 
 Verify the server is live:
 
 ```bash
 curl http://127.0.0.1:8000/health
-curl http://127.0.0.1:8000/v1/models
+curl -H "Authorization: Bearer dev-secret" http://127.0.0.1:8000/v1/models
 ```
+
+---
+
+## Verified Apple M3 Pro Benchmarks (`Qwen/Qwen3-0.6B`)
+
+Measured on Apple Silicon M3 Pro (`--device metal`, release build `./target/release/rinfer`):
+
+| Workload | Metric |
+|---|---|
+| `rinfer run` Metal (`bf16` KV, `temp=0`, `64` tok) | `70.6 tok/s` decode (`862.8ms` TTFT, `1.71s` wall; `79.4 tok/s` peak post-M2) |
+| `rinfer run` Metal (`ngram` speculative, `32` tok) | `68.3 tok/s` |
+| `rinfer bench` Metal `c=1` (`128+64`) | `34.7 tok/s` |
+| `rinfer bench` Metal `c=4` (`128+64`) | `167.7 tok/s` aggregate (`41.9 tok/s/req`, `375.8ms` avg TTFT) |
+| `rinfer bench` Metal `c=8` (`128+64`) | `247.5 tok/s` aggregate (`30.9 tok/s/req`; `284.0 tok/s` peak post-M2) |
 
 ---
 
@@ -141,7 +171,7 @@ curl http://127.0.0.1:8000/v1/models
 
 | Symptom | Cause & Fix |
 |---|---|
-| `CUDA backend requires building with --features cuda` | Rebuild with `cargo build --release --bin rinfer --features cuda` (or `cuda,nccl` for multi-GPU). |
-| `could not resolve model '<id>' as a local path or cached HuggingFace repo` | Ensure the local path exists or download the snapshot into `$HF_HOME/hub` (e.g., `hf download <repo>`). |
+| `CUDA backend requires building with --features cuda` | Rebuild with `cargo build --release -p rinfer-cli --features cuda` (or `cuda,nccl` for multi-GPU). |
+| `could not resolve model '<id>' as a local path or cached HuggingFace repo` | Ensure the local path exists, download the snapshot into `$HF_HOME/hub`, or pass `--download`. |
 | Metal shader compilation error during macOS build | Install Xcode Command Line Tools (`xcode-select --install`) so `xcrun -sdk macosx metal` and `metallib` are available. |
-| Out of GPU memory with Diffusion + LLM on one GPU | Pass `--offload` on `rinfer image` or `--diffusion-offload` on `rinfer serve` to enable sequential stage offloading (text encoder, denoiser, VAE), or use `--kv-dtype fp8` for the LLM KV cache. |
+| Out of GPU memory with Diffusion + LLM on one GPU | Pass `--offload` on `rinfer image` or `--diffusion-offload` on `rinfer serve` to enable sequential stage offloading, use `--kv-dtype fp8`, or add `--kv-offload-dir /tmp/kv-offload`. |

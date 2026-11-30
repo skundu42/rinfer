@@ -1,180 +1,139 @@
-# OpenAI API & Metrics
+# OpenAI-Compatible API Reference
 
-`rinfer serve` exposes an Axum HTTP/1.1 + Server-Sent Events (SSE) API compatible with OpenAI client SDKs, alongside `/health` and Prometheus `/metrics` endpoints. CORS is permissive by default.
+`rinfer serve` exposes an OpenAI-compatible Axum HTTP / SSE server with CORS enabled, optional Bearer authentication, DP prefix-affinity routing, reasoning & tool-call parsing, structured outputs, LoRA hot-loading, embeddings, reranking, audio transcription, image generation, and Prometheus metrics.
+
+```bash
+rinfer serve Qwen/Qwen3-0.6B --host 0.0.0.0 --port 8000 --kv-dtype fp8
+```
+
+When `--api-key <SECRET>` is configured, every route except `GET /health` requires:
+
+```text
+Authorization: Bearer <SECRET>
+```
 
 ---
 
-## Endpoints Summary
+## Endpoints Overview
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/health` | Liveness probe returning `{"status":"ok"}` |
-| `GET` | `/metrics` | Prometheus text exposition format (`text/plain; version=0.0.4`) |
-| `GET` | `/v1/models` | Lists loaded LLM/VLM and diffusion models |
-| `POST` | `/v1/chat/completions` | Chat completions (streaming SSE & non-streaming, VLMs, `<think>` & `<tool_call>` parsing) |
-| `POST` | `/v1/completions` | Legacy raw text completions (streaming SSE & non-streaming) |
-| `POST` | `/v1/images/generations` | Image generation returning base64-encoded PNGs |
-
-Errors return JSON with an HTTP error status (`400`, `500`, or `501`):
-
-```json
-{
-  "error": {
-    "message": "error description",
-    "type": "rinfer_error"
-  }
-}
-```
-
----
-
-## Endpoints Detail
-
-### `GET /v1/models`
-
-Lists active models. When only an LLM is loaded, one `owned_by: "rinfer"` entry appears. When `--diffusion-model` is loaded (alone or alongside an LLM), an `owned_by: "rinfer-diffusion"` entry is included.
-
-```json
-{
-  "object": "list",
-  "data": [
-    {
-      "id": "Qwen/Qwen3-0.6B",
-      "object": "model",
-      "created": 1796025000,
-      "owned_by": "rinfer"
-    },
-    {
-      "id": "synthetic-flux",
-      "object": "model",
-      "created": 1796025000,
-      "owned_by": "rinfer-diffusion"
-    }
-  ]
-}
-```
+| `GET` | `/health` | Unauthenticated liveness check (`{"status":"ok"}`) |
+| `GET` | `/metrics` | Prometheus text exposition metrics |
+| `GET` | `/v1/models` | List loaded primary model, active LoRA adapter IDs, and optional diffusion model |
+| `POST` | `/v1/chat/completions` | Chat completions (JSON or SSE stream) with text, vision, audio, video, tools, and guided decoding |
+| `POST` | `/v1/completions` | Raw prompt completions (JSON or SSE stream) |
+| `POST` | `/v1/responses` | OpenAI Responses API (`input`, `instructions`, `max_output_tokens`) |
+| `POST` | `/v1/batches` | Submit offline JSONL/request batch job |
+| `GET` | `/v1/batches/{id}` | Poll batch execution status & completed outputs |
+| `POST` | `/v1/batches/{id}/cancel` | Cancel an active batch job |
+| `POST` | `/tokenize` | Tokenize text or chat messages into token IDs and count |
+| `POST` | `/detokenize` | Decode token ID array back to UTF-8 text |
+| `POST` | `/v1/embeddings` | OpenAI-compatible embeddings (`float` / `base64`, Matryoshka `dimensions`, pooling, L2 normalize) |
+| `POST` | `/v1/rerank`, `/rerank` | Query-document cross-encoder or cosine relevance scoring |
+| `POST` | `/v1/score`, `/score` | Pairwise text similarity scoring |
+| `POST` | `/pooling`, `/v1/pooling` | Raw pooled hidden states (`cls`, `mean`, `last`, `all`) |
+| `POST` | `/v1/audio/transcriptions` | Whisper / multimodal audio transcription (multipart upload or JSON) |
+| `POST` | `/v1/audio/translations` | English translation from spoken WAV audio |
+| `POST` | `/v1/images/generations` | Diffusion image generation (when `--diffusion-model` is loaded) |
+| `POST` | `/v1/load_lora_adapter` | Dynamically load a PEFT LoRA adapter without server restart |
+| `POST` | `/v1/unload_lora_adapter` | Unload a named LoRA adapter |
+| `POST` | `/sleep` | Offload GPU weights/KV state to host sleep storage |
+| `POST` | `/wake_up` | Restore weights and KV pool from sleep state |
+| `POST` | `/v1/weights/reload` | Reload updated weights in-place from disk |
 
 ---
+
+## Endpoint Reference
 
 ### `POST /v1/chat/completions`
 
-#### Request Body Fields
+#### Supported Request Fields
 
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `model` | `string?` | Loaded model ID | Echoed back in responses |
-| `messages` | `array` | Required | Objects with `role` (`"system"`, `"user"`, `"assistant"`) and `content` (string or OpenAI content parts array) |
-| `stream` | `boolean` | `false` | Stream `chat.completion.chunk` SSE events when `true` |
-| `stream_options` | `object?` | `null` | `{"include_usage": true}` appends final usage object to the terminal chunk |
-| `temperature` | `float?` | Model default / `0.7` | Sampling temperature |
-| `top_p` | `float?` | Model default / `0.95` | Nucleus sampling threshold |
-| `top_k` | `integer?` | Model default / `20` | Top-K cutoff |
-| `min_p` | `float?` | `0.0` | Minimum probability ratio relative to max probability |
-| `max_tokens` | `integer?` | `512` | Max output tokens (overridden by `max_completion_tokens` if set) |
-| `max_completion_tokens` | `integer?` | `null` | Max output tokens (takes precedence over `max_tokens`) |
-| `stop` | `string \| string[]?` | `[]` | Stop sequences |
-| `seed` | `integer?` | `null` | Deterministic PRNG seed |
-| `presence_penalty` | `float?` | `0.0` | Presence penalty |
-| `frequency_penalty` | `float?` | `0.0` | Frequency penalty |
-| `repetition_penalty` | `float?` | `1.0` | Multiplicative repetition penalty (`> 1.0` penalizes repeats) |
-| `enable_thinking` | `boolean?` | `null` | Passed into HuggingFace Jinja2 chat template context |
-
-#### Multimodal Messages (`image_url`)
-
-`messages[].content` accepts OpenAI multimodal content part arrays:
-
-```json
-{
-  "role": "user",
-  "content": [
-    { "type": "image_url", "image_url": { "url": "data:image/png;base64,..." } },
-    { "type": "text", "text": "What is shown here?" }
-  ]
-}
-```
-
-Supported `image_url.url` sources decoded by `decode_image_source`:
-- `data:image/...;base64,<PAYLOAD>`: Base64 inline images
-- `file:///path/to/image.png`: Local file URL
-- `http://<host>/<path>`: Plain HTTP URL (fetched via built-in HTTP/1.1 TCP client)
-- Plain local filesystem paths (e.g. `./image.png`)
-
-`rinfer-server` automatically injects the target architecture's placeholder token in place of each `image_url` part:
-- `Qwen2` / `Qwen3` / `Qwen3Next` (`Qwen2.5-VL`, `Qwen3-VL`, `Qwen3.5`): `<|vision_start|><|image_pad|><|vision_end|>`
-- `Gemma3` / `Gemma4`: `<start_of_image>`
-- Other architectures: `<image>`
+- **Core**: `model` (base model or loaded LoRA adapter name), `messages`, `stream`, `stream_options` (`include_usage`), `max_tokens` (or `max_completion_tokens`), `n`, `best_of`, `beam_width`
+- **Sampling**: `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `seed`, `stop`, `logit_bias`, `logprobs`, `top_logprobs`, `priority`
+- **Tools**: `tools` (`type: "function"` schema list), `tool_choice` (`"none"`, `"auto"`, `"required"`, or specific function object)
+- **Guided / Structured Decoding**: `response_format` (`json_object` or `json_schema`), `guided_json`, `guided_regex`, `guided_choice`
+- **Multimodal `content` array parts**:
+  - `{"type": "text", "text": "..."}`
+  - `{"type": "image_url", "image_url": {"url": "..."}}` (`data:image/...;base64,...`, `file://`, or `http(s)://`)
+  - `{"type": "input_audio", "input_audio": {"data": "<base64-wav>", "format": "wav"}}`
+  - `{"type": "video_url", "video_url": {"url": "..."}}` (directory of frame images or comma-separated frame URLs)
 
 #### Reasoning & Tool-Call Parsing
 
-Both streaming (`delta`) and non-streaming (`message`) responses parse reasoning and tool tags natively:
-- `<think>...</think>` blocks are extracted into `reasoning_content` (`delta.reasoning_content` while streaming, `choices[0].message.reasoning_content` when complete), keeping visible text in `content`.
-- `<tool_call>{"name": "...", "arguments": {...}}</tool_call>` blocks are extracted into OpenAI `tool_calls` (`finish_reason` becomes `"tool_calls"` when non-empty and otherwise `"stop"`).
+`rinfer-server` automatically separates `<think>...</think>` blocks into `reasoning_content` (`delta.reasoning_content` when streaming) and parses `<tool_call>` blocks across Qwen/Hermes XML, Llama JSON, Gemma 4, Mistral `[TOOL_CALLS]`, DeepSeek, and GLM formats into OpenAI `tool_calls`.
 
-#### Streaming SSE Example
+#### Guided JSON / Regex Example
 
 ```bash
-curl -N http://127.0.0.1:8000/v1/chat/completions \
+curl http://127.0.0.1:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
     "model": "Qwen/Qwen3-0.6B",
-    "messages": [{"role": "user", "content": "Explain KV cache compression."}],
-    "max_tokens": 128,
+    "messages": [{"role": "user", "content": "Return status ok as JSON."}],
     "temperature": 0.0,
-    "stream": true,
-    "stream_options": {"include_usage": true}
+    "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+        "name": "status_resp",
+        "schema": {
+          "type": "object",
+          "properties": { "status": { "type": "string", "enum": ["ok", "fail"] } },
+          "required": ["status"]
+        }
+      }
+    }
   }'
 ```
 
 ---
 
-### `POST /v1/completions`
+### `POST /v1/embeddings`, `/v1/rerank`, `/v1/score`, `/pooling`
 
-Raw prompt completion without applying a chat template. Accepts `prompt`, `model`, `stream`, `stream_options`, `temperature`, `top_p`, `top_k`, `min_p`, `max_tokens` (default `256`), `stop`, `seed`, `presence_penalty`, `frequency_penalty`, and `repetition_penalty`. Returns `object: "text_completion"` JSON or SSE chunks ending with `data: [DONE]`.
+- **`POST /v1/embeddings`**: Accepts `input` (single string, string array, or token IDs), `encoding_format` (`"float"` or `"base64"`), `dimensions` (Matryoshka truncation before normalization), `pooling_type`, and `normalize` (default `true`).
+- **`POST /v1/rerank`** (alias `/rerank`): Accepts `query`, `documents`, `top_n`, and `return_documents`. Scores via `score_head` when loaded (cross-encoder models such as `BGE-Reranker`) or L2-normalized cosine similarity otherwise.
+- **`POST /v1/score`** (alias `/score`): Accepts `text_1` and `text_2` (single string or string array).
+- **`POST /pooling`** (alias `/v1/pooling`): Returns pooled vectors directly (`cls`, `mean`, `last`, `all`).
+
+```bash
+curl http://127.0.0.1:8000/v1/rerank \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "Qwen/Qwen3-0.6B",
+    "query": "Rust GPU inference",
+    "documents": ["Rust GPU engine", "banana"]
+  }'
+```
+
+---
+
+### `POST /v1/audio/transcriptions` & `/v1/audio/translations`
+
+Accepts both standard OpenAI `multipart/form-data` (`file`, `model`, `language`, `prompt`, `response_format`) and JSON (`audio` base64 or path/URL, `language`, `prompt`). Pure-Rust WAV decoding handles stereo/mono PCM without external `ffmpeg` subprocesses.
+
+---
+
+### `POST /v1/responses` & `/v1/batches`
+
+- **`POST /v1/responses`**: Compatible with OpenAI Responses API requests (`model`, `input`, `instructions`, `max_output_tokens`, `temperature`, `tools`).
+- **`POST /v1/batches` / `GET /v1/batches/{id}` / `POST /v1/batches/{id}/cancel`**: Executes request arrays concurrently on the underlying continuous-batching scheduler and exposes batch lifecycle status (`validating`, `in_progress`, `completed`, `cancelled`).
+
+---
+
+### Dynamic LoRA, Sleep/Wake, Weight Reload & Tokenization
+
+- **`POST /v1/load_lora_adapter`**: `{"lora_name": "sql-lora", "lora_path": "/path/to/peft-dir"}`
+- **`POST /v1/unload_lora_adapter`**: `{"lora_name": "sql-lora"}`
+- **`POST /sleep` / `POST /wake_up`**: Frees active GPU memory while idle and resumes serving without cold-restarting the server.
+- **`POST /v1/weights/reload`**: Reloads model weights cleanly in place.
+- **`POST /tokenize` / `POST /detokenize`**: Converts prompts or messages to token IDs (`{"count": ..., "max_model_len": ..., "tokens": [...]}`) and back.
 
 ---
 
 ### `POST /v1/images/generations`
 
-Generates one or more PNG images when `rinfer serve` is started with `--diffusion-model <SPEC>`. Returns `501 Not Implemented` if no diffusion pipeline is loaded.
-
-#### Request Body Fields
-
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `prompt` | `string` | Required | Positive text prompt |
-| `model` | `string?` | Loaded diffusion model | Diffusion model name |
-| `n` | `integer?` | `1` | Number of images to generate |
-| `size` | `string?` | `"512x512"` | Output dimensions (`WIDTHxHEIGHT`) |
-| `steps` | `integer?` | `4` | Denoising / flow-matching step count |
-| `guidance_scale` | `float?` | `3.5` | FLUX guidance / SD CFG scale |
-| `seed` | `integer?` | `null` | Seed for deterministic latent sampling |
-| `negative_prompt` | `string?` | `null` | Negative guidance prompt |
-| `response_format` | `string?` | `"b64_json"` | Server currently emits `data[].b64_json` PNG strings |
-
-#### Example Request
-
-```bash
-curl http://127.0.0.1:8000/v1/images/generations \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "synthetic-flux",
-    "prompt": "a neon skyline over calm water",
-    "size": "256x256",
-    "steps": 4,
-    "seed": 42
-  }'
-```
-
-Response payload:
-
-```json
-{
-  "created": 1796025000,
-  "data": [
-    { "b64_json": "iVBORw0KGgoAAAANSUhEUgAA..." }
-  ]
-}
-```
+Generates one or more PNG images when `rinfer serve` is started with `--diffusion-model <SPEC>`. Accepts `prompt`, `model`, `n`, `size`, `steps`, `guidance_scale`, `seed`, `negative_prompt`, and `response_format` (`"b64_json"`).
 
 ---
 

@@ -1,85 +1,59 @@
-# Vision & Diffusion Pipelines
+# Vision, Audio & Diffusion
 
-`rinfer` supports multimodal Vision-Language Models (`rinfer-vision`) and end-to-end Text-to-Image Diffusion / Flow-Matching pipelines (`rinfer-diffusion`) in the same binary and HTTP server as text LLMs.
+`rinfer` embeds vision, audio, and image-generation pipelines directly in Rust with zero Python, Pillow, FFmpeg, or OpenCV dependencies.
 
 ---
 
 ## Vision-Language Models (`rinfer-vision`)
 
-### Vision Encoders
+### Image Input Resolution
 
-| Encoder | Target Models | Architecture Details |
+`decode_image_source` accepts:
+- Local file paths (`/path/to/image.png`, `.jpg`, `.webp`)
+- `file://` URIs
+- `http://` and `https://` image URLs
+- Inline base64 `data:image/<fmt>;base64,...` URLs (including OpenAI `chat/completions` `image_url` parts)
+
+### Vision Encoders & Projectors
+
+| Component | Supported Architectures | Key Capabilities |
 |---|---|---|
-| `QwenVlVisionEncoder` | Qwen2.5-VL, Qwen3-VL, Qwen3.5 VL | Dynamic resolution patching (`patch_size=14`, `temporal_patch_size=2`, `spatial_merge_size=2`), 2D Spatial Vision RoPE via `backend.mrope`, optional `visual.pos_embed.weight` bilinear resize, GPU `split_qkv`, spatial window attention + full attention layers (`fullatt_block_indexes`), spatial merge MLP projector |
-| `SiglipVisionEncoder` | Gemma-3, Gemma-4, SigLIP-based VLMs | Patch convolution embedding + learned position embeddings, multi-head self-attention with biases + GELU MLP blocks, selectable standard MLP projector or Gemma 3/4 `mm_input_projection_weight` with `mm_soft_emb_norm` RMSNorm and 2D spatial average pooling (`avg_pool_kernel`) |
+| `QwenVlVisionEncoder` | `Qwen2.5-VL`, `Qwen3-VL` | Smart aspect-ratio patch resizing, optional bilinear `pos_embed.weight` resize, GPU `split_qkv`, 2D Spatial Vision RoPE via `backend.mrope`, spatial window attention, `PatchMerger` (`2x2` merge MLP) |
+| `SiglipVisionEncoder` | `Gemma-3`, `Gemma-4` | Configurable patch biases, `mm_input_projection_weight` linear projection + pre-projection RMSNorm + 2D average-pooling projector |
 
-### Image Input & Preprocessing
-
-Images are decoded via `decode_image_source` from:
-- Raw filesystem paths (e.g. `rinfer run <model> --image ./cat.png`)
-- `file:///absolute/path/to/image.png`
-- `http://<host>/path/to/image.png`
-- Inline `data:image/<fmt>;base64,<data>` URLs in OpenAI API payloads
-
-### Multimodal Prefill, 3D M-RoPE, and APC Hashing
+### Engine Integration & Multimodal Prefix Caching
 
 Inside `rinfer-engine`:
-1. Each encoded image returns `EncodedVision` containing flattened projected embeddings (`embeddings_f32`), patch grid dimensions (`grid_thw`), and a 128-bit `mm_hash` (`hash_image_bytes`).
-2. `rinfer-engine` expands placeholder tokens in the tokenized prompt to match the vision token count (`grid_h * grid_w / spatial_merge^2`), computes `positions_3d` (`build_mrope_positions`) when 3D M-RoPE is configured, and builds `input_embeds_f32` replacing text token embeddings at vision positions.
-3. Each KV block overlapping image tokens records its content `mm_hash` in `block_mm_hashes`, isolating Automatic Prefix Caching hits so distinct images never collide even when they produce identical placeholder token IDs.
+1. `rinfer-server` / `rinfer-cli` emits model-aware placeholder tokens (`<|vision_start|><|image_pad|>...`, `<start_of_image>`, `<image>`).
+2. The scheduler runs the vision encoder once per attached image/video clip, merges dense visual embeddings directly at placeholder token positions in the token embedding tensor, and supplies 3D M-RoPE (`(t, h, w)`) positions to the decoder.
+3. **Multimodal APC (`mm_hashes`)**: Prefix blocks containing visual or audio placeholder ranges hash the SHA-256 digest of the media payload into the block hash, isolating distinct media while skipping redundant visual/prefill compute on identical multi-turn conversations.
+
+---
+
+## Multi-Frame Video (`preprocess_video_patches`)
+
+Video clips (passed via `--video-frames frame0.png --video-frames frame1.png ...` or OpenAI `video_url` content parts) are processed natively across both CPU and Metal/CUDA:
+- `preprocess_video_patches` stacks sampled frames into spatial-temporal patch grids (`grid_t >= 1`) matching `Qwen2.5-VL` / `Qwen3-VL` `temporal_patch_size=2` stride expectations (automatically duplicating a final odd frame when needed).
+- `QwenVlVisionEncoder::encode_video_frames` computes temporal-spatial 3D M-RoPE coordinates (`(frame_t, grid_h, grid_w)`) and produces a unified visual embedding stream spliced into `<|video_pad|>` positions.
+
+---
+
+## Audio Modality (`WhisperAudioEncoder`)
+
+`rinfer-vision/src/audio.rs` provides a dependency-free audio pipeline:
+- **WAV PCM decoder (`decode_wav_mono_16k`)**: Parses uncompressed PCM (`8`/`16`/`24`/`32`-bit) and IEEE float (`32`-bit) RIFF WAV buffers, downmixes multi-channel audio to mono, and resamples cleanly to 16 kHz.
+- **Radix-2 Cooley-Tukey FFT Log-Mel Spectrogram**: Computes Hanning-windowed 400-sample frames (`hop=160`), `512`-point FFT power spectra, and `80`-bin or `128`-bin Slaney mel filterbanks (`log_mel_spectrogram`).
+- **`WhisperAudioEncoder`**: Loads Safetensors Whisper weights (`conv1` + `conv2` stride-2 1D convolutions with GELU, sinusoidal positional embeddings, multi-head self-attention layers, and final `ln_post`). Verified CPU-vs-Metal numerical parity on synthetic and real Whisper encoder weights.
+- Served via CLI (`rinfer transcribe`, `rinfer run --audio clip.wav`) and HTTP (`/v1/audio/transcriptions`, `/v1/audio/translations`, and chat `input_audio` parts).
 
 ---
 
 ## Diffusion & Flow-Matching (`rinfer-diffusion`)
 
-### Supported Architectures
+| Pipeline | Architecture | Text Encoders | Schedulers |
+|---|---|---|---|
+| **FLUX.1** (`dev`, `schnell`) | `FluxTransformer` MMDiT (`2x2` patchify/unpatchify, Dual-Stream + Single-Stream blocks, 6-way/3-way AdaLN-Zero, QK-RMSNorm, batched 2D Axial RoPE, guidance embedding) | Dual `ClipTextEncoder` + `T5TextEncoder` (`PromptTextEncoder`) | `FlowMatchEuler` |
+| **SDXL / SD 1.5** | `UNet2DConditionModel` (Down/Mid/Up blocks with skip connections, `SpatialTransformerBlock` SelfAttn + CrossAttn + GEGLU, optional SDXL `add_embedding` micro-conditioning) | `ClipTextEncoder` / Dual CLIP (`clip_l` + `clip_g`) | `EulerDiscrete`, `Ddim`, `DpmSolverMultistep` (`dpm++`) |
+| **VAE Decoder** | `AutoencoderKlDecoder` with `post_quant_conv` & `MidAttention2D` | N/A | Shared across FLUX & SD |
 
-| Component | Implementations | Key Capabilities |
-|---|---|---|
-| **Flow-Matching MMDiT** | `FluxTransformer` (FLUX.1 / FLUX-klein) | `2x2` latent patchify/unpatchify, Dual-Stream MMDiT blocks (`FluxSingle` / joint image-text attention) + Single-Stream blocks, 6-way and 3-way AdaLN-Zero (`ada_ln_zero`), QK-RMSNorm, batched 2D Axial RoPE via `backend.mrope`, guidance embedding, pooled CLIP + T5 conditioning |
-| **Diffusion UNet** | `UNet2DConditionModel` (SD 1.5, SDXL) | Multi-resolution Down / Mid / Up ResNet blocks with skip connections, `SpatialTransformerBlock` (Self-Attention, Cross-Attention to CLIP, GEGLU FFN), sinusoidal timestep embedding, optional SDXL `add_embedding` (`addition_embed_type`) |
-| **Text Encoders** | `PromptTextEncoder` (`ClipTextEncoder`, `T5TextEncoder`) | Real Safetensors CLIP ViT-L/14, Dual CLIP + OpenCLIP (SDXL), and T5-XXL encoders (FLUX), with HuggingFace `tokenizer.json` BPE / Unigram tokenization |
-| **VAE Decoder** | `AutoencoderKlDecoder` | Latent rescaling (`scaling_factor`, `shift_factor`), `post_quant_conv`, `MidAttention2D` residual self-attention block, multi-stage GroupNorm + SiLU ResNets + nearest-neighbor 2x upsampling to RGB PNG |
-
-### Schedulers
-
-| `--scheduler` Flag | Scheduler Type | Typical Pipeline |
-|---|---|---|
-| `auto` | Reads `scheduler/scheduler_config.json` | Defaults to `flowmatch` for FLUX, `euler` for SD/SDXL |
-| `flowmatch` (`flux`, `flow_match`) | `FlowMatchEulerDiscreteScheduler` | FLUX.1 / Flow-Matching models |
-| `euler` | `EulerDiscreteScheduler` | SD 1.5 / SDXL |
-| `ddim` | `DdimScheduler` | Deterministic DDIM sampling |
-| `dpm++` (`dpm`, `dpm_solver`) | `DpmSolverMultistepScheduler` | 2nd-order multistep DPM-Solver++ |
-
-### Diffusers Directory Layout
-
-`DiffusionEngine::load_from_dir` inspects standard HuggingFace Diffusers directories:
-- `model_index.json` (pipeline detection)
-- `transformer/` (`config.json` + Safetensors weights for FLUX MMDiT)
-- `unet/` (`config.json` + Safetensors weights for SD/SDXL UNet)
-- `text_encoder/` and optional `text_encoder_2/` (`config.json` + Safetensors)
-- `tokenizer/` and optional `tokenizer_2/` (`tokenizer.json`)
-- `vae/` (`config.json` + Safetensors)
-- `scheduler/scheduler_config.json`
-
-### Sequential Stage Offloading
-
-Passing `--offload` (CLI `rinfer image`) or `--diffusion-offload` (HTTP `rinfer serve`) sets `offload_stages: true`. Instead of keeping text encoders, denoiser, and VAE resident in VRAM simultaneously, `DiffusionEngine` loads each stage in sequence, runs it on the target device, and frees its buffers before loading the next stage. Outputs match resident execution byte-for-byte.
-
-### CLI & API Examples
-
-```bash
-# Built-in synthetic smoke tests (no weights required)
-./target/release/rinfer image synthetic-flux --device auto --size 256x256 --steps 4 --seed 42 --prompt "neon skyline" --output flux.png
-./target/release/rinfer image synthetic-sd --device auto --size 256x256 --steps 4 --scheduler dpm++ --seed 42 --prompt "mountain sunrise" --output sd.png
-
-# Real Diffusers checkpoint with sequential offloading and multiple variations
-./target/release/rinfer image /path/to/flux-model \
-  --prompt "isometric copper microchip on dark slate" \
-  --size 512x512 \
-  --steps 20 \
-  --guidance 3.5 \
-  --offload \
-  --n 2 \
-  --output chip.png
-```
+Pass `--offload` on `rinfer image` or `--diffusion-offload` on `rinfer serve` to sequentially move text encoders, denoiser (`UNet` / `FluxTransformer`), and VAE between host and GPU, cutting peak VRAM cleanly with bit-identical output.

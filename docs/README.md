@@ -1,36 +1,35 @@
-# rinfer Documentation
+# Documentation
 
-Welcome to the technical documentation for **`rinfer` (`rinfer-engine`)**, a zero-ML-framework, single-binary Rust inference engine for Text LLMs, Vision-Language Models (VLM), and Diffusion / Flow-Matching image generation across Apple Metal, NVIDIA CUDA, and CPU.
-
----
-
-## Documentation Map
-
-### Users & Operators
-- [Getting Started](getting-started.md): Requirements, Cargo feature flags, building from source, model resolution (`HF_HOME`, `.gguf`, Safetensors), and first inference commands.
-- [CLI Reference](cli-reference.md): Complete reference for `run`, `serve`, `bench`, `image`, `inspect`, and `models`, including interactive REPL commands, device strings, schedulers, and environment variables.
-- [Distributed & Backends](distributed-and-backends.md): Tensor Parallelism (`TP`), Pipeline Parallelism (`PP`), NCCL multi-GPU configuration, and performance tuning across Metal, CUDA, and CPU.
-
-### API Integrators & Application Developers
-- [OpenAI API & Metrics](openai-api.md): OpenAI-compatible HTTP and SSE endpoints (`/v1/chat/completions`, `/v1/completions`, `/v1/images/generations`, `/v1/models`), streaming usage, reasoning/tool-call parsing, multimodal `image_url`, and Prometheus `/metrics`.
-
-### Model Support & Pipelines
-- [Models & Quantization](models-and-quantization.md): Full 21-family 2026 model compatibility matrix, attention/SSM mechanisms (`MLA`, `GatedDeltaNet`, `Mamba-2`, `Lightning`, `SparseMoE`), weight quantization formats (`BF16`, `F16`, `F32`, `FP8`, `Q4_0`, `Q4_K`, `Q8_0`, `AWQ`, `GPTQ`, `MXFP4`), and KV cache sizing.
-- [Vision & Diffusion Pipelines](vision-and-diffusion.md): VLM image patching and 3D M-RoPE (`QwenVlVisionEncoder`, `SiglipVisionEncoder`), `FLUX.1` MMDiT and `SDXL`/`SD 1.5` UNet image generation, schedulers, synthetic pipelines, and sequential stage offloading.
-
-### Contributors & Maintainers
-- [Internal Architecture](architecture.md): 12-crate workspace design, `ComputeBackend` trait, `BufferPool` deferred release, `KvBlockPool` + `HybridStatePool`, `ContinuousScheduler`, and verification test suites.
-- [Branding & Assets](branding.md): Official `rinfer` logo marks, color tokens, dark/light lockups, and architecture diagram usage.
+Welcome to the `rinfer-engine` documentation. `rinfer` is a standalone, zero-ML-framework Rust inference engine compiled into a single binary with native Apple Metal, NVIDIA CUDA/NCCL, and Apple Accelerate / NEON / AVX2 CPU execution paths.
 
 ---
 
-## Quick Navigation by Task
+## Guides
 
-| Goal | Start Here |
+| Document | Scope |
 |---|---|
-| Build `rinfer` for Apple Silicon or NVIDIA CUDA | [Getting Started](getting-started.md) |
-| Launch an OpenAI-compatible server for chat, VLMs, or images | [OpenAI API & Metrics](openai-api.md) |
-| Run multi-GPU inference with `--tp` and `--pp` | [Distributed & Backends](distributed-and-backends.md) |
-| Check if a 2026 LLM, VLM, or quantization format is supported | [Models & Quantization](models-and-quantization.md) |
-| Generate images with `rinfer image` or Diffusers directories | [Vision & Diffusion Pipelines](vision-and-diffusion.md) |
-| Understand kernels, schedulers, and crate boundaries | [Internal Architecture](architecture.md) |
+| [Getting Started](getting-started.md) | Toolchain prerequisites, Cargo build profiles, HuggingFace resolution & `--download`, and verified quickstart runs |
+| [CLI Reference](cli-reference.md) | Complete reference for `run`, `serve`, `bench`, `embed`, `transcribe`, `image`, `inspect`, and `models` |
+| [OpenAI-Compatible API](openai-api.md) | HTTP/SSE endpoints (`/v1/chat/completions`, `/v1/responses`, `/v1/batches`, `/v1/embeddings`, `/v1/rerank`, `/v1/audio/*`, `/v1/images/generations`), tool calling, structured outputs, LoRA & sleep endpoints, auth, and metrics |
+| [Models & Quantization](models-and-quantization.md) | All 27 supported 2026 LLM/VLM/Embedding/Reranker architecture families, weight formats, KV cache precision, and Dynamic Multi-LoRA |
+| [Vision, Audio & Diffusion](vision-and-diffusion.md) | Multimodal VLM patching (`Qwen2.5-VL`, `Qwen3-VL`, `Gemma 3/4`), multi-frame video, Whisper audio encoder, and FLUX / SDXL / SD 1.5 image generation |
+| [Distributed Execution & Backends](distributed-and-backends.md) | `TP x PP x EP x DP`, multi-node `TcpCommunicator`, NCCL, Disaggregated Prefill/Decode, NVMe Disk KV Offload, Metal FlashPagedAttention & CUDA Graphs |
+| [Architecture](architecture.md) | Workspace crate dependency layout, end-to-end execution flow, PagedAttention/APC + hybrid recurrent state, and async output loop |
+| [Branding & Visual Identity](branding.md) | Project name rationale, emblem design, color palette, typography, and SVG asset inventory |
+
+---
+
+## Quick Verification
+
+```bash
+# Run the full Rust workspace test suite
+cargo test --workspace
+
+# Check CUDA + NCCL compilation (does not require local CUDA hardware)
+cargo check -p rinfer-cuda --features cuda,nccl
+cargo check -p rinfer-cli --features cuda,nccl
+
+# Build the optimized release binary and inspect compatibility
+cargo build --release -p rinfer-cli
+./target/release/rinfer models
+```
