@@ -69,3 +69,56 @@ fn test_kv_swap_out_and_swap_in() {
     let got: Vec<f32> = bytemuck::cast_slice(&cpu.copy_to_host(&restored).unwrap()).to_vec();
     assert_eq!(got, vec![7.5f32; 2 * 4 * 8]);
 }
+
+#[test]
+fn test_m6_nvme_disk_kv_offload_spill_and_reload() {
+    use rinfer_kv::DiskKvOffloader;
+
+    let tmp_dir = std::env::temp_dir().join(format!("rinfer_kv_offload_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let cpu = CpuBackend::new();
+    let mut pool = KvBlockPool::allocate(&cpu, 2, 2, 2, 4, 8, DType::F32).unwrap();
+    let mut mgr = KvCacheManager::new(2, 4, true);
+    mgr.set_disk_offloader(DiskKvOffloader::new(&tmp_dir, 64 * 1024 * 1024).unwrap());
+
+    // Seq 1: 5 tokens (1 full block + 1 tail block -> uses all 2 RAM blocks)
+    let seq1: Vec<u32> = vec![10, 11, 12, 13, 14];
+    let hit1 = mgr
+        .allocate_sequence_with_disk_offload(1, &seq1, None, &mut pool, &cpu)
+        .unwrap();
+    assert_eq!(hit1, 0);
+    let blk1 = mgr.get_sequence(1).unwrap().block_table[0] as usize;
+    let sentinel = cpu
+        .from_host_bytes(
+            bytemuck::cast_slice(&vec![42.25f32; 2 * 4 * 8]),
+            Shape::from_dims(&[1, 2, 4, 8]),
+            DType::F32,
+        )
+        .unwrap();
+    let mut dst1 = pool.k_caches[0].slice_outer(blk1, blk1 + 1).unwrap();
+    cpu.copy_tensor(&sentinel, &mut dst1).unwrap();
+    mgr.free_sequence(1);
+
+    // Seq 2: 8 tokens -> 2 blocks, forcing eviction & disk spill of Seq 1's sealed block!
+    let seq2: Vec<u32> = vec![20, 21, 22, 23, 24, 25, 26, 27];
+    mgr.allocate_sequence_with_disk_offload(2, &seq2, None, &mut pool, &cpu)
+        .unwrap();
+    assert!(mgr.disk_stats().spills >= 1, "expected >=1 disk spill");
+    mgr.free_sequence(2);
+
+    // Seq 3 reuses Seq 1's 4-token prefix -> must reload from NVMe disk & restore sentinel!
+    let seq3: Vec<u32> = vec![10, 11, 12, 13, 99];
+    let hit3 = mgr
+        .allocate_sequence_with_disk_offload(3, &seq3, None, &mut pool, &cpu)
+        .unwrap();
+    assert_eq!(hit3, 4);
+    assert!(mgr.disk_stats().hits >= 1, "expected >=1 disk hit");
+
+    let blk3 = mgr.get_sequence(3).unwrap().block_table[0] as usize;
+    let restored = pool.k_caches[0].slice_outer(blk3, blk3 + 1).unwrap();
+    let got: Vec<f32> = bytemuck::cast_slice(&cpu.copy_to_host(&restored).unwrap()).to_vec();
+    assert_eq!(got, vec![42.25f32; 2 * 4 * 8]);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

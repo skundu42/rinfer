@@ -8,7 +8,7 @@ use crate::moe::SparseMoE;
 use crate::traits::{ForwardBatch, TextModel};
 use rinfer_core::{
     read_f32_elem, write_f32_elem, Communicator, ComputeBackend, DType, Result, RinferError,
-    RopeConfig, Shape, Tensor,
+    RopeConfig, Shape, SingleDeviceComm, Tensor,
 };
 use rinfer_formats::{LoraTarget, WeightSource};
 use rinfer_kv::{KvBlockPool, KvLayerSpec};
@@ -190,6 +190,7 @@ pub struct DecoderTransformer {
     pub backend: Arc<dyn ComputeBackend>,
     pub tp_comm: Arc<dyn Communicator>,
     pub pp_comm: Arc<dyn Communicator>,
+    pub ep_comm: Arc<dyn Communicator>,
     pub start_layer: usize,
     pub end_layer: usize,
     pub local_q_heads: usize,
@@ -283,10 +284,30 @@ impl DecoderTransformer {
         tp_comm: Arc<dyn Communicator>,
         pp_comm: Arc<dyn Communicator>,
     ) -> Result<Self> {
+        Self::load_with_ep(
+            config,
+            source,
+            backend,
+            tp_comm,
+            pp_comm,
+            Arc::new(SingleDeviceComm),
+        )
+    }
+
+    pub fn load_with_ep(
+        config: ModelConfig,
+        source: &WeightSource,
+        backend: Arc<dyn ComputeBackend>,
+        tp_comm: Arc<dyn Communicator>,
+        pp_comm: Arc<dyn Communicator>,
+        ep_comm: Arc<dyn Communicator>,
+    ) -> Result<Self> {
         let tp_rank = tp_comm.rank();
         let tp_size = tp_comm.world_size();
         let pp_rank = pp_comm.rank();
         let pp_size = pp_comm.world_size();
+        let ep_rank = ep_comm.rank();
+        let ep_size = ep_comm.world_size();
 
         if config.num_attention_heads % tp_size != 0 {
             return Err(RinferError::ConfigError(format!(
@@ -582,7 +603,7 @@ impl DecoderTransformer {
 
             let channel_mixer = if config.is_moe_layer(l) && config.parallel_dense_and_moe {
                 let dense = load_dense()?;
-                let moe = SparseMoE::load(
+                let moe = SparseMoE::load_ep(
                     source,
                     &p,
                     config.hidden_size,
@@ -598,6 +619,8 @@ impl DecoderTransformer {
                     config.hidden_act,
                     tp_rank,
                     tp_size,
+                    ep_rank,
+                    ep_size,
                     backend.as_ref(),
                 )?;
                 ChannelMixer::ParallelDenseAndMoE {
@@ -608,7 +631,7 @@ impl DecoderTransformer {
                     post_ffn_norm_2: None,
                 }
             } else if config.is_moe_layer(l) {
-                ChannelMixer::SparseMoE(Box::new(SparseMoE::load(
+                ChannelMixer::SparseMoE(Box::new(SparseMoE::load_ep(
                     source,
                     &p,
                     config.hidden_size,
@@ -624,6 +647,8 @@ impl DecoderTransformer {
                     config.hidden_act,
                     tp_rank,
                     tp_size,
+                    ep_rank,
+                    ep_size,
                     backend.as_ref(),
                 )?))
             } else {
@@ -704,6 +729,7 @@ impl DecoderTransformer {
             backend,
             tp_comm,
             pp_comm,
+            ep_comm,
             start_layer,
             end_layer,
             local_q_heads,
@@ -720,7 +746,7 @@ impl DecoderTransformer {
         })
     }
 
-    /// Builds a deterministic synthetic transformer (or TP/PP shard) supporting ALL 2026
+    /// Builds a deterministic synthetic transformer (or TP/EP/PP shard) supporting ALL 2026
     /// layer types (`GatedDeltaNet`, `Mamba2`, `LightningLinearAttn`, `MLA`, `Gemma 4`, `Llama 4`, `GPT-OSS`, `SparseMoE`).
     pub fn from_synthetic(
         config: ModelConfig,
@@ -729,10 +755,30 @@ impl DecoderTransformer {
         pp_comm: Arc<dyn Communicator>,
         seed: u64,
     ) -> Result<Self> {
+        Self::from_synthetic_with_ep(
+            config,
+            backend,
+            tp_comm,
+            pp_comm,
+            Arc::new(SingleDeviceComm),
+            seed,
+        )
+    }
+
+    pub fn from_synthetic_with_ep(
+        config: ModelConfig,
+        backend: Arc<dyn ComputeBackend>,
+        tp_comm: Arc<dyn Communicator>,
+        pp_comm: Arc<dyn Communicator>,
+        ep_comm: Arc<dyn Communicator>,
+        seed: u64,
+    ) -> Result<Self> {
         let tp_rank = tp_comm.rank();
         let tp_size = tp_comm.world_size();
         let pp_rank = pp_comm.rank();
         let pp_size = pp_comm.world_size();
+        let ep_rank = ep_comm.rank();
+        let ep_size = ep_comm.world_size();
         let dt = config.compute_dtype;
 
         let layers_per_stage = config.num_hidden_layers.div_ceil(pp_size);
@@ -955,7 +1001,7 @@ impl DecoderTransformer {
 
             let channel_mixer = if config.is_moe_layer(l) && config.parallel_dense_and_moe {
                 let dense = mk_dense()?;
-                let moe = SparseMoE::from_synthetic(
+                let moe = SparseMoE::from_synthetic_ep(
                     h,
                     config.moe_intermediate_size.unwrap_or(inter_full),
                     config.shared_expert_intermediate_size,
@@ -969,6 +1015,8 @@ impl DecoderTransformer {
                     config.hidden_act,
                     tp_rank,
                     tp_size,
+                    ep_rank,
+                    ep_size,
                     backend.as_ref(),
                     dt,
                     ls + 50,
@@ -981,7 +1029,7 @@ impl DecoderTransformer {
                     post_ffn_norm_2: Some(make_synth_ones(backend.as_ref(), h, dt)?),
                 }
             } else if config.is_moe_layer(l) {
-                ChannelMixer::SparseMoE(Box::new(SparseMoE::from_synthetic(
+                ChannelMixer::SparseMoE(Box::new(SparseMoE::from_synthetic_ep(
                     h,
                     config.moe_intermediate_size.unwrap_or(inter_full),
                     config.shared_expert_intermediate_size,
@@ -995,6 +1043,8 @@ impl DecoderTransformer {
                     config.hidden_act,
                     tp_rank,
                     tp_size,
+                    ep_rank,
+                    ep_size,
                     backend.as_ref(),
                     dt,
                     ls + 50,
@@ -1032,6 +1082,7 @@ impl DecoderTransformer {
             backend,
             tp_comm,
             pp_comm,
+            ep_comm,
             start_layer,
             end_layer,
             local_q_heads,
@@ -1842,7 +1893,13 @@ impl DecoderTransformer {
                     )?;
                 }
                 ChannelMixer::SparseMoE(moe) => {
-                    moe.forward(b, self.tp_comm.as_ref(), &norm_buf, &mut proj_out)?;
+                    moe.forward_with_ep(
+                        b,
+                        self.tp_comm.as_ref(),
+                        self.ep_comm.as_ref(),
+                        &norm_buf,
+                        &mut proj_out,
+                    )?;
                 }
                 ChannelMixer::ParallelDenseAndMoE {
                     dense,
@@ -1876,7 +1933,13 @@ impl DecoderTransformer {
                     if let Some(pfn) = pre_ffn_norm {
                         b.rmsnorm(&norm_buf, pfn, self.config.rms_norm_eps, self.config.rms_norm_offset, &mut moe_in)?;
                     }
-                    moe.forward(b, self.tp_comm.as_ref(), &moe_in, &mut moe_out)?;
+                    moe.forward_with_ep(
+                        b,
+                        self.tp_comm.as_ref(),
+                        self.ep_comm.as_ref(),
+                        &moe_in,
+                        &mut moe_out,
+                    )?;
                     if let Some(pn2) = post_ffn_norm_2 {
                         let tmp = moe_out.clone();
                         b.rmsnorm(&tmp, pn2, self.config.rms_norm_eps, self.config.rms_norm_offset, &mut moe_out)?;

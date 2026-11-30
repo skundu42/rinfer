@@ -212,6 +212,33 @@ mod nccl_impl {
             res.map_err(|e| RinferError::CommError(format!("NCCL recv: {e:?}")))?;
             Ok(())
         }
+
+        fn all_to_all(
+            &self,
+            backend: &dyn ComputeBackend,
+            send_buf: &Tensor,
+            recv_buf: &mut Tensor,
+        ) -> Result<()> {
+            let w = self.world_size();
+            if w <= 1 {
+                return backend.copy_tensor(send_buf, recv_buf);
+            }
+            let send_bytes = send_buf.size_bytes();
+            if send_bytes == 0 {
+                return Ok(());
+            }
+            let gathered = self.all_gather(backend, send_buf, 0)?;
+            let raw = backend.copy_to_host(&gathered)?;
+            let chunk = send_bytes / w;
+            let mut out = vec![0u8; send_bytes];
+            for src in 0..w {
+                let s_off = src * send_bytes + self.rank() * chunk;
+                let d_off = src * chunk;
+                out[d_off..d_off + chunk].copy_from_slice(&raw[s_off..s_off + chunk]);
+            }
+            let tmp = backend.from_host_bytes(&out, recv_buf.shape, recv_buf.dtype)?;
+            backend.copy_tensor(&tmp, recv_buf)
+        }
     }
 }
 

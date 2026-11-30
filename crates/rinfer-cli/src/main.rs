@@ -2,9 +2,9 @@ use clap::{Parser, Subcommand};
 use rinfer_core::{DType, DeviceId, Result, RinferError};
 use rinfer_diffusion::{DiffusionEngine, SchedulerKind};
 use rinfer_engine::{
-    default_auto_device, make_backend, ChatMessage, EngineConfig, EngineHandle, EngineTask,
-    GenerateRequest, InferenceEngine, ParallelConfig, PromptInput, SamplingParams,
-    SpeculativeConfig,
+    default_auto_device, make_backend, ChatMessage, EngineConfig, EngineHandle, EngineRole,
+    EngineTask, GenerateRequest, InferenceEngine, ParallelConfig, PrefillKvServer, PromptInput,
+    SamplingParams, SpeculativeConfig,
 };
 use rinfer_formats::{resolve_model_path_with_download, ResolvedModel, WeightSource};
 use rinfer_kv::{KvBlockPool, KvLayerSpec};
@@ -12,7 +12,7 @@ use rinfer_models::{
     classify_model, supported_families, ArchitectureFamily, DiffusionPipeline, ImageGenRequest,
     ModelConfig, PoolingType,
 };
-use rinfer_server::serve_http_with_auth;
+use rinfer_server::serve_http_with_dp;
 use std::io::{self, BufRead, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -79,6 +79,18 @@ enum Command {
         download: bool,
         #[arg(long = "lora", value_name = "NAME=PATH")]
         lora: Vec<String>,
+        #[arg(long, default_value_t = 1)]
+        ep: usize,
+        #[arg(long, default_value_t = 0)]
+        node_rank: usize,
+        #[arg(long, default_value_t = 1)]
+        num_nodes: usize,
+        #[arg(long)]
+        master_addr: Option<String>,
+        #[arg(long)]
+        kv_offload_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = 8.0)]
+        kv_offload_max_gb: f64,
     },
     /// Start an OpenAI-compatible HTTP / SSE server
     Serve {
@@ -124,6 +136,26 @@ enum Command {
         lora: Vec<String>,
         #[arg(long, default_value = "auto")]
         task: String,
+        #[arg(long, default_value_t = 1)]
+        ep: usize,
+        #[arg(long, default_value_t = 1)]
+        dp: usize,
+        #[arg(long, default_value_t = 0)]
+        node_rank: usize,
+        #[arg(long, default_value_t = 1)]
+        num_nodes: usize,
+        #[arg(long)]
+        master_addr: Option<String>,
+        #[arg(long, default_value = "standalone")]
+        role: String,
+        #[arg(long)]
+        disagg_addr: Option<String>,
+        #[arg(long)]
+        prefill_peer: Option<String>,
+        #[arg(long)]
+        kv_offload_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = 8.0)]
+        kv_offload_max_gb: f64,
     },
     /// Benchmark TTFT, prefill/decode tok/s, and concurrency scaling
     Bench {
@@ -144,6 +176,10 @@ enum Command {
         pp: usize,
         #[arg(long)]
         devices: Option<String>,
+        #[arg(long, default_value_t = 1)]
+        ep: usize,
+        #[arg(long, default_value_t = 1)]
+        dp: usize,
         #[arg(long, default_value = "none")]
         speculative_method: String,
         #[arg(long)]
@@ -298,9 +334,13 @@ fn build_parallel(
     device: DeviceId,
     tp: usize,
     pp: usize,
+    ep: usize,
+    node_rank: usize,
+    num_nodes: usize,
+    master_addr: Option<String>,
     devices_csv: Option<&str>,
 ) -> Result<ParallelConfig> {
-    let world = tp * pp;
+    let world = tp * pp * ep.max(1);
     let devices = if let Some(csv) = devices_csv {
         csv.split(',')
             .map(|s| parse_device(s.trim()))
@@ -316,6 +356,10 @@ fn build_parallel(
     Ok(ParallelConfig {
         tp_size: tp,
         pp_size: pp,
+        ep_size: ep.max(1),
+        node_rank,
+        num_nodes: num_nodes.max(1),
+        master_addr,
         devices,
     })
 }
@@ -364,6 +408,12 @@ async fn real_main() -> Result<()> {
             num_speculative_tokens,
             download,
             lora,
+            ep,
+            node_rank,
+            num_nodes,
+            master_addr,
+            kv_offload_dir,
+            kv_offload_max_gb,
         } => {
             let dev = parse_device(&device)?;
             let kv_dt = parse_kv_dtype(&kv_dtype)?;
@@ -377,9 +427,20 @@ async fn real_main() -> Result<()> {
                 device: dev,
                 kv_dtype: kv_dt,
                 enable_prefix_cache: !no_prefix_cache,
-                parallel: build_parallel(dev, tp, pp, devices.as_deref())?,
+                parallel: build_parallel(
+                    dev,
+                    tp,
+                    pp,
+                    ep,
+                    node_rank,
+                    num_nodes,
+                    master_addr,
+                    devices.as_deref(),
+                )?,
                 speculative: spec,
                 auto_download: download,
+                kv_offload_dir,
+                kv_offload_max_gb,
                 ..Default::default()
             };
             let t0 = Instant::now();
@@ -580,72 +641,115 @@ async fn real_main() -> Result<()> {
             download,
             lora,
             task,
+            ep,
+            dp,
+            node_rank,
+            num_nodes,
+            master_addr,
+            role,
+            disagg_addr,
+            prefill_peer,
+            kv_offload_dir,
+            kv_offload_max_gb,
         } => {
             let dev = parse_device(&device)?;
             let kv_dt = parse_kv_dtype(&kv_dtype)?;
             let parsed_task = EngineTask::parse(&task)?;
+            let parsed_role = EngineRole::parse(&role)?;
             let spec = parse_speculative(
                 &speculative_method,
                 speculative_model,
                 num_speculative_tokens,
             )?;
-            let engine = if let Some(m) = model {
-                let eng_cfg = EngineConfig {
-                    model: m,
-                    device: dev,
-                    kv_dtype: kv_dt,
-                    max_num_seqs,
-                    max_num_batched_tokens: max_batched_tokens,
-                    gpu_memory_utilization: gpu_mem_util,
-                    max_kv_blocks: None,
-                    enable_prefix_cache: !no_prefix_cache,
-                    parallel: build_parallel(dev, tp, pp, devices.as_deref())?,
-                    speculative: spec,
-                    auto_download: download,
-                    task: parsed_task,
+            let dp_count = dp.max(1);
+            let mut engines = Vec::with_capacity(dp_count);
+            for dp_idx in 0..dp_count {
+                let dp_dev = if let Some(ref csv) = devices {
+                    let list: Vec<&str> = csv.split(',').map(|s| s.trim()).collect();
+                    parse_device(list.get(dp_idx).copied().unwrap_or(list[0]))?
+                } else {
+                    dev
                 };
-                let mut e = InferenceEngine::load(eng_cfg)?;
-                if let Some(d_spec) = diffusion_model {
-                    let backend = make_backend(dev)?;
+                let engine = if let Some(ref m) = model {
+                    let eng_cfg = EngineConfig {
+                        model: m.clone(),
+                        device: dp_dev,
+                        kv_dtype: kv_dt,
+                        max_num_seqs,
+                        max_num_batched_tokens: max_batched_tokens,
+                        gpu_memory_utilization: gpu_mem_util,
+                        max_kv_blocks: None,
+                        enable_prefix_cache: !no_prefix_cache,
+                        parallel: build_parallel(
+                            dp_dev,
+                            tp,
+                            pp,
+                            ep,
+                            node_rank,
+                            num_nodes,
+                            master_addr.clone(),
+                            devices.as_deref(),
+                        )?,
+                        speculative: spec.clone(),
+                        auto_download: download,
+                        task: parsed_task,
+                        kv_offload_dir: kv_offload_dir.clone(),
+                        kv_offload_max_gb,
+                        role: parsed_role,
+                        disagg_addr: disagg_addr.clone(),
+                        prefill_peer: prefill_peer.clone(),
+                    };
+                    let mut e = InferenceEngine::load(eng_cfg)?;
+                    if let Some(ref d_spec) = diffusion_model {
+                        let backend = make_backend(dp_dev)?;
+                        let diff = Arc::new(DiffusionEngine::from_model_spec(
+                            d_spec,
+                            backend,
+                            diffusion_offload,
+                            None,
+                        )?);
+                        e.handle.diffusion = Some(diff);
+                        e.handle.diffusion_model_name = Some(d_spec.clone());
+                    }
+                    e
+                } else {
+                    let d_spec = diffusion_model.clone().ok_or_else(|| {
+                        RinferError::InvalidArgument(
+                            "either <MODEL> or --diffusion-model must be supplied to `rinfer serve`".into(),
+                        )
+                    })?;
+                    let backend = make_backend(dp_dev)?;
                     let diff = Arc::new(DiffusionEngine::from_model_spec(
                         &d_spec,
                         backend,
                         diffusion_offload,
                         None,
                     )?);
-                    e.handle.diffusion = Some(diff);
-                    e.handle.diffusion_model_name = Some(d_spec);
+                    InferenceEngine::diffusion_only(d_spec, diff)
+                };
+                for spec_str in &lora {
+                    let (name, path) = spec_str.split_once('=').ok_or_else(|| {
+                        RinferError::InvalidArgument(format!(
+                            "invalid --lora '{spec_str}', expected NAME=PATH"
+                        ))
+                    })?;
+                    engine
+                        .handle
+                        .load_lora_adapter(name.to_string(), std::path::Path::new(path))?;
                 }
-                e
-            } else {
-                let d_spec = diffusion_model.ok_or_else(|| {
-                    RinferError::InvalidArgument(
-                        "either <MODEL> or --diffusion-model must be supplied to `rinfer serve`".into(),
-                    )
-                })?;
-                let backend = make_backend(dev)?;
-                let diff = Arc::new(DiffusionEngine::from_model_spec(
-                    &d_spec,
-                    backend,
-                    diffusion_offload,
-                    None,
-                )?);
-                InferenceEngine::diffusion_only(d_spec, diff)
-            };
-            for spec_str in &lora {
-                let (name, path) = spec_str.split_once('=').ok_or_else(|| {
-                    RinferError::InvalidArgument(format!(
-                        "invalid --lora '{spec_str}', expected NAME=PATH"
-                    ))
-                })?;
-                engine
-                    .handle
-                    .load_lora_adapter(name.to_string(), std::path::Path::new(path))?;
+                engines.push(engine);
             }
+            if parsed_role == EngineRole::Prefill {
+                if let Some(ref daddr) = disagg_addr {
+                    let srv = PrefillKvServer::spawn(daddr, engines[0].handle.clone())?;
+                    tracing::info!("disaggregated prefill KV server listening on {}", srv.addr);
+                }
+            }
+            let handles: Vec<EngineHandle> = engines.iter().map(|e| e.handle.clone()).collect();
             let addr: SocketAddr = format!("{host}:{port}")
                 .parse()
                 .map_err(|e| RinferError::InvalidArgument(format!("bad addr: {e}")))?;
-            serve_http_with_auth(engine.handle.clone(), addr, api_key).await
+            serve_http_with_dp(handles, addr, api_key).await
         }
         Command::Bench {
             model,
@@ -657,10 +761,13 @@ async fn real_main() -> Result<()> {
             tp,
             pp,
             devices,
+            ep,
+            dp,
             speculative_method,
             speculative_model,
             num_speculative_tokens,
         } => {
+            let _ = dp;
             let dev = parse_device(&device)?;
             let kv_dt = parse_kv_dtype(&kv_dtype)?;
             let spec = parse_speculative(
@@ -673,7 +780,7 @@ async fn real_main() -> Result<()> {
                 device: dev,
                 kv_dtype: kv_dt,
                 enable_prefix_cache: false,
-                parallel: build_parallel(dev, tp, pp, devices.as_deref())?,
+                parallel: build_parallel(dev, tp, pp, ep, 0, 1, None, devices.as_deref())?,
                 speculative: spec,
                 ..Default::default()
             };

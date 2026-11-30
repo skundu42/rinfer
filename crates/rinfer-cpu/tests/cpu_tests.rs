@@ -407,3 +407,56 @@ fn test_cpu_norm_rope_conv2d() {
     b.qk_norm_rope(&mut q, &mut k, None, None, &pos, &rope, 1e-6)
         .unwrap();
 }
+
+#[test]
+fn test_m6_tcp_communicator_collectives_and_all_to_all() {
+    use rinfer_core::{Communicator, TcpCommunicator};
+
+    let comms = TcpCommunicator::new_local_world(2).unwrap();
+    let handles: Vec<_> = comms
+        .into_iter()
+        .enumerate()
+        .map(|(r, comm)| {
+            std::thread::spawn(move || {
+                let b = CpuBackend::new();
+
+                // 1. AllReduce
+                let mut t = make_f32(&b, &[r as f32 + 1.0, (r as f32 + 1.0) * 10.0], &[1, 2]);
+                comm.all_reduce_sum(&b, &mut t).unwrap();
+                assert_eq!(read_f32(&b, &t), vec![3.0, 30.0]);
+
+                // 2. AllGather
+                let part = make_f32(&b, &[100.0 + r as f32], &[1, 1]);
+                let g = comm.all_gather(&b, &part, 1).unwrap();
+                assert_eq!(read_f32(&b, &g), vec![100.0, 101.0]);
+
+                // 3. Broadcast from rank 1
+                let mut bcast = make_f32(&b, &[if r == 1 { 77.0 } else { 0.0 }], &[1]);
+                comm.broadcast(&b, &mut bcast, 1).unwrap();
+                assert_eq!(read_f32(&b, &bcast), vec![77.0]);
+
+                // 4. Send/Recv
+                if r == 0 {
+                    let s = make_f32(&b, &[42.5, 99.5], &[2]);
+                    comm.send(&b, &s, 1).unwrap();
+                } else {
+                    let mut rv = b.alloc_zeros(Shape::from_dims(&[2]), DType::F32).unwrap();
+                    comm.recv(&b, &mut rv, 0).unwrap();
+                    assert_eq!(read_f32(&b, &rv), vec![42.5, 99.5]);
+                }
+
+                // 5. All-to-All: rank r sends [r*10+0, r*10+1] -> rank 0 gets [0, 10], rank 1 gets [1, 11]
+                let a2a_send = make_f32(&b, &[(r * 10) as f32, (r * 10 + 1) as f32], &[2]);
+                let mut a2a_recv = b.alloc_zeros(Shape::from_dims(&[2]), DType::F32).unwrap();
+                comm.all_to_all(&b, &a2a_send, &mut a2a_recv).unwrap();
+                assert_eq!(
+                    read_f32(&b, &a2a_recv),
+                    if r == 0 { vec![0.0, 10.0] } else { vec![1.0, 11.0] }
+                );
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+}

@@ -1,7 +1,8 @@
 use crate::config::{HiddenAct, RouterKind};
 use crate::linear::{load_linear, Linear, ParallelMode, WeightKind};
 use rinfer_core::{
-    read_f32_elem, write_f32_elem, Communicator, ComputeBackend, DType, Result, Shape, Tensor,
+    read_f32_elem, write_f32_elem, Communicator, ComputeBackend, DType, Result, Shape,
+    SingleDeviceComm, Tensor,
 };
 use rinfer_formats::WeightSource;
 
@@ -23,6 +24,18 @@ pub struct SparseMoE {
     pub swiglu_limit: Option<f32>,
     pub hidden_act: HiddenAct,
     pub tp_sharded: bool,
+    pub ep_rank: usize,
+    pub ep_size: usize,
+    pub num_global_experts: usize,
+}
+
+fn ep_expert_range(num_experts: usize, ep_rank: usize, ep_size: usize) -> (usize, usize) {
+    let es = ep_size.max(1);
+    let er = ep_rank.min(es - 1);
+    let chunk = num_experts.div_ceil(es);
+    let start = (er * chunk).min(num_experts);
+    let end = ((er + 1) * chunk).min(num_experts);
+    (start, end)
 }
 
 impl SparseMoE {
@@ -41,6 +54,49 @@ impl SparseMoE {
         hidden_act: HiddenAct,
         tp_rank: usize,
         tp_size: usize,
+        backend: &dyn ComputeBackend,
+        dt: DType,
+        seed: u64,
+    ) -> Result<Self> {
+        Self::from_synthetic_ep(
+            hidden_size,
+            moe_inter,
+            shared_inter,
+            num_experts,
+            top_k,
+            router_kind,
+            has_bias_corr,
+            norm_topk_prob,
+            routed_scaling_factor,
+            swiglu_limit,
+            hidden_act,
+            tp_rank,
+            tp_size,
+            0,
+            1,
+            backend,
+            dt,
+            seed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_synthetic_ep(
+        hidden_size: usize,
+        moe_inter: usize,
+        shared_inter: Option<usize>,
+        num_experts: usize,
+        top_k: usize,
+        router_kind: RouterKind,
+        has_bias_corr: bool,
+        norm_topk_prob: bool,
+        routed_scaling_factor: f32,
+        swiglu_limit: Option<f32>,
+        hidden_act: HiddenAct,
+        tp_rank: usize,
+        tp_size: usize,
+        ep_rank: usize,
+        ep_size: usize,
         backend: &dyn ComputeBackend,
         dt: DType,
         seed: u64,
@@ -101,8 +157,11 @@ impl SparseMoE {
             None
         };
 
-        let mut experts = Vec::with_capacity(num_experts);
-        for e in 0..num_experts {
+        let ep_size = ep_size.max(1);
+        let ep_rank = ep_rank.min(ep_size - 1);
+        let (ep_start, ep_end) = ep_expert_range(num_experts, ep_rank, ep_size);
+        let mut experts = Vec::with_capacity(ep_end - ep_start);
+        for e in ep_start..ep_end {
             let base = 100 + (e as u64) * 17;
             experts.push(ExpertMlp {
                 gate_proj: Linear::from_dense(make_col(moe_inter, hidden_size, base)?, None, ParallelMode::ColumnParallel)?,
@@ -111,16 +170,20 @@ impl SparseMoE {
             });
         }
 
-        let shared_expert = match shared_inter {
-            Some(si) if si > 0 => Some((
-                ExpertMlp {
-                    gate_proj: Linear::from_dense(make_col(si, hidden_size, 9001)?, None, ParallelMode::ColumnParallel)?,
-                    up_proj: Linear::from_dense(make_col(si, hidden_size, 9002)?, None, ParallelMode::ColumnParallel)?,
-                    down_proj: Linear::from_dense(make_row(hidden_size, si, 9003)?, None, ParallelMode::Replicated)?,
-                },
-                Some(Linear::from_dense(make_w(1, hidden_size, 9004)?, None, ParallelMode::Replicated)?),
-            )),
-            _ => None,
+        let shared_expert = if ep_rank == 0 {
+            match shared_inter {
+                Some(si) if si > 0 => Some((
+                    ExpertMlp {
+                        gate_proj: Linear::from_dense(make_col(si, hidden_size, 9001)?, None, ParallelMode::ColumnParallel)?,
+                        up_proj: Linear::from_dense(make_col(si, hidden_size, 9002)?, None, ParallelMode::ColumnParallel)?,
+                        down_proj: Linear::from_dense(make_row(hidden_size, si, 9003)?, None, ParallelMode::Replicated)?,
+                    },
+                    Some(Linear::from_dense(make_w(1, hidden_size, 9004)?, None, ParallelMode::Replicated)?),
+                )),
+                _ => None,
+            }
+        } else {
+            None
         };
 
         Ok(Self {
@@ -135,6 +198,9 @@ impl SparseMoE {
             swiglu_limit,
             hidden_act,
             tp_sharded: tp_size > 1,
+            ep_rank,
+            ep_size,
+            num_global_experts: num_experts,
         })
     }
 
@@ -155,6 +221,49 @@ impl SparseMoE {
         hidden_act: HiddenAct,
         tp_rank: usize,
         tp_size: usize,
+        backend: &dyn ComputeBackend,
+    ) -> Result<Self> {
+        Self::load_ep(
+            source,
+            layer_prefix,
+            hidden_size,
+            moe_inter,
+            shared_inter,
+            num_experts,
+            top_k,
+            router_kind,
+            has_bias_corr,
+            norm_topk_prob,
+            routed_scaling_factor,
+            swiglu_limit,
+            hidden_act,
+            tp_rank,
+            tp_size,
+            0,
+            1,
+            backend,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_ep(
+        source: &WeightSource,
+        layer_prefix: &str,
+        hidden_size: usize,
+        moe_inter: usize,
+        shared_inter: Option<usize>,
+        num_experts: usize,
+        top_k: usize,
+        router_kind: RouterKind,
+        has_bias_corr: bool,
+        norm_topk_prob: bool,
+        routed_scaling_factor: f32,
+        swiglu_limit: Option<f32>,
+        hidden_act: HiddenAct,
+        tp_rank: usize,
+        tp_size: usize,
+        ep_rank: usize,
+        ep_size: usize,
         backend: &dyn ComputeBackend,
     ) -> Result<Self> {
         let moe_p = format!("{layer_prefix}.mlp");
@@ -185,9 +294,12 @@ impl SparseMoE {
 
         // Load per-expert weights (or slice fused 3D packed tensors experts.gate_up_proj & experts.down_proj)
         let tp_size = tp_size.max(1);
+        let ep_size = ep_size.max(1);
+        let ep_rank = ep_rank.min(ep_size - 1);
+        let (ep_start, ep_end) = ep_expert_range(num_experts, ep_rank, ep_size);
         let packed_gu_key = format!("{moe_p}.experts.gate_up_proj");
         let packed_dn_key = format!("{moe_p}.experts.down_proj");
-        let mut experts = Vec::with_capacity(num_experts);
+        let mut experts = Vec::with_capacity(ep_end - ep_start);
         let load_down_sharded = |name: &str, full_cols: usize| -> Result<Linear> {
             if tp_size <= 1 {
                 load_linear(source, name, false, ParallelMode::Replicated, tp_rank, tp_size, backend)
@@ -212,7 +324,7 @@ impl SparseMoE {
             let r_off_bytes = tp_rank * shard_gu_bytes;
             let expert_dn_bytes = hidden_size * moe_inter * es;
             let c0 = tp_rank * inter_local;
-            for e in 0..num_experts {
+            for e in ep_start..ep_end {
                 let g_off = e * 2 * half_gu + r_off_bytes;
                 let u_off = e * 2 * half_gu + half_gu + r_off_bytes;
                 let g_w = backend.from_host_bytes(
@@ -243,7 +355,7 @@ impl SparseMoE {
                 });
             }
         } else {
-            for e in 0..num_experts {
+            for e in ep_start..ep_end {
                 let ep = format!("{moe_p}.experts.{e}");
                 let (g_name, u_name, d_name) = if source.contains(&format!("{ep}.w1.weight")) {
                     (format!("{ep}.w1"), format!("{ep}.w3"), format!("{ep}.w2"))
@@ -262,7 +374,8 @@ impl SparseMoE {
             }
         }
 
-        let shared_expert = if shared_inter.is_some_and(|s| s > 0)
+        let shared_expert = if ep_rank == 0
+            && shared_inter.is_some_and(|s| s > 0)
             && source.contains(&format!("{moe_p}.shared_expert.gate_proj.weight"))
         {
             let sp = format!("{moe_p}.shared_expert");
@@ -303,6 +416,9 @@ impl SparseMoE {
             swiglu_limit,
             hidden_act,
             tp_sharded: tp_size > 1,
+            ep_rank,
+            ep_size,
+            num_global_experts: num_experts,
         })
     }
 
@@ -363,13 +479,26 @@ impl SparseMoE {
         x: &Tensor,
         out: &mut Tensor,
     ) -> Result<()> {
+        let s = SingleDeviceComm;
+        self.forward_with_ep(b, comm, &s, x, out)
+    }
+
+    pub fn forward_with_ep(
+        &self,
+        b: &dyn ComputeBackend,
+        comm: &dyn Communicator,
+        ep_comm: &dyn Communicator,
+        x: &Tensor,
+        out: &mut Tensor,
+    ) -> Result<()> {
         let t = x.shape.dim(0)?;
         let h = x.shape.dim(1)?;
         let dt = x.dtype;
-        let ne = self.experts.len();
+        let ne = self.num_global_experts;
         if t == 0 || ne == 0 {
             return Ok(());
         }
+        let (ep_start, ep_end) = ep_expert_range(ne, self.ep_rank, self.ep_size);
 
         // Clamped SwiGLU (GPT-OSS) uses host clamping if present; standard MoE runs 100% on device.
         let use_host_fallback = self.swiglu_limit.is_some();
@@ -423,15 +552,17 @@ impl SparseMoE {
 
         if use_host_fallback {
             let mut acc = vec![0.0f32; t * h];
-            for (e, assign) in expert_assign.iter().enumerate() {
+            for e in ep_start..ep_end {
+                let assign = &expert_assign[e];
                 if assign.is_empty() {
                     continue;
                 }
+                let local_e = e - ep_start;
                 let idx_u32: Vec<u32> = assign.iter().map(|&(ti, _)| ti as u32).collect();
                 let idx_t = b.from_host_bytes(bytemuck::cast_slice(&idx_u32), Shape::new(&[assign.len()])?, DType::U32)?;
                 let mut sub_x = b.alloc(Shape::new(&[assign.len(), h])?, dt)?;
                 b.select_rows(x, &idx_t, &mut sub_x)?;
-                let sub_out = self.run_expert_mlp(&self.experts[e], b, comm, &sub_x)?;
+                let sub_out = self.run_expert_mlp(&self.experts[local_e], b, comm, &sub_x)?;
                 let sub_b = b.copy_to_host(&sub_out)?;
                 for (row_i, &(ti, w)) in assign.iter().enumerate() {
                     for hi in 0..h {
@@ -468,15 +599,20 @@ impl SparseMoE {
             if self.tp_sharded && comm.world_size() > 1 {
                 comm.all_reduce_sum(b, out)?;
             }
+            if self.ep_size > 1 && ep_comm.world_size() > 1 {
+                ep_comm.all_reduce_sum(b, out)?;
+            }
             return Ok(());
         }
 
-        // On-device scatter_add_weighted accumulation across all active experts (zero per-expert host copies)
+        // On-device scatter_add_weighted accumulation across local EP experts (zero per-expert host copies)
         b.zero_fill(out)?;
-        for (e, assign) in expert_assign.iter().enumerate() {
+        for e in ep_start..ep_end {
+            let assign = &expert_assign[e];
             if assign.is_empty() {
                 continue;
             }
+            let local_e = e - ep_start;
             let idx_u32: Vec<u32> = assign.iter().map(|&(ti, _)| ti as u32).collect();
             let w_f32: Vec<f32> = assign.iter().map(|&(_, w)| w).collect();
             let idx_t = b.from_host_bytes(
@@ -491,7 +627,7 @@ impl SparseMoE {
             )?;
             let mut sub_x = b.alloc(Shape::new(&[assign.len(), h])?, dt)?;
             b.select_rows(x, &idx_t, &mut sub_x)?;
-            let sub_out = self.run_expert_mlp(&self.experts[e], b, comm, &sub_x)?;
+            let sub_out = self.run_expert_mlp(&self.experts[local_e], b, comm, &sub_x)?;
             b.scatter_add_weighted(&sub_out, &idx_t, &w_t, out)?;
         }
 
@@ -523,6 +659,9 @@ impl SparseMoE {
 
         if self.tp_sharded && comm.world_size() > 1 {
             comm.all_reduce_sum(b, out)?;
+        }
+        if self.ep_size > 1 && ep_comm.world_size() > 1 {
+            ep_comm.all_reduce_sum(b, out)?;
         }
         Ok(())
     }

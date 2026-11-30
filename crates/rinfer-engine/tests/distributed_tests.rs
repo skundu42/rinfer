@@ -490,3 +490,188 @@ fn test_cuda_nccl_tp2_and_pp2_multi_gpu_parity() {
         .fold(0.0f32, f32::max);
     assert!(max_pp < 5e-2, "NCCL PP=2 micro-batch parity failed: max_pp={max_pp}");
 }
+
+#[test]
+fn test_m6_expert_parallelism_ep2_vs_ep1_parity() {
+    use rinfer_core::DeviceId;
+    use rinfer_engine::ParallelConfig;
+
+    let cfg = ModelConfig {
+        model_type: "qwen3_moe".into(),
+        num_hidden_layers: 2,
+        hidden_size: 32,
+        intermediate_size: 64,
+        num_attention_heads: 4,
+        num_key_value_heads: 2,
+        head_dim: 16,
+        num_experts: 4,
+        num_experts_per_tok: 2,
+        moe_intermediate_size: Some(32),
+        shared_expert_intermediate_size: Some(32),
+        compute_dtype: DType::F32,
+        ..base_cfg()
+    };
+
+    let par1 = ParallelConfig {
+        tp_size: 1,
+        pp_size: 1,
+        ep_size: 1,
+        devices: vec![DeviceId::Cpu],
+        ..Default::default()
+    };
+    let par2 = ParallelConfig {
+        tp_size: 1,
+        pp_size: 1,
+        ep_size: 2,
+        devices: vec![DeviceId::Cpu, DeviceId::Cpu],
+        ..Default::default()
+    };
+
+    let mut exec_ep1 = MultiDeviceExecutor::from_synthetic_with_ep(cfg.clone(), &par1, DType::F32, 8, 777).unwrap();
+    let mut exec_ep2 = MultiDeviceExecutor::from_synthetic_with_ep(cfg, &par2, DType::F32, 8, 777).unwrap();
+
+    let batch = ForwardBatch {
+        total_tokens: 4,
+        input_ids: vec![2, 9, 17, 25],
+        positions: vec![0, 1, 2, 3],
+        slot_mapping: vec![0, 1, 2, 3],
+        num_prefill_tokens: 4,
+        prefill_seq_ids: vec![1],
+        prefill_query_start_loc: vec![0, 4],
+        prefill_seq_lens: vec![4],
+        prefill_block_tables: vec![0],
+        prefill_max_blocks: 1,
+        last_token_indices: vec![3],
+        ..Default::default()
+    };
+    let l1 = exec_ep1.forward_batch(&batch).unwrap();
+    let l2 = exec_ep2.forward_batch(&batch).unwrap();
+    let max_d = l1.iter().zip(&l2).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(max_d < 1e-4, "EP=2 vs EP=1 logit diff={max_d}");
+}
+
+fn make_synth_engine_for_dist(name: &str, seed: u64) -> rinfer_engine::InferenceEngine {
+    use rinfer_engine::{EngineConfig, InferenceEngine, RinferTokenizer};
+    use tokenizers::Tokenizer;
+
+    let mut vocab = serde_json::Map::new();
+    for i in 0..64usize {
+        let tok_name = match i {
+            0 => "<unk>".to_string(),
+            1 => "<s>".to_string(),
+            2 => "</s>".to_string(),
+            k => format!("w{k}"),
+        };
+        vocab.insert(tok_name, serde_json::json!(i));
+    }
+    let tok_json = serde_json::json!({
+        "version": "1.0",
+        "model": { "type": "WordLevel", "vocab": vocab, "unk_token": "<unk>" },
+        "pre_tokenizer": { "type": "Whitespace" }
+    });
+    let rtok = Arc::new(RinferTokenizer::from_hf_tokenizer(
+        Tokenizer::from_bytes(tok_json.to_string().as_bytes()).unwrap(),
+        None,
+    ));
+
+    let mut cfg = base_cfg();
+    cfg.num_hidden_layers = 2;
+    cfg.eos_token_ids = vec![2];
+    let cpu = Arc::new(CpuBackend::new());
+    let comm = Arc::new(SingleDeviceComm);
+    let m = DecoderTransformer::from_synthetic(cfg, cpu.clone(), comm.clone(), comm, seed).unwrap();
+    let kv = KvBlockPool::allocate(&*cpu, 2, 16, 2, 16, 16, DType::F32).unwrap();
+    InferenceEngine::start_with_executor(
+        name.into(),
+        Box::new(SingleDeviceExecutor::from_parts(m, cpu, kv)),
+        rtok,
+        EngineConfig {
+            enable_prefix_cache: false,
+            ..Default::default()
+        },
+        None,
+        None,
+    )
+    .unwrap()
+}
+
+#[test]
+fn test_m6_dp_router_prefix_affinity_and_load_balance() {
+    use rinfer_engine::DataParallelRouter;
+    use std::sync::atomic::Ordering;
+
+    let e0 = make_synth_engine_for_dist("dp-0", 11);
+    let e1 = make_synth_engine_for_dist("dp-1", 22);
+    let router = DataParallelRouter::new(vec![e0.handle.clone(), e1.handle.clone()]);
+
+    let first_pick = router.route_for_prefix("System: you are helpful").model_name.clone();
+    let second_pick = router.route_for_prefix("System: you are helpful").model_name.clone();
+    assert_eq!(first_pick, second_pick, "same prefix must stick to same DP replica");
+
+    // Simulate overload on preferred replica -> router must spill to the idle replica
+    let busy = if first_pick == "dp-0" { &e0.handle } else { &e1.handle };
+    let idle_name = if first_pick == "dp-0" { "dp-1" } else { "dp-0" };
+    busy.metrics.requests_active.store(10, Ordering::Relaxed);
+    let spilled = router.route_for_prefix("System: you are helpful").model_name.clone();
+    assert_eq!(spilled, idle_name, "overloaded replica must spill to least-loaded peer");
+}
+
+#[tokio::test]
+async fn test_m6_disaggregated_prefill_decode_tcp_exact_parity() {
+    use rinfer_engine::{DecodeKvClient, GenerateRequest, PrefillKvServer, PromptInput};
+
+    let standalone = make_synth_engine_for_dist("standalone", 888);
+    let prefill = make_synth_engine_for_dist("prefill", 888);
+    let decode = make_synth_engine_for_dist("decode", 888);
+
+    let prompt = vec![1u32, 5, 9, 13, 17, 21];
+    let sampling = SamplingParams {
+        temperature: 0.0,
+        max_tokens: 6,
+        ..Default::default()
+    };
+
+    // Standalone reference
+    let mut rx_ref = standalone
+        .handle
+        .submit(GenerateRequest {
+            prompt: PromptInput::Tokens(prompt.clone()),
+            sampling: sampling.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut ref_toks = Vec::new();
+    while let Some(d) = rx_ref.recv().await {
+        if let Some(tid) = d.token_id {
+            ref_toks.push(tid);
+        }
+        if d.finish_reason.is_some() {
+            break;
+        }
+    }
+
+    // Disaggregated Prefill -> TCP KV Transfer -> Decode
+    let srv = PrefillKvServer::spawn("127.0.0.1:0", prefill.handle.clone()).unwrap();
+    let mut rx_disagg = DecodeKvClient::decode_remote_prompt(
+        &srv.addr.to_string(),
+        &decode.handle,
+        &prompt,
+        sampling,
+    )
+    .unwrap();
+    let mut disagg_toks = Vec::new();
+    while let Some(d) = rx_disagg.recv().await {
+        if let Some(tid) = d.token_id {
+            disagg_toks.push(tid);
+        }
+        if d.finish_reason.is_some() {
+            break;
+        }
+    }
+
+    assert_eq!(ref_toks.len(), 6);
+    assert_eq!(
+        disagg_toks, ref_toks,
+        "Disaggregated P->D tokens {disagg_toks:?} diverged from standalone {ref_toks:?}"
+    );
+}

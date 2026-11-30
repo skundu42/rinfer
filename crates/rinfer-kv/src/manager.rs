@@ -1,4 +1,5 @@
 use crate::block_pool::KvBlockPool;
+use crate::offload::{DiskKvOffloader, DiskOffloadStats};
 use crate::prefix_cache::{hash_kv_block, BlockHash, PhysicalBlockAllocator};
 use rinfer_core::{ComputeBackend, Result, RinferError};
 use std::collections::HashMap;
@@ -53,6 +54,7 @@ pub struct KvCacheManager {
     allocator: PhysicalBlockAllocator,
     sequences: HashMap<u64, SequenceKvState>,
     swapped: HashMap<u64, SwappedSequence>,
+    disk_offloader: Option<DiskKvOffloader>,
 }
 
 impl KvCacheManager {
@@ -63,7 +65,39 @@ impl KvCacheManager {
             allocator: PhysicalBlockAllocator::new(num_blocks),
             sequences: HashMap::new(),
             swapped: HashMap::new(),
+            disk_offloader: None,
         }
+    }
+
+    pub fn set_disk_offloader(&mut self, offloader: DiskKvOffloader) {
+        self.disk_offloader = Some(offloader);
+    }
+
+    pub fn disk_stats(&self) -> DiskOffloadStats {
+        self.disk_offloader
+            .as_ref()
+            .map_or_else(DiskOffloadStats::default, |d| d.stats)
+    }
+
+    pub fn seq_state(&self, seq_id: u64) -> Option<&SequenceKvState> {
+        self.sequences.get(&seq_id)
+    }
+
+    fn alloc_block_with_spill(
+        &mut self,
+        pool: &mut KvBlockPool,
+        backend: &dyn ComputeBackend,
+    ) -> Option<u32> {
+        if let Some((evict_blk, hash)) = self.allocator.peek_eviction_candidate() {
+            if let Some(ref mut disk) = self.disk_offloader {
+                if !disk.contains(hash) {
+                    if let Ok(bytes) = pool.extract_blocks(backend, &[evict_blk]) {
+                        let _ = disk.store(hash, &bytes);
+                    }
+                }
+            }
+        }
+        self.allocator.alloc_block()
     }
 
     pub fn stats(&self) -> KvStats {
@@ -97,12 +131,33 @@ impl KvCacheManager {
 
     /// Admits a sequence for `tokens`, matching full `block_size` chunks against APC
     /// and allocating fresh blocks for remaining tokens.
-    /// Returns `(cached_prefix_len, slot_mapping_for_uncached_tokens)`.
     pub fn allocate_sequence(
         &mut self,
         seq_id: u64,
         tokens: &[u32],
         mm_hashes: Option<&[Option<u128>]>,
+    ) -> Result<usize> {
+        self.allocate_sequence_inner(seq_id, tokens, mm_hashes, None)
+    }
+
+    /// Admits a sequence with L2 NVMe/disk KV spill & reload integrated into eviction/APC reuse.
+    pub fn allocate_sequence_with_disk_offload(
+        &mut self,
+        seq_id: u64,
+        tokens: &[u32],
+        mm_hashes: Option<&[Option<u128>]>,
+        kv_pool: &mut KvBlockPool,
+        backend: &dyn ComputeBackend,
+    ) -> Result<usize> {
+        self.allocate_sequence_inner(seq_id, tokens, mm_hashes, Some((kv_pool, backend)))
+    }
+
+    fn allocate_sequence_inner(
+        &mut self,
+        seq_id: u64,
+        tokens: &[u32],
+        mm_hashes: Option<&[Option<u128>]>,
+        mut offload: Option<(&mut KvBlockPool, &dyn ComputeBackend)>,
     ) -> Result<usize> {
         if self.sequences.contains_key(&seq_id) {
             return Err(RinferError::InvalidArgument(format!(
@@ -130,10 +185,36 @@ impl KvCacheManager {
                     parent_hash = Some(h);
                     continue;
                 }
+                if let (Some((ref mut pool, backend)), Some(ref mut disk)) =
+                    (&mut offload, self.disk_offloader.as_mut())
+                {
+                    if let Ok(Some(layer_bytes)) = disk.load(h) {
+                        if let Some(ev_cand) = self.allocator.peek_eviction_candidate() {
+                            if ev_cand.1 != h && !disk.contains(ev_cand.1) {
+                                if let Ok(ev_bytes) = pool.extract_blocks(*backend, &[ev_cand.0]) {
+                                    let _ = disk.store(ev_cand.1, &ev_bytes);
+                                }
+                            }
+                        }
+                        if let Some(reloaded_blk) = self.allocator.alloc_block() {
+                            if pool.restore_blocks(*backend, &[reloaded_blk], &layer_bytes).is_ok() {
+                                self.allocator.seal_block(reloaded_blk, h);
+                                block_table.push(reloaded_blk);
+                                cached_prefix_blocks += 1;
+                                parent_hash = Some(h);
+                                continue;
+                            }
+                            self.allocator.free_block(reloaded_blk);
+                        }
+                    }
+                }
             }
             prefix_matched = false;
-            let Some(new_blk) = self.allocator.alloc_block() else {
-                // Roll back blocks pinned/allocated so far
+            let new_blk = match &mut offload {
+                Some((ref mut pool, backend)) => self.alloc_block_with_spill(pool, *backend),
+                None => self.allocator.alloc_block(),
+            };
+            let Some(new_blk) = new_blk else {
                 for blk in block_table {
                     self.allocator.free_block(blk);
                 }
@@ -150,7 +231,11 @@ impl KvCacheManager {
 
         // Handle trailing partial block (if any)
         if tokens.len() % self.block_size != 0 {
-            let Some(new_blk) = self.allocator.alloc_block() else {
+            let new_blk = match &mut offload {
+                Some((ref mut pool, backend)) => self.alloc_block_with_spill(pool, *backend),
+                None => self.allocator.alloc_block(),
+            };
+            let Some(new_blk) = new_blk else {
                 for blk in block_table {
                     self.allocator.free_block(blk);
                 }
@@ -177,6 +262,42 @@ impl KvCacheManager {
             },
         );
         Ok(cached_prefix_len)
+    }
+
+    /// Reserves blocks for a sequence whose KV state is imported externally (e.g. Disaggregated Decode).
+    pub fn allocate_precomputed_sequence(
+        &mut self,
+        seq_id: u64,
+        num_tokens: usize,
+    ) -> Result<Vec<u32>> {
+        if self.sequences.contains_key(&seq_id) {
+            return Err(RinferError::InvalidArgument(format!(
+                "seq_id {seq_id} already exists"
+            )));
+        }
+        let needed = num_tokens.div_ceil(self.block_size).max(1);
+        let mut block_table = Vec::with_capacity(needed);
+        for _ in 0..needed {
+            let Some(blk) = self.allocator.alloc_block() else {
+                for b in block_table {
+                    self.allocator.free_block(b);
+                }
+                return Err(RinferError::OutOfMemory(
+                    "out of KV blocks importing precomputed sequence".into(),
+                ));
+            };
+            block_table.push(blk);
+        }
+        self.sequences.insert(
+            seq_id,
+            SequenceKvState {
+                block_table: block_table.clone(),
+                context_len: num_tokens,
+                cached_prefix_len: num_tokens,
+                last_full_hash: None,
+            },
+        );
+        Ok(block_table)
     }
 
     /// Returns the physical KV slot (`block_id * block_size + offset`) for logical `token_pos`.

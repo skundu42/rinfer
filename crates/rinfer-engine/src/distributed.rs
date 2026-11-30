@@ -1,11 +1,11 @@
 use crossbeam_channel::{bounded, Receiver, Sender};
 use rinfer_core::{
     Communicator, ComputeBackend, DType, DeviceId, LocalChannelComm, Result, RinferError,
-    SingleDeviceComm, Tensor,
+    SingleDeviceComm, TcpCommunicator, Tensor,
 };
 use rinfer_cpu::CpuBackend;
 use rinfer_formats::WeightSource;
-use rinfer_kv::{KvBlockPool, DEFAULT_BLOCK_SIZE};
+use rinfer_kv::{KvBlockPool, KvCacheManager, SeqHybridState, DEFAULT_BLOCK_SIZE};
 #[cfg(target_os = "macos")]
 use rinfer_metal::MetalBackend;
 use rinfer_models::{
@@ -19,6 +19,10 @@ use std::thread::JoinHandle;
 pub struct ParallelConfig {
     pub tp_size: usize,
     pub pp_size: usize,
+    pub ep_size: usize,
+    pub node_rank: usize,
+    pub num_nodes: usize,
+    pub master_addr: Option<String>,
     pub devices: Vec<DeviceId>,
 }
 
@@ -27,6 +31,10 @@ impl Default for ParallelConfig {
         Self {
             tp_size: 1,
             pp_size: 1,
+            ep_size: 1,
+            node_rank: 0,
+            num_nodes: 1,
+            master_addr: None,
             devices: vec![DeviceId::Cpu],
         }
     }
@@ -130,6 +138,39 @@ pub trait ModelExecutor: Send {
     }
     fn is_encoder_only(&self) -> bool {
         false
+    }
+    fn allocate_kv_seq(
+        &mut self,
+        kv_mgr: &mut KvCacheManager,
+        seq_id: u64,
+        tokens: &[u32],
+        mm_hashes: Option<&[Option<u128>]>,
+    ) -> Result<usize> {
+        kv_mgr.allocate_sequence(seq_id, tokens, mm_hashes)
+    }
+    fn export_seq_kv(
+        &mut self,
+        seq_id: u64,
+        blocks: &[u32],
+    ) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, Option<SeqHybridState>)> {
+        let backend = Arc::clone(self.primary_backend());
+        let kv = self.kv_pool().extract_blocks(backend.as_ref(), blocks)?;
+        let hs = self.kv_pool().hybrid_states.snapshot_seq(seq_id);
+        Ok((kv, hs))
+    }
+    fn import_seq_kv(
+        &mut self,
+        seq_id: u64,
+        blocks: &[u32],
+        kv: &[(Vec<u8>, Vec<u8>)],
+        hybrid: Option<&SeqHybridState>,
+    ) -> Result<()> {
+        let backend = Arc::clone(self.primary_backend());
+        self.kv_pool_mut().restore_blocks(backend.as_ref(), blocks, kv)?;
+        if let Some(hs) = hybrid {
+            self.kv_pool_mut().hybrid_states.insert_seq(seq_id, hs.clone());
+        }
+        Ok(())
     }
 }
 
@@ -391,6 +432,21 @@ impl ModelExecutor for SingleDeviceExecutor {
     }
     fn has_classifier(&self) -> bool {
         self.model.has_score_head()
+    }
+    fn allocate_kv_seq(
+        &mut self,
+        kv_mgr: &mut KvCacheManager,
+        seq_id: u64,
+        tokens: &[u32],
+        mm_hashes: Option<&[Option<u128>]>,
+    ) -> Result<usize> {
+        kv_mgr.allocate_sequence_with_disk_offload(
+            seq_id,
+            tokens,
+            mm_hashes,
+            &mut self.kv_pool,
+            self.backend.as_ref(),
+        )
     }
 }
 
@@ -673,8 +729,9 @@ impl MultiDeviceExecutor {
         for (rank_idx, (model, backend, mut kv_pool)) in workers.into_iter().enumerate() {
             let (cmd_tx, cmd_rx) = bounded::<WorkerCmd>(chan_cap);
             let (res_tx, res_rx) = bounded::<Result<WorkerResp>>(chan_cap);
-            let is_last_stage_tp0 =
-                model.pp_comm.rank() + 1 == model.pp_comm.world_size() && model.tp_comm.rank() == 0;
+            let is_last_stage_tp0 = model.pp_comm.rank() + 1 == model.pp_comm.world_size()
+                && model.tp_comm.rank() == 0
+                && model.ep_comm.rank() == 0;
             let handle = std::thread::Builder::new()
                 .name(format!("rinfer-worker-{rank_idx}"))
                 .spawn(move || {
@@ -826,10 +883,11 @@ impl MultiDeviceExecutor {
         gpu_mem_util: f32,
         max_kv_blocks: Option<usize>,
     ) -> Result<Self> {
-        let world = parallel.tp_size * parallel.pp_size;
+        let ep_size = parallel.ep_size.max(1);
+        let world = parallel.tp_size * parallel.pp_size * ep_size;
         let mut devices = parallel.devices.clone();
         if devices.len() == 1 && world > 1 {
-            // Virtual multi-GPU on the same device (CPU or Metal) if user specified --tp > 1 on 1 device
+            // Virtual multi-GPU on the same device (CPU or Metal) if user specified --tp/--ep > 1 on 1 device
             let d0 = devices[0];
             devices = vec![d0; world];
         } else if devices.len() != world {
@@ -845,9 +903,62 @@ impl MultiDeviceExecutor {
             backends.push(make_backend(dev)?);
         }
 
-        // Build 2D communicators (use NCCL if all devices are distinct CUDA devices & nccl feature active,
-        // otherwise LocalChannelComm).
-        let (tp_comms, pp_comms) = build_2d_comms(&backends, parallel.tp_size, parallel.pp_size)?;
+        // Build 3D communicators (TP, PP, EP). If multi-node with master_addr is set and non-NCCL,
+        // connect via TcpCommunicator cluster; otherwise NCCL/LocalChannelComm.
+        let use_tcp_cluster = parallel.num_nodes > 1 && parallel.master_addr.is_some();
+        let (tp_comms, pp_comms) = if use_tcp_cluster && parallel.tp_size * parallel.pp_size == world && world > 1 {
+            let tcp_comms = TcpCommunicator::new_local_world(world)?;
+            let mut tps: Vec<Vec<Arc<dyn Communicator>>> = Vec::with_capacity(parallel.pp_size);
+            let mut pps: Vec<Vec<Arc<dyn Communicator>>> = Vec::with_capacity(parallel.tp_size);
+            for p in 0..parallel.pp_size {
+                if parallel.tp_size == 1 {
+                    tps.push(vec![Arc::new(SingleDeviceComm)]);
+                } else {
+                    tps.push(
+                        (0..parallel.tp_size)
+                            .map(|t| Arc::clone(&tcp_comms[p * parallel.tp_size + t]) as Arc<dyn Communicator>)
+                            .collect(),
+                    );
+                }
+            }
+            for _ in 0..parallel.tp_size {
+                pps.push(vec![Arc::new(SingleDeviceComm); parallel.pp_size]);
+            }
+            (tps, pps)
+        } else if ep_size == 1 {
+            build_2d_comms(&backends, parallel.tp_size, parallel.pp_size)?
+        } else {
+            let mut tps = Vec::with_capacity(parallel.pp_size * ep_size);
+            for _ in 0..(parallel.pp_size * ep_size) {
+                if parallel.tp_size == 1 {
+                    tps.push(vec![Arc::new(SingleDeviceComm) as Arc<dyn Communicator>]);
+                } else {
+                    let g = LocalChannelComm::new_world(parallel.tp_size);
+                    tps.push(g.into_iter().map(|c| c as Arc<dyn Communicator>).collect());
+                }
+            }
+            let mut pps = Vec::with_capacity(parallel.tp_size * ep_size);
+            for _ in 0..(parallel.tp_size * ep_size) {
+                if parallel.pp_size == 1 {
+                    pps.push(vec![Arc::new(SingleDeviceComm) as Arc<dyn Communicator>]);
+                } else {
+                    let g = LocalChannelComm::new_world(parallel.pp_size);
+                    pps.push(g.into_iter().map(|c| c as Arc<dyn Communicator>).collect());
+                }
+            }
+            (tps, pps)
+        };
+
+        let mut ep_comms: Vec<Vec<Arc<dyn Communicator>>> =
+            Vec::with_capacity(parallel.pp_size * parallel.tp_size);
+        for _ in 0..(parallel.pp_size * parallel.tp_size) {
+            if ep_size <= 1 {
+                ep_comms.push(vec![Arc::new(SingleDeviceComm) as Arc<dyn Communicator>]);
+            } else {
+                let g = LocalChannelComm::new_world(ep_size);
+                ep_comms.push(g.into_iter().map(|c| c as Arc<dyn Communicator>).collect());
+            }
+        }
 
         // Compute KV pool block count across rank 0
         let local_layers_0 = config
@@ -866,27 +977,125 @@ impl MultiDeviceExecutor {
 
         let mut workers = Vec::with_capacity(world);
         for pp_r in 0..parallel.pp_size {
-            for tp_r in 0..parallel.tp_size {
-                let idx = pp_r * parallel.tp_size + tp_r;
-                let backend = Arc::clone(&backends[idx]);
-                let tp_comm = Arc::clone(&tp_comms[pp_r][tp_r]);
-                let pp_comm = Arc::clone(&pp_comms[tp_r][pp_r]);
-                let model = DecoderTransformer::load(
-                    config.clone(),
-                    source,
-                    Arc::clone(&backend),
-                    tp_comm,
-                    pp_comm,
-                )?;
-                let layer_specs = model.kv_layer_specs();
-                let kv_pool = KvBlockPool::allocate_per_layer(
-                    backend.as_ref(),
-                    &layer_specs,
-                    num_blocks,
-                    DEFAULT_BLOCK_SIZE,
-                    kv_dtype,
-                )?;
-                workers.push((model, backend, kv_pool));
+            for ep_r in 0..ep_size {
+                for tp_r in 0..parallel.tp_size {
+                    let idx = (pp_r * ep_size + ep_r) * parallel.tp_size + tp_r;
+                    let backend = Arc::clone(&backends[idx]);
+                    let tp_comm = if ep_size == 1 {
+                        Arc::clone(&tp_comms[pp_r][tp_r])
+                    } else {
+                        Arc::clone(&tp_comms[pp_r * ep_size + ep_r][tp_r])
+                    };
+                    let pp_comm = if ep_size == 1 {
+                        Arc::clone(&pp_comms[tp_r][pp_r])
+                    } else {
+                        Arc::clone(&pp_comms[ep_r * parallel.tp_size + tp_r][pp_r])
+                    };
+                    let ep_comm = Arc::clone(&ep_comms[pp_r * parallel.tp_size + tp_r][ep_r]);
+                    let model = DecoderTransformer::load_with_ep(
+                        config.clone(),
+                        source,
+                        Arc::clone(&backend),
+                        tp_comm,
+                        pp_comm,
+                        ep_comm,
+                    )?;
+                    let layer_specs = model.kv_layer_specs();
+                    let kv_pool = KvBlockPool::allocate_per_layer(
+                        backend.as_ref(),
+                        &layer_specs,
+                        num_blocks,
+                        DEFAULT_BLOCK_SIZE,
+                        kv_dtype,
+                    )?;
+                    workers.push((model, backend, kv_pool));
+                }
+            }
+        }
+        Self::from_models(workers)
+    }
+
+    pub fn from_synthetic_with_ep(
+        config: ModelConfig,
+        parallel: &ParallelConfig,
+        kv_dtype: DType,
+        max_kv_blocks: usize,
+        seed: u64,
+    ) -> Result<Self> {
+        let ep_size = parallel.ep_size.max(1);
+        let world = parallel.tp_size * parallel.pp_size * ep_size;
+        let mut devices = parallel.devices.clone();
+        if devices.len() == 1 && world > 1 {
+            let d0 = devices[0];
+            devices = vec![d0; world];
+        }
+        let mut backends = Vec::with_capacity(world);
+        for &d in &devices {
+            backends.push(make_backend(d)?);
+        }
+        let mut tps = Vec::with_capacity(parallel.pp_size * ep_size);
+        for _ in 0..(parallel.pp_size * ep_size) {
+            if parallel.tp_size == 1 {
+                tps.push(vec![Arc::new(SingleDeviceComm) as Arc<dyn Communicator>]);
+            } else {
+                tps.push(
+                    LocalChannelComm::new_world(parallel.tp_size)
+                        .into_iter()
+                        .map(|c| c as Arc<dyn Communicator>)
+                        .collect(),
+                );
+            }
+        }
+        let mut pps = Vec::with_capacity(parallel.tp_size * ep_size);
+        for _ in 0..(parallel.tp_size * ep_size) {
+            if parallel.pp_size == 1 {
+                pps.push(vec![Arc::new(SingleDeviceComm) as Arc<dyn Communicator>]);
+            } else {
+                pps.push(
+                    LocalChannelComm::new_world(parallel.pp_size)
+                        .into_iter()
+                        .map(|c| c as Arc<dyn Communicator>)
+                        .collect(),
+                );
+            }
+        }
+        let mut eps = Vec::with_capacity(parallel.pp_size * parallel.tp_size);
+        for _ in 0..(parallel.pp_size * parallel.tp_size) {
+            if ep_size == 1 {
+                eps.push(vec![Arc::new(SingleDeviceComm) as Arc<dyn Communicator>]);
+            } else {
+                eps.push(
+                    LocalChannelComm::new_world(ep_size)
+                        .into_iter()
+                        .map(|c| c as Arc<dyn Communicator>)
+                        .collect(),
+                );
+            }
+        }
+        let mut workers = Vec::with_capacity(world);
+        for pp_r in 0..parallel.pp_size {
+            for ep_r in 0..ep_size {
+                for tp_r in 0..parallel.tp_size {
+                    let idx = (pp_r * ep_size + ep_r) * parallel.tp_size + tp_r;
+                    let backend = Arc::clone(&backends[idx]);
+                    let model = DecoderTransformer::from_synthetic_with_ep(
+                        config.clone(),
+                        Arc::clone(&backend),
+                        Arc::clone(&tps[pp_r * ep_size + ep_r][tp_r]),
+                        Arc::clone(&pps[ep_r * parallel.tp_size + tp_r][pp_r]),
+                        Arc::clone(&eps[pp_r * parallel.tp_size + tp_r][ep_r]),
+                        seed,
+                    )?;
+                    let layer_specs = model.kv_layer_specs();
+                    let kv_pool = KvBlockPool::allocate_per_layer(
+                        backend.as_ref(),
+                        &layer_specs,
+                        max_kv_blocks,
+                        DEFAULT_BLOCK_SIZE,
+                        kv_dtype,
+                    )?;
+                    workers.push((model, backend, kv_pool));
+                }
             }
         }
         Self::from_models(workers)

@@ -183,9 +183,12 @@ impl ContinuousScheduler {
                     .as_ref()
                     .map(|m| m.block_mm_hashes.as_slice())
             };
-            let cached_prefix =
-                self.kv_mgr
-                    .allocate_sequence(seq.seq_id, &seq.prompt_tokens, mm_h)?;
+            let cached_prefix = executor.allocate_kv_seq(
+                &mut self.kv_mgr,
+                seq.seq_id,
+                &seq.prompt_tokens,
+                mm_h,
+            )?;
             seq.num_computed_tokens = cached_prefix;
             self.running.push(seq);
         }

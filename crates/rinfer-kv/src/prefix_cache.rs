@@ -118,6 +118,22 @@ impl PhysicalBlockAllocator {
         Some(blk)
     }
 
+    /// Returns `(block_id, hash)` if allocating a block right now will evict an unreferenced cached block.
+    pub fn peek_eviction_candidate(&self) -> Option<(u32, BlockHash)> {
+        if !self.free_list.is_empty() {
+            return None;
+        }
+        for &blk in &self.evict_lru {
+            let meta = &self.blocks[blk as usize];
+            if meta.ref_count == 0 {
+                if let Some(h) = meta.content_hash {
+                    return Some((blk, h));
+                }
+            }
+        }
+        None
+    }
+
     /// Allocates a clean physical block (evicting LRU prefix-cached blocks if `free_list` is empty).
     pub fn alloc_block(&mut self) -> Option<u32> {
         if let Some(blk) = self.free_list.pop() {

@@ -1,4 +1,6 @@
+pub mod disagg;
 pub mod distributed;
+pub mod dp;
 pub mod engine;
 pub mod guided;
 pub mod sampler;
@@ -6,10 +8,12 @@ pub mod scheduler;
 pub mod speculative;
 pub mod tokenizer;
 
+pub use disagg::{DecodeKvClient, DisaggKvTransfer, EngineRole, PrefillKvServer};
 pub use distributed::{
     make_backend, EncoderExecutor, ModelExecutor, MultiDeviceExecutor, ParallelConfig,
     SingleDeviceExecutor,
 };
+pub use dp::DataParallelRouter;
 pub use engine::{
     default_auto_device, EngineConfig, EngineHandle, EngineMetrics, EngineTask, GenerateRequest,
     InferenceEngine, PromptInput,

@@ -13,7 +13,8 @@ use futures::stream;
 use openai::*;
 use parking_lot::RwLock;
 use rinfer_engine::{
-    ChatMessage, EngineHandle, GenerateRequest, PromptInput, SamplingParams, TokenLogprob,
+    ChatMessage, DataParallelRouter, EngineHandle, GenerateRequest, PromptInput, SamplingParams,
+    TokenLogprob,
 };
 use rinfer_models::{classify_model, ArchitectureFamily, ImageGenRequest, ModelConfig, PoolingType};
 use rinfer_vision::{decode_audio_source, decode_image_source, decode_wav_mono_16k};
@@ -31,6 +32,17 @@ pub struct AppState {
     pub engine: EngineHandle,
     pub api_key: Option<String>,
     pub batches: Arc<RwLock<HashMap<String, BatchJob>>>,
+    pub dp_router: Option<Arc<DataParallelRouter>>,
+}
+
+impl AppState {
+    #[inline]
+    pub fn pick_engine(&self, prefix: &str) -> &EngineHandle {
+        match &self.dp_router {
+            Some(r) => r.route_for_prefix(prefix),
+            None => &self.engine,
+        }
+    }
 }
 
 fn unix_ts() -> u64 {
@@ -75,7 +87,28 @@ pub fn build_router_with_auth(engine: EngineHandle, api_key: Option<String>) -> 
         engine,
         api_key,
         batches: Arc::new(RwLock::new(HashMap::new())),
+        dp_router: None,
     };
+    build_router_from_state(state)
+}
+
+pub fn build_router_with_dp(engines: Vec<EngineHandle>, api_key: Option<String>) -> Router {
+    let primary = engines[0].clone();
+    let dp_router = if engines.len() > 1 {
+        Some(Arc::new(DataParallelRouter::new(engines)))
+    } else {
+        None
+    };
+    let state = AppState {
+        engine: primary,
+        api_key,
+        batches: Arc::new(RwLock::new(HashMap::new())),
+        dp_router,
+    };
+    build_router_from_state(state)
+}
+
+fn build_router_from_state(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/metrics", get(metrics))
@@ -124,6 +157,18 @@ pub async fn serve_http_with_auth(
     let app = build_router_with_auth(engine, api_key);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("rinfer OpenAI server listening on http://{addr}");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+pub async fn serve_http_with_dp(
+    engines: Vec<EngineHandle>,
+    addr: SocketAddr,
+    api_key: Option<String>,
+) -> rinfer_core::Result<()> {
+    let app = build_router_with_dp(engines, api_key);
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!("rinfer DP OpenAI server listening on http://{addr}");
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -306,6 +351,11 @@ async fn chat_completions(
     let mut base_sampling = base_sampling;
     base_sampling.lora_name = lora_name;
 
+    let target_engine = st.pick_engine(
+        chat_msgs
+            .first()
+            .map_or("", |m| m.content.as_str()),
+    );
     if !req.stream {
         let mut rxs = Vec::with_capacity(n_choices);
         for c_idx in 0..n_choices {
@@ -313,7 +363,7 @@ async fn chat_completions(
             if n_choices > 1 {
                 sp.seed = Some(base_sampling.seed.unwrap_or(42).wrapping_add(c_idx as u64));
             }
-            match st.engine.submit(GenerateRequest {
+            match target_engine.submit(GenerateRequest {
                 prompt: PromptInput::ChatWithTools {
                     messages: chat_msgs.clone(),
                     enable_thinking: req.enable_thinking,
@@ -389,7 +439,7 @@ async fn chat_completions(
         .into_response();
     }
 
-    let rx = match st.engine.submit(GenerateRequest {
+    let rx = match target_engine.submit(GenerateRequest {
         prompt: PromptInput::ChatWithTools {
             messages: chat_msgs,
             enable_thinking: req.enable_thinking,
@@ -639,6 +689,7 @@ async fn completions(
     let mut base_sampling = base_sampling;
     base_sampling.lora_name = lora_name;
 
+    let target_engine = st.pick_engine(&req.prompt);
     if !req.stream {
         let mut rxs = Vec::with_capacity(n_choices);
         for c_idx in 0..n_choices {
@@ -646,7 +697,7 @@ async fn completions(
             if n_choices > 1 {
                 sp.seed = Some(base_sampling.seed.unwrap_or(42).wrapping_add(c_idx as u64));
             }
-            match st.engine.submit(GenerateRequest {
+            match target_engine.submit(GenerateRequest {
                 prompt: PromptInput::RawText(req.prompt.clone()),
                 images: Vec::new(),
                 sampling: sp,
@@ -706,7 +757,7 @@ async fn completions(
         .into_response();
     }
 
-    let rx = match st.engine.submit(GenerateRequest {
+    let rx = match target_engine.submit(GenerateRequest {
         prompt: PromptInput::RawText(req.prompt),
         images: Vec::new(),
         sampling: base_sampling,
@@ -1349,8 +1400,9 @@ async fn embeddings_endpoint(
 ) -> Response {
     let model = req.model.unwrap_or_else(|| st.engine.model_name.clone());
     let normalize = req.normalize.unwrap_or(true);
+    let target_engine = st.pick_engine("");
     match run_embedding_inputs(
-        &st.engine,
+        target_engine,
         req.input,
         req.pooling_type.as_deref(),
         normalize,
@@ -1400,7 +1452,7 @@ async fn rerank_endpoint(State(st): State<AppState>, Json(req): Json<RerankReque
     let model = req.model.unwrap_or_else(|| st.engine.model_name.clone());
     let docs_text: Vec<String> = req.documents.iter().map(|d| d.as_text().to_string()).collect();
     let return_docs = req.return_documents.unwrap_or(true);
-    match st.engine.rerank_documents(&req.query, &docs_text, req.top_n) {
+    match st.pick_engine(&req.query).rerank_documents(&req.query, &docs_text, req.top_n) {
         Ok((ranked, total_toks)) => {
             let results = ranked
                 .into_iter()

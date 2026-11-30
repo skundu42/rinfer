@@ -1,3 +1,4 @@
+use crate::disagg::{DisaggKvTransfer, EngineRole};
 use crate::distributed::{
     EncoderExecutor, ModelExecutor, MultiDeviceExecutor, ParallelConfig, SingleDeviceExecutor,
 };
@@ -15,7 +16,7 @@ use rinfer_core::{ComputeBackend, DType, DeviceId, Result, RinferError, RopeScal
 use rinfer_formats::{
     resolve_model_path_with_download, ResolvedModel, WeightSource,
 };
-use rinfer_kv::KvStats;
+use rinfer_kv::{DiskKvOffloader, DiskOffloadStats, KvStats};
 use rinfer_models::{
     cosine_similarity, pool_and_normalize, AudioEncoder, BertEncoderConfig, DiffusionPipeline,
     ForwardBatch, ModelConfig, PoolingType, VisionEncoder,
@@ -64,6 +65,11 @@ pub struct EngineConfig {
     pub speculative: SpeculativeConfig,
     pub auto_download: bool,
     pub task: EngineTask,
+    pub kv_offload_dir: Option<std::path::PathBuf>,
+    pub kv_offload_max_gb: f64,
+    pub role: EngineRole,
+    pub disagg_addr: Option<String>,
+    pub prefill_peer: Option<String>,
 }
 
 impl Default for EngineConfig {
@@ -81,6 +87,11 @@ impl Default for EngineConfig {
             speculative: SpeculativeConfig::None,
             auto_download: false,
             task: EngineTask::Auto,
+            kv_offload_dir: None,
+            kv_offload_max_gb: 8.0,
+            role: EngineRole::Standalone,
+            disagg_addr: None,
+            prefill_peer: None,
         }
     }
 }
@@ -227,6 +238,18 @@ enum EngineCmd {
         name: String,
         reply: crossbeam_channel::Sender<Result<bool>>,
     },
+    PrefillExport {
+        prompt_tokens: Vec<u32>,
+        reply: crossbeam_channel::Sender<Result<DisaggKvTransfer>>,
+    },
+    ImportDecode {
+        seq_id: u64,
+        transfer: DisaggKvTransfer,
+        sampling: SamplingParams,
+        tx: mpsc::UnboundedSender<StreamDelta>,
+        reply: crossbeam_channel::Sender<Result<()>>,
+    },
+    GetDiskStats(crossbeam_channel::Sender<DiskOffloadStats>),
     Shutdown,
 }
 
@@ -638,6 +661,60 @@ impl EngineHandle {
         self.lora_names.read().clone()
     }
 
+    pub fn prefill_and_export_kv(&self, prompt_tokens: &[u32]) -> Result<DisaggKvTransfer> {
+        let tx_cmd = self
+            .cmd_tx
+            .as_ref()
+            .ok_or_else(|| RinferError::Unsupported("text engine not running".into()))?;
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        tx_cmd
+            .send(EngineCmd::PrefillExport {
+                prompt_tokens: prompt_tokens.to_vec(),
+                reply: tx,
+            })
+            .map_err(|_| RinferError::BackendError("engine worker loop stopped".into()))?;
+        rx.recv()
+            .map_err(|_| RinferError::BackendError("prefill_export channel closed".into()))?
+    }
+
+    pub fn decode_from_imported_kv(
+        &self,
+        transfer: DisaggKvTransfer,
+        sampling: SamplingParams,
+    ) -> Result<mpsc::UnboundedReceiver<StreamDelta>> {
+        let tx_cmd = self
+            .cmd_tx
+            .as_ref()
+            .ok_or_else(|| RinferError::Unsupported("text engine not running".into()))?;
+        let seq_id = self.next_seq_id.fetch_add(1, Ordering::Relaxed);
+        let (delta_tx, delta_rx) = mpsc::unbounded_channel();
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        tx_cmd
+            .send(EngineCmd::ImportDecode {
+                seq_id,
+                transfer,
+                sampling,
+                tx: delta_tx,
+                reply: reply_tx,
+            })
+            .map_err(|_| RinferError::BackendError("engine worker loop stopped".into()))?;
+        reply_rx
+            .recv()
+            .map_err(|_| RinferError::BackendError("import_decode channel closed".into()))??;
+        Ok(delta_rx)
+    }
+
+    pub fn disk_offload_stats(&self) -> DiskOffloadStats {
+        let Some(tx_cmd) = self.cmd_tx.as_ref() else {
+            return DiskOffloadStats::default();
+        };
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        if tx_cmd.send(EngineCmd::GetDiskStats(tx)).is_err() {
+            return DiskOffloadStats::default();
+        }
+        rx.recv().unwrap_or_default()
+    }
+
     pub fn embed_tokens_raw(
         &self,
         token_ids: &[u32],
@@ -841,7 +918,7 @@ impl InferenceEngine {
             },
         };
 
-        let world = cfg.parallel.tp_size * cfg.parallel.pp_size;
+        let world = cfg.parallel.tp_size * cfg.parallel.pp_size * cfg.parallel.ep_size.max(1);
         let executor: Box<dyn ModelExecutor> = if world <= 1 {
             Box::new(SingleDeviceExecutor::new(
                 model_cfg.clone(),
@@ -1119,6 +1196,12 @@ impl InferenceEngine {
                     block_size,
                     cfg.enable_prefix_cache,
                 );
+                if let Some(ref dir) = cfg.kv_offload_dir {
+                    let max_b = (cfg.kv_offload_max_gb.max(0.001) * 1024.0 * 1024.0 * 1024.0) as usize;
+                    if let Ok(off) = DiskKvOffloader::new(dir, max_b) {
+                        scheduler.kv_mgr.set_disk_offloader(off);
+                    }
+                }
                 let mut draft_kv_mgr = draft_executor.as_ref().map(|de| {
                     let pool = de.kv_pool();
                     rinfer_kv::KvCacheManager::new(pool.num_blocks, pool.block_size, true)
@@ -1279,6 +1362,42 @@ impl InferenceEngine {
                                 let _ = reply.send(res);
                                 continue;
                             }
+                            Some(EngineCmd::PrefillExport {
+                                prompt_tokens,
+                                reply,
+                            }) => {
+                                let _ = reply.send(handle_prefill_export(
+                                    &prompt_tokens,
+                                    &mut scheduler,
+                                    executor.as_mut(),
+                                ));
+                                continue;
+                            }
+                            Some(EngineCmd::ImportDecode {
+                                seq_id,
+                                transfer,
+                                sampling,
+                                tx,
+                                reply,
+                            }) => {
+                                let _ = reply.send(handle_import_decode(
+                                    seq_id,
+                                    transfer,
+                                    sampling,
+                                    tx,
+                                    &mut scheduler,
+                                    executor.as_mut(),
+                                    &out_tx,
+                                    &tok_bg,
+                                    &eos_ids,
+                                    &metrics_bg,
+                                ));
+                                continue;
+                            }
+                            Some(EngineCmd::GetDiskStats(reply)) => {
+                                let _ = reply.send(scheduler.kv_mgr.disk_stats());
+                                continue;
+                            }
                             Some(EngineCmd::Shutdown) | None => {
                                 let _ = out_tx.send(OutputMsg::Shutdown);
                                 break;
@@ -1404,6 +1523,39 @@ impl InferenceEngine {
                                     *lora_names_bg.write() = executor.list_lora_adapters();
                                 }
                                 let _ = reply.send(res);
+                            }
+                            EngineCmd::PrefillExport {
+                                prompt_tokens,
+                                reply,
+                            } => {
+                                let _ = reply.send(handle_prefill_export(
+                                    &prompt_tokens,
+                                    &mut scheduler,
+                                    executor.as_mut(),
+                                ));
+                            }
+                            EngineCmd::ImportDecode {
+                                seq_id,
+                                transfer,
+                                sampling,
+                                tx,
+                                reply,
+                            } => {
+                                let _ = reply.send(handle_import_decode(
+                                    seq_id,
+                                    transfer,
+                                    sampling,
+                                    tx,
+                                    &mut scheduler,
+                                    executor.as_mut(),
+                                    &out_tx,
+                                    &tok_bg,
+                                    &eos_ids,
+                                    &metrics_bg,
+                                ));
+                            }
+                            EngineCmd::GetDiskStats(reply) => {
+                                let _ = reply.send(scheduler.kv_mgr.disk_stats());
                             }
                             EngineCmd::Shutdown => {
                                 let _ = out_tx.send(OutputMsg::Shutdown);
@@ -1649,6 +1801,136 @@ fn exec_embed_pool(
     let hidden = executor.forward_hidden_states(token_ids)?;
     let p = pooling.unwrap_or_else(|| executor.default_pooling());
     pool_and_normalize(&hidden, token_ids.len(), h, p, normalize, dimensions)
+}
+
+fn handle_prefill_export(
+    prompt_tokens: &[u32],
+    scheduler: &mut ContinuousScheduler,
+    executor: &mut dyn ModelExecutor,
+) -> Result<DisaggKvTransfer> {
+    if prompt_tokens.is_empty() {
+        return Err(RinferError::InvalidArgument(
+            "prefill_and_export_kv requires non-empty prompt_tokens".into(),
+        ));
+    }
+    let tmp_sid = 0xFFFF_FFFF_0000_0001u64;
+    let _ = scheduler.kv_mgr.free_sequence(tmp_sid);
+    let _ = executor.free_seq_state(tmp_sid);
+
+    let _cached = executor.allocate_kv_seq(&mut scheduler.kv_mgr, tmp_sid, prompt_tokens, None)?;
+    let blocks = scheduler
+        .kv_mgr
+        .seq_state(tmp_sid)
+        .ok_or_else(|| RinferError::BackendError("missing temp seq KV state".into()))?
+        .block_table
+        .clone();
+    let n = prompt_tokens.len();
+    let mut slot_mapping = Vec::with_capacity(n);
+    for p in 0..n {
+        slot_mapping.push(scheduler.kv_mgr.physical_slot(tmp_sid, p)?);
+    }
+    let batch = ForwardBatch {
+        total_tokens: n,
+        input_ids: prompt_tokens.to_vec(),
+        input_embeds_f32: None,
+        positions: (0..n as i32).collect(),
+        positions_3d: None,
+        slot_mapping,
+        num_prefill_tokens: n,
+        prefill_seq_ids: vec![tmp_sid],
+        prefill_query_start_loc: vec![0, n as i32],
+        prefill_seq_lens: vec![n as i32],
+        prefill_block_tables: blocks.iter().map(|&b| b as i32).collect(),
+        prefill_max_blocks: blocks.len(),
+        num_decode_seqs: 0,
+        decode_seq_ids: Vec::new(),
+        decode_context_lens: Vec::new(),
+        decode_block_tables: Vec::new(),
+        decode_max_blocks: 0,
+        last_token_indices: vec![n - 1],
+        cow_copies: Vec::new(),
+        lora_ids: None,
+    };
+
+    let greedy_res = executor.forward_batch_greedy(&batch);
+    let export_res = greedy_res.and_then(|ids| {
+        let first_token = *ids.first().ok_or_else(|| {
+            RinferError::BackendError("prefill_export produced no first token".into())
+        })?;
+        let (kv_blocks_per_layer, hybrid_state) = executor.export_seq_kv(tmp_sid, &blocks)?;
+        Ok(DisaggKvTransfer {
+            prompt_tokens: prompt_tokens.to_vec(),
+            first_token,
+            block_size: scheduler.kv_mgr.block_size,
+            kv_blocks_per_layer,
+            hybrid_state,
+        })
+    });
+
+    scheduler.kv_mgr.free_sequence(tmp_sid);
+    executor.free_seq_state(tmp_sid);
+    export_res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_import_decode(
+    seq_id: u64,
+    transfer: DisaggKvTransfer,
+    sampling: SamplingParams,
+    tx: mpsc::UnboundedSender<StreamDelta>,
+    scheduler: &mut ContinuousScheduler,
+    executor: &mut dyn ModelExecutor,
+    out_tx: &std::sync::mpsc::Sender<OutputMsg>,
+    tok: &RinferTokenizer,
+    eos_ids: &[u32],
+    metrics: &Arc<EngineMetrics>,
+) -> Result<()> {
+    let n = transfer.prompt_tokens.len();
+    let blocks = scheduler.kv_mgr.allocate_precomputed_sequence(seq_id, n)?;
+    if let Err(e) = executor.import_seq_kv(
+        seq_id,
+        &blocks,
+        &transfer.kv_blocks_per_layer,
+        transfer.hybrid_state.as_ref(),
+    ) {
+        scheduler.kv_mgr.free_sequence(seq_id);
+        executor.free_seq_state(seq_id);
+        return Err(e);
+    }
+
+    let _ = out_tx.send(OutputMsg::Register {
+        seq_id,
+        stop_words: sampling.stop.clone(),
+        tx: tx.clone(),
+    });
+    let mut sampler = SamplerState::new(sampling.seed, &transfer.prompt_tokens);
+    sampler.record_token(transfer.first_token);
+    let stop_matcher = StopStringMatcher::new(sampling.stop.clone());
+    let mut seq = ActiveSequence {
+        seq_id,
+        prompt_tokens: transfer.prompt_tokens,
+        generated_tokens: Vec::new(),
+        num_computed_tokens: n,
+        params: sampling,
+        sampler,
+        stop_matcher,
+        guided: None,
+        lora_id: None,
+        multimodal: None,
+        tx,
+        admitted_at: std::time::Instant::now(),
+        first_token_at: None,
+    };
+    metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+    metrics.prompt_tokens_total.fetch_add(n as u64, Ordering::Relaxed);
+
+    if emit_token_async(&mut seq, transfer.first_token, None, out_tx, tok, eos_ids, metrics) {
+        scheduler.kv_mgr.free_sequence(seq_id);
+        executor.free_seq_state(seq_id);
+    } else {
+        scheduler.running.push(seq);
+    }
+    Ok(())
 }
 
 impl Drop for InferenceEngine {

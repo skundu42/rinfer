@@ -93,6 +93,115 @@ impl SeqHybridState {
         }
         &mut self.layers[layer_idx]
     }
+
+    pub fn encode_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(self.layers.len() as u32).to_le_bytes());
+        for layer in &self.layers {
+            match &layer.conv {
+                Some(c) => {
+                    out.push(1);
+                    out.extend_from_slice(&(c.channels as u32).to_le_bytes());
+                    out.extend_from_slice(&(c.kernel_size as u32).to_le_bytes());
+                    out.extend_from_slice(&(c.buf.len() as u32).to_le_bytes());
+                    for &v in &c.buf {
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                None => out.push(0),
+            }
+            match &layer.matrix {
+                Some(m) => {
+                    out.push(1);
+                    out.extend_from_slice(&(m.num_heads as u32).to_le_bytes());
+                    out.extend_from_slice(&(m.k_dim as u32).to_le_bytes());
+                    out.extend_from_slice(&(m.v_dim as u32).to_le_bytes());
+                    out.extend_from_slice(&(m.data.len() as u32).to_le_bytes());
+                    for &v in &m.data {
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                None => out.push(0),
+            }
+        }
+        out
+    }
+
+    pub fn decode_bytes(data: &[u8]) -> rinfer_core::Result<Self> {
+        let mut cur = 0usize;
+        let read_u32 = |c: &mut usize| -> rinfer_core::Result<usize> {
+            if *c + 4 > data.len() {
+                return Err(rinfer_core::RinferError::FormatError(
+                    "truncated SeqHybridState".into(),
+                ));
+            }
+            let v = u32::from_le_bytes([data[*c], data[*c + 1], data[*c + 2], data[*c + 3]]) as usize;
+            *c += 4;
+            Ok(v)
+        };
+        let read_f32_vec = |c: &mut usize, n: usize| -> rinfer_core::Result<Vec<f32>> {
+            if *c + n * 4 > data.len() {
+                return Err(rinfer_core::RinferError::FormatError(
+                    "truncated SeqHybridState f32 buf".into(),
+                ));
+            }
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                v.push(f32::from_le_bytes([
+                    data[*c],
+                    data[*c + 1],
+                    data[*c + 2],
+                    data[*c + 3],
+                ]));
+                *c += 4;
+            }
+            Ok(v)
+        };
+        let n_layers = read_u32(&mut cur)?;
+        let mut layers = Vec::with_capacity(n_layers);
+        for _ in 0..n_layers {
+            if cur >= data.len() {
+                return Err(rinfer_core::RinferError::FormatError("truncated layer flag".into()));
+            }
+            let has_conv = data[cur] != 0;
+            cur += 1;
+            let conv = if has_conv {
+                let channels = read_u32(&mut cur)?;
+                let kernel_size = read_u32(&mut cur)?;
+                let len = read_u32(&mut cur)?;
+                let buf = read_f32_vec(&mut cur, len)?;
+                Some(Conv1dState {
+                    buf,
+                    channels,
+                    kernel_size,
+                })
+            } else {
+                None
+            };
+            if cur >= data.len() {
+                return Err(rinfer_core::RinferError::FormatError("truncated matrix flag".into()));
+            }
+            let has_mat = data[cur] != 0;
+            cur += 1;
+            let matrix = if has_mat {
+                let num_heads = read_u32(&mut cur)?;
+                let k_dim = read_u32(&mut cur)?;
+                let v_dim = read_u32(&mut cur)?;
+                let len = read_u32(&mut cur)?;
+                let vec = read_f32_vec(&mut cur, len)?;
+                Some(RecurrentMatrixState {
+                    data: vec,
+                    num_heads,
+                    k_dim,
+                    v_dim,
+                })
+            } else {
+                None
+            };
+            layers.push(LayerRecurrentState { conv, matrix });
+        }
+        Ok(Self { layers })
+    }
 }
 
 /// Manages recurrent state across active sequences (for Gated DeltaNet, Lightning Attn, Mamba-2 SSM).
@@ -124,6 +233,14 @@ impl HybridStatePool {
         if let Some(st) = self.seqs.get(&src_seq_id).cloned() {
             self.seqs.insert(dst_seq_id, st);
         }
+    }
+
+    pub fn snapshot_seq(&self, seq_id: u64) -> Option<SeqHybridState> {
+        self.seqs.get(&seq_id).cloned()
+    }
+
+    pub fn insert_seq(&mut self, seq_id: u64, st: SeqHybridState) {
+        self.seqs.insert(seq_id, st);
     }
 
     pub fn len(&self) -> usize {
