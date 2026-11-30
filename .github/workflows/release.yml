@@ -19,26 +19,19 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
+  build-linux:
     name: Build ${{ matrix.target }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: aarch64-apple-darwin
-            os: macos-15
-            cargo_args: ''
-            strip_bin: false
-            docker_variant: ''
           - target: x86_64-unknown-linux-gnu-cpu
             os: ubuntu-22.04
             cargo_args: ''
-            strip_bin: true
             docker_variant: cpu
           - target: x86_64-unknown-linux-gnu-cuda
             os: ubuntu-22.04
             cargo_args: '--features cuda,nccl'
-            strip_bin: true
             docker_variant: cuda
     runs-on: ${{ matrix.os }}
     steps:
@@ -70,9 +63,7 @@ jobs:
           TARGET="${{ matrix.target }}"
           ARCHIVE="rinfer-${TAG}-${TARGET}.tar.gz"
 
-          if [ "${{ matrix.strip_bin }}" = "true" ]; then
-            strip target/release/rinfer
-          fi
+          strip target/release/rinfer
 
           mkdir -p dist-pkg dist-out dist-bin
           cp target/release/rinfer dist-pkg/rinfer
@@ -81,16 +72,10 @@ jobs:
 
           (
             cd dist-out
-            if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
-            else
-              shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256"
-            fi
+            sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
           )
 
-          if [ -n "${{ matrix.docker_variant }}" ]; then
-            cp target/release/rinfer "dist-bin/rinfer-${{ matrix.docker_variant }}"
-          fi
+          cp target/release/rinfer "dist-bin/rinfer-${{ matrix.docker_variant }}"
 
       - name: Upload release archive artifact
         uses: actions/upload-artifact@v4
@@ -99,15 +84,62 @@ jobs:
           path: dist-out/*
 
       - name: Upload Linux binary for container image
-        if: matrix.docker_variant != ''
         uses: actions/upload-artifact@v4
         with:
           name: bin-${{ matrix.docker_variant }}
           path: dist-bin/*
 
+  build-macos:
+    name: Build aarch64-apple-darwin
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-aarch64-apple-darwin
+
+      - name: Resolve release tag
+        id: vars
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Build release binary
+        shell: bash
+        run: cargo build --release -p rinfer-cli
+
+      - name: Package tarball and SHA-256 checksum
+        shell: bash
+        run: |
+          TAG="${{ steps.vars.outputs.tag }}"
+          TARGET="aarch64-apple-darwin"
+          ARCHIVE="rinfer-${TAG}-${TARGET}.tar.gz"
+
+          mkdir -p dist-pkg dist-out
+          cp target/release/rinfer dist-pkg/rinfer
+          cp README.md dist-pkg/README.md
+          tar -czf "dist-out/${ARCHIVE}" -C dist-pkg rinfer README.md
+
+          (
+            cd dist-out
+            shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256"
+          )
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-aarch64-apple-darwin
+          path: dist-out/*
+
   release:
     name: Publish GitHub Release & Update Homebrew Formula
-    needs: build
+    needs: [build-linux, build-macos]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -195,12 +227,13 @@ jobs:
             echo "Formula/rinfer.rb unchanged, skipping commit."
           else
             git commit -m "chore(release): update Formula/rinfer.rb for ${TAG} [skip ci]"
+            git pull --rebase origin main
             git push origin HEAD:main
           fi
 
   docker:
     name: Publish GHCR Container Images
-    needs: build
+    needs: build-linux
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -243,6 +276,8 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: network=host
 
       - name: Build and push CUDA + NCCL container image
         uses: docker/build-push-action@v6

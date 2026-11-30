@@ -1,12 +1,17 @@
 FROM ubuntu:22.04 AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    curl \
-    build-essential \
-    pkg-config \
-    && rm -rf /var/lib/apt/lists/*
+RUN set -eux; \
+    APT_OPTS="-o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::ForceIPv4=true"; \
+    install_pkgs() { rm -rf /var/lib/apt/lists/* && apt-get $APT_OPTS update && apt-get $APT_OPTS install -y --no-install-recommends ca-certificates curl build-essential pkg-config; }; \
+    if ! install_pkgs; then \
+        sed -i 's|http://archive.ubuntu.com/ubuntu|http://azure.archive.ubuntu.com/ubuntu|g; s|http://security.ubuntu.com/ubuntu|http://azure.archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list; \
+        if ! install_pkgs; then \
+            sed -i 's|http://azure.archive.ubuntu.com/ubuntu|http://mirrors.edge.kernel.org/ubuntu|g' /etc/apt/sources.list; \
+            install_pkgs; \
+        fi; \
+    fi; \
+    rm -rf /var/lib/apt/lists/*
 
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
@@ -31,10 +36,17 @@ ENV DEBIAN_FRONTEND=noninteractive \
     HF_HOME=/root/.cache/huggingface \
     LD_LIBRARY_PATH=/usr/local/cuda/lib64:${LD_LIBRARY_PATH}
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    curl \
-    && rm -rf /var/lib/apt/lists/*
+RUN set -eux; \
+    APT_OPTS="-o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::ForceIPv4=true"; \
+    install_pkgs() { rm -rf /var/lib/apt/lists/* && apt-get $APT_OPTS update && apt-get $APT_OPTS install -y --no-install-recommends ca-certificates curl; }; \
+    if ! install_pkgs; then \
+        sed -i 's|http://archive.ubuntu.com/ubuntu|http://azure.archive.ubuntu.com/ubuntu|g; s|http://security.ubuntu.com/ubuntu|http://azure.archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list; \
+        if ! install_pkgs; then \
+            sed -i 's|http://azure.archive.ubuntu.com/ubuntu|http://mirrors.edge.kernel.org/ubuntu|g' /etc/apt/sources.list; \
+            install_pkgs; \
+        fi; \
+    fi; \
+    rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /build/target/release/rinfer /usr/local/bin/rinfer
 

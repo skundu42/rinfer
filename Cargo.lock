@@ -1297,7 +1297,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rinfer-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "rinfer-core",
@@ -1319,7 +1319,7 @@ dependencies = [
 
 [[package]]
 name = "rinfer-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "crossbeam-channel",
@@ -1331,7 +1331,7 @@ dependencies = [
 
 [[package]]
 name = "rinfer-cpu"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "half",
@@ -1342,7 +1342,7 @@ dependencies = [
 
 [[package]]
 name = "rinfer-cuda"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "cudarc",
@@ -1354,7 +1354,7 @@ dependencies = [
 
 [[package]]
 name = "rinfer-diffusion"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "image",
@@ -1373,7 +1373,7 @@ dependencies = [
 
 [[package]]
 name = "rinfer-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "crossbeam-channel",
@@ -1400,7 +1400,7 @@ dependencies = [
 
 [[package]]
 name = "rinfer-formats"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "half",
@@ -1413,7 +1413,7 @@ dependencies = [
 
 [[package]]
 name = "rinfer-kv"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "rinfer-core",
@@ -1422,7 +1422,7 @@ dependencies = [
 
 [[package]]
 name = "rinfer-metal"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "half",
@@ -1437,7 +1437,7 @@ dependencies = [
 
 [[package]]
 name = "rinfer-models"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "half",
@@ -1453,7 +1453,7 @@ dependencies = [
 
 [[package]]
 name = "rinfer-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1481,7 +1481,7 @@ dependencies = [
 
 [[package]]
 name = "rinfer-vision"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "bytemuck",
