@@ -41,6 +41,7 @@ fn tiny_qwen3_config() -> ModelConfig {
         image_token_id: None,
         vision_start_token_id: None,
         vision_end_token_id: None,
+        ..Default::default()
     }
 }
 
@@ -90,6 +91,7 @@ fn test_synthetic_qwen3_cpu_vs_metal_parity() {
         decode_max_blocks: 0,
         last_token_indices: vec![4],
         cow_copies: vec![],
+        ..Default::default()
     };
 
     let l_cpu = m_cpu.forward(&prefill, &mut kv_cpu).unwrap();
@@ -118,6 +120,7 @@ fn test_synthetic_qwen3_cpu_vs_metal_parity() {
         decode_max_blocks: 1,
         last_token_indices: vec![0],
         cow_copies: vec![],
+        ..Default::default()
     };
     let d_cpu = m_cpu.forward(&decode, &mut kv_cpu).unwrap();
     let d_mtl = m_mtl.forward(&decode, &mut kv_mtl).unwrap();

@@ -104,23 +104,20 @@ impl SingleDeviceExecutor {
             Arc::clone(&comm) as _,
             comm,
         )?;
-        let num_blocks = KvBlockPool::estimate_num_blocks(
+        let layer_specs = model.kv_layer_specs();
+        let num_blocks = KvBlockPool::estimate_num_blocks_per_layer(
             backend.as_ref(),
-            model.num_local_layers(),
-            model.num_local_kv_heads(),
+            &layer_specs,
             DEFAULT_BLOCK_SIZE,
-            config.head_dim,
             kv_dtype,
             gpu_mem_util,
             max_kv_blocks,
         );
-        let kv_pool = KvBlockPool::allocate(
+        let kv_pool = KvBlockPool::allocate_per_layer(
             backend.as_ref(),
-            model.num_local_layers(),
+            &layer_specs,
             num_blocks,
-            model.num_local_kv_heads(),
             DEFAULT_BLOCK_SIZE,
-            config.head_dim,
             kv_dtype,
         )?;
         Ok(Self {
@@ -278,14 +275,15 @@ impl MultiDeviceExecutor {
         let (tp_comms, pp_comms) = build_2d_comms(&backends, parallel.tp_size, parallel.pp_size)?;
 
         // Compute KV pool block count across rank 0
-        let local_layers_0 = config.num_hidden_layers.div_ceil(parallel.pp_size);
-        let local_kv_heads = config.num_key_value_heads / parallel.tp_size;
-        let num_blocks = KvBlockPool::estimate_num_blocks(
+        let local_layers_0 = config
+            .num_hidden_layers
+            .div_ceil(parallel.pp_size)
+            .min(config.num_hidden_layers);
+        let layer_specs_0 = config.kv_layer_specs(0, local_layers_0, parallel.tp_size);
+        let num_blocks = KvBlockPool::estimate_num_blocks_per_layer(
             backends[0].as_ref(),
-            local_layers_0,
-            local_kv_heads,
+            &layer_specs_0,
             DEFAULT_BLOCK_SIZE,
-            config.head_dim,
             kv_dtype,
             gpu_mem_util,
             max_kv_blocks,
@@ -305,13 +303,12 @@ impl MultiDeviceExecutor {
                     tp_comm,
                     pp_comm,
                 )?;
-                let kv_pool = KvBlockPool::allocate(
+                let layer_specs = model.kv_layer_specs();
+                let kv_pool = KvBlockPool::allocate_per_layer(
                     backend.as_ref(),
-                    model.num_local_layers(),
+                    &layer_specs,
                     num_blocks,
-                    model.num_local_kv_heads(),
                     DEFAULT_BLOCK_SIZE,
-                    config.head_dim,
                     kv_dtype,
                 )?;
                 workers.push((model, backend, kv_pool));

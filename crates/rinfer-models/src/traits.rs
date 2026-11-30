@@ -3,7 +3,7 @@ use rinfer_core::{ComputeBackend, Result, Tensor};
 use rinfer_kv::KvBlockPool;
 
 /// Ragged batch of prefill chunks + decode tokens executed in a single forward pass.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ForwardBatch {
     /// Total tokens in this step (`num_prefill_tokens + num_decode_seqs`).
     pub total_tokens: usize,
@@ -17,12 +17,14 @@ pub struct ForwardBatch {
     pub slot_mapping: Vec<i32>,
 
     pub num_prefill_tokens: usize,
+    pub prefill_seq_ids: Vec<u64>,
     pub prefill_query_start_loc: Vec<i32>,
     pub prefill_seq_lens: Vec<i32>,
     pub prefill_block_tables: Vec<i32>,
     pub prefill_max_blocks: usize,
 
     pub num_decode_seqs: usize,
+    pub decode_seq_ids: Vec<u64>,
     pub decode_context_lens: Vec<i32>,
     pub decode_block_tables: Vec<i32>,
     pub decode_max_blocks: usize,

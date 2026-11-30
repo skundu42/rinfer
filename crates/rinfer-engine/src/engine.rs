@@ -657,6 +657,7 @@ impl InferenceEngine {
                             scheduler.running.remove(pos);
                         }
                         scheduler.kv_mgr.free_sequence(sid);
+                        executor.kv_pool_mut().hybrid_states.remove_seq(sid);
                         decoders.remove(&sid);
                     }
                     *metrics_bg.kv_stats.write() = scheduler.kv_mgr.stats();

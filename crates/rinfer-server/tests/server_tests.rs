@@ -61,6 +61,7 @@ fn build_test_engine() -> InferenceEngine {
         image_token_id: None,
         vision_start_token_id: None,
         vision_end_token_id: None,
+        ..Default::default()
     };
 
     let cpu: Arc<dyn ComputeBackend> = Arc::new(CpuBackend::new());

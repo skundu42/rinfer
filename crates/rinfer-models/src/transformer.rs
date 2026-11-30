@@ -1,11 +1,16 @@
-use crate::config::{HiddenAct, ModelConfig};
+use crate::config::{HiddenAct, LayerKind, ModelConfig};
 use crate::linear::{load_linear, try_fuse_linears, Linear, ParallelMode};
+use crate::linear_attn::{GatedDeltaNetLayer, LightningLinearAttnLayer};
+use crate::mamba2::Mamba2SsmLayer;
+use crate::mla::MultiHeadLatentAttn;
+use crate::moe::SparseMoE;
 use crate::traits::{ForwardBatch, TextModel};
 use rinfer_core::{
-    Communicator, ComputeBackend, DType, Result, RinferError, RopeConfig, Shape, Tensor,
+    read_f32_elem, write_f32_elem, Communicator, ComputeBackend, DType, Result, RinferError,
+    RopeConfig, Shape, Tensor,
 };
 use rinfer_formats::WeightSource;
-use rinfer_kv::KvBlockPool;
+use rinfer_kv::{KvBlockPool, KvLayerSpec};
 use std::sync::{Arc, Mutex};
 
 struct StepScratchpad {
@@ -38,6 +43,9 @@ impl StepScratchpad {
         inter_local: usize,
         dt: DType,
     ) -> Result<Self> {
+        let qd = q_dim.max(1);
+        let kvd = kv_dim.max(1);
+        let il = inter_local.max(1);
         Ok(Self {
             cap_t,
             h,
@@ -46,25 +54,33 @@ impl StepScratchpad {
             inter_local,
             dt,
             norm_buf: b.alloc(Shape::new(&[cap_t, h])?, dt)?,
-            qkv_buf: b.alloc(Shape::new(&[cap_t, q_dim + 2 * kv_dim])?, dt)?,
-            q_buf: b.alloc(Shape::new(&[cap_t, q_dim])?, dt)?,
-            k_buf: b.alloc(Shape::new(&[cap_t, kv_dim])?, dt)?,
-            v_buf: b.alloc(Shape::new(&[cap_t, kv_dim])?, dt)?,
-            attn_out: b.alloc(Shape::new(&[cap_t, q_dim])?, dt)?,
+            qkv_buf: b.alloc(Shape::new(&[cap_t, qd + 2 * kvd])?, dt)?,
+            q_buf: b.alloc(Shape::new(&[cap_t, qd])?, dt)?,
+            k_buf: b.alloc(Shape::new(&[cap_t, kvd])?, dt)?,
+            v_buf: b.alloc(Shape::new(&[cap_t, kvd])?, dt)?,
+            attn_out: b.alloc(Shape::new(&[cap_t, qd])?, dt)?,
             proj_out: b.alloc(Shape::new(&[cap_t, h])?, dt)?,
-            gate_up_buf: b.alloc(Shape::new(&[cap_t, 2 * inter_local])?, dt)?,
-            gate_tmp: b.alloc(Shape::new(&[cap_t, inter_local])?, dt)?,
-            up_tmp: b.alloc(Shape::new(&[cap_t, inter_local])?, dt)?,
-            mlp_act: b.alloc(Shape::new(&[cap_t, inter_local])?, dt)?,
+            gate_up_buf: b.alloc(Shape::new(&[cap_t, 2 * il])?, dt)?,
+            gate_tmp: b.alloc(Shape::new(&[cap_t, il])?, dt)?,
+            up_tmp: b.alloc(Shape::new(&[cap_t, il])?, dt)?,
+            mlp_act: b.alloc(Shape::new(&[cap_t, il])?, dt)?,
         })
     }
 
-    fn matches(&self, t: usize, h: usize, q_dim: usize, kv_dim: usize, inter_local: usize, dt: DType) -> bool {
+    fn matches(
+        &self,
+        t: usize,
+        h: usize,
+        q_dim: usize,
+        kv_dim: usize,
+        inter_local: usize,
+        dt: DType,
+    ) -> bool {
         self.cap_t >= t
             && self.h == h
-            && self.q_dim == q_dim
-            && self.kv_dim == kv_dim
-            && self.inter_local == inter_local
+            && self.q_dim >= q_dim
+            && self.kv_dim >= kv_dim
+            && self.inter_local >= inter_local
             && self.dt == dt
     }
 }
@@ -72,6 +88,8 @@ impl StepScratchpad {
 enum QkvProj {
     Fused(Linear),
     Unfused { q: Linear, k: Linear, v: Linear },
+    KEqV { q: Linear, k: Linear },
+    QOnlySharedKv(Linear),
 }
 
 enum MlpProj {
@@ -79,19 +97,63 @@ enum MlpProj {
     Unfused { gate: Linear, up: Linear },
 }
 
-struct TransformerLayer {
-    input_layernorm: Tensor,
+struct DenseMlpLayer {
+    gate_up: MlpProj,
+    down_proj: Linear,
+    inter_local: usize,
+}
+
+struct StandardGqaLayer {
+    local_q_heads: usize,
+    local_kv_heads: usize,
+    head_dim: usize,
     qkv: QkvProj,
+    q_gate_proj: Option<Linear>,
     q_norm: Option<Tensor>,
     k_norm: Option<Tensor>,
     o_proj: Linear,
-    post_attention_layernorm: Tensor,
-    gate_up: MlpProj,
-    down_proj: Linear,
+    rope_cfg: RopeConfig,
+    is_nope: bool,
+    kv_shared: bool,
+    sliding_window: Option<usize>,
+    attn_scale: f32,
+    attn_temp_tuning: Option<(f32, f32)>,
+    attention_sinks: Option<Vec<f32>>,
 }
 
-/// Unified Transformer Decoder supporting Llama, Mistral, Qwen2/2.5, Qwen3, Gemma 2/3,
-/// with optional Tensor Parallelism (`TP`) and Pipeline Parallelism (`PP`).
+enum TokenMixer {
+    StandardGqa(Box<StandardGqaLayer>),
+    Mla(Box<MultiHeadLatentAttn>),
+    GatedDeltaNet(Box<GatedDeltaNetLayer>),
+    LightningLinear(Box<LightningLinearAttnLayer>),
+    Mamba2(Box<Mamba2SsmLayer>),
+}
+
+enum ChannelMixer {
+    DenseMlp(DenseMlpLayer),
+    SparseMoE(Box<SparseMoE>),
+    ParallelDenseAndMoE {
+        dense: DenseMlpLayer,
+        moe: Box<SparseMoE>,
+        pre_ffn_norm: Option<Tensor>,
+        post_ffn_norm_1: Option<Tensor>,
+        post_ffn_norm_2: Option<Tensor>,
+    },
+}
+
+struct TransformerLayer {
+    input_layernorm: Tensor,
+    token_mixer: TokenMixer,
+    post_attention_layernorm: Tensor,
+    pre_feedforward_layernorm: Option<Tensor>,
+    post_feedforward_layernorm: Option<Tensor>,
+    channel_mixer: ChannelMixer,
+    layer_scalar: Option<f32>,
+}
+
+/// Composable 2026 Transformer Decoder supporting Llama 3/4, Qwen 2/3/3.5/3.6/3.8/Next,
+/// Gemma 2/3/4, DeepSeek-V3/V4, GLM-5, Kimi K2/K3, GPT-OSS, Mistral-3, Nemotron-3, Granite-4,
+/// MiniMax-M2/M3, ERNIE-4.5/5, SmolLM3, Cohere2, and Jamba with TP & PP.
 pub struct DecoderTransformer {
     pub config: ModelConfig,
     pub backend: Arc<dyn ComputeBackend>,
@@ -101,16 +163,86 @@ pub struct DecoderTransformer {
     pub end_layer: usize,
     pub local_q_heads: usize,
     pub local_kv_heads: usize,
+    pub max_q_dim: usize,
+    pub max_kv_dim: usize,
     embed_tokens: Option<Tensor>,
     layers: Vec<TransformerLayer>,
     final_norm: Option<Tensor>,
     lm_head: Option<Linear>,
-    rope_cfg: RopeConfig,
-    attn_scale: f32,
     scratch: Mutex<Option<StepScratchpad>>,
 }
 
+fn make_synth_tensor(
+    b: &dyn ComputeBackend,
+    rows: usize,
+    cols: usize,
+    salt: u64,
+    dt: DType,
+) -> Result<Tensor> {
+    let n = rows * cols;
+    let mut vals = Vec::with_capacity(n);
+    let mut st = salt.wrapping_mul(6364136223846793005).wrapping_add(1) | 1;
+    let scale = 1.0f32 / (cols as f32).sqrt().max(1.0);
+    for _ in 0..n {
+        st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let u = (((st >> 33) as f32) / (u32::MAX as f32)) * 2.0 - 1.0;
+        vals.push(u * scale * 0.5);
+    }
+    let f = b.from_host_bytes(bytemuck::cast_slice(&vals), Shape::new(&[rows, cols])?, DType::F32)?;
+    if dt == DType::F32 {
+        Ok(f)
+    } else {
+        let mut o = b.alloc(Shape::new(&[rows, cols])?, dt)?;
+        b.cast_dtype(&f, &mut o)?;
+        Ok(o)
+    }
+}
+
+fn make_synth_ones(b: &dyn ComputeBackend, len: usize, dt: DType) -> Result<Tensor> {
+    let f = b.from_host_bytes(
+        bytemuck::cast_slice(&vec![1.0f32; len]),
+        Shape::new(&[len])?,
+        DType::F32,
+    )?;
+    if dt == DType::F32 {
+        Ok(f)
+    } else {
+        let mut o = b.alloc(Shape::new(&[len])?, dt)?;
+        b.cast_dtype(&f, &mut o)?;
+        Ok(o)
+    }
+}
+
+fn layer_rope_cfg(config: &ModelConfig, kind: LayerKind, head_dim: usize) -> RopeConfig {
+    let is_global = kind.is_global_attention();
+    let theta = if is_global {
+        config.global_rope_theta.unwrap_or(config.rope_theta)
+    } else {
+        config.rope_theta
+    };
+    let partial = if is_global {
+        config
+            .global_partial_rotary_factor
+            .unwrap_or(config.partial_rotary_factor)
+    } else {
+        config.partial_rotary_factor
+    };
+    let mut rot_dim = ((head_dim as f32) * partial.clamp(0.05, 1.0)).round() as usize;
+    rot_dim = (rot_dim & !1usize).max(2).min(head_dim);
+    RopeConfig {
+        theta,
+        rotary_dim: rot_dim,
+        style: config.rope_style,
+        scaling: config.rope_scaling.clone(),
+    }
+}
+
 impl DecoderTransformer {
+    pub fn kv_layer_specs(&self) -> Vec<KvLayerSpec> {
+        self.config
+            .kv_layer_specs(self.start_layer, self.end_layer, self.tp_comm.world_size())
+    }
+
     pub fn load(
         config: ModelConfig,
         source: &WeightSource,
@@ -123,146 +255,366 @@ impl DecoderTransformer {
         let pp_rank = pp_comm.rank();
         let pp_size = pp_comm.world_size();
 
-        if config.num_attention_heads % tp_size != 0 || config.num_key_value_heads % tp_size != 0 {
+        if config.num_attention_heads % tp_size != 0 {
             return Err(RinferError::ConfigError(format!(
-                "heads (q={}, kv={}) not divisible by tp_size={}",
-                config.num_attention_heads, config.num_key_value_heads, tp_size
+                "q_heads {} not divisible by tp_size={tp_size}",
+                config.num_attention_heads
             )));
         }
 
         let layers_per_stage = config.num_hidden_layers.div_ceil(pp_size);
         let start_layer = (pp_rank * layers_per_stage).min(config.num_hidden_layers);
         let end_layer = ((pp_rank + 1) * layers_per_stage).min(config.num_hidden_layers);
+        let num_local = end_layer - start_layer;
 
         let local_q_heads = config.num_attention_heads / tp_size;
-        let local_kv_heads = config.num_key_value_heads / tp_size;
+        let local_kv_heads = config.layer_kv_heads(0, tp_size);
 
         let embed_tokens = if pp_rank == 0 {
-            Some(source.load_tensor("model.embed_tokens.weight", backend.as_ref())?)
+            if source.contains("model.embed_tokens.weight") {
+                Some(source.load_tensor("model.embed_tokens.weight", backend.as_ref())?)
+            } else {
+                Some(source.load_tensor("model.language_model.embed_tokens.weight", backend.as_ref())?)
+            }
         } else {
             None
         };
 
-        let mut layers = Vec::with_capacity(end_layer - start_layer);
+        let prefix_root = if source.contains("model.layers.0.input_layernorm.weight") {
+            "model"
+        } else {
+            "model.language_model"
+        };
+
+        let mut max_q_dim = 1usize;
+        let mut max_kv_dim = 1usize;
+        let mut layers = Vec::with_capacity(num_local);
+
         for l in start_layer..end_layer {
-            let p = format!("model.layers.{l}");
+            let p = format!("{prefix_root}.layers.{l}");
             let input_layernorm =
                 source.load_tensor(&format!("{p}.input_layernorm.weight"), backend.as_ref())?;
-            let q_lin = load_linear(
-                source,
-                &format!("{p}.self_attn.q_proj"),
-                config.attention_bias,
-                ParallelMode::ColumnParallel,
-                tp_rank,
-                tp_size,
-                backend.as_ref(),
-            )?;
-            let k_lin = load_linear(
-                source,
-                &format!("{p}.self_attn.k_proj"),
-                config.attention_bias,
-                ParallelMode::ColumnParallel,
-                tp_rank,
-                tp_size,
-                backend.as_ref(),
-            )?;
-            let v_lin = load_linear(
-                source,
-                &format!("{p}.self_attn.v_proj"),
-                config.attention_bias,
-                ParallelMode::ColumnParallel,
-                tp_rank,
-                tp_size,
-                backend.as_ref(),
-            )?;
-            let qkv = match try_fuse_linears(vec![q_lin, k_lin, v_lin], backend.as_ref())? {
-                Ok(fused) => QkvProj::Fused(fused),
-                Err(mut v) => {
-                    let v_p = v.pop().unwrap();
-                    let k_p = v.pop().unwrap();
-                    let q_p = v.pop().unwrap();
-                    QkvProj::Unfused {
-                        q: q_p,
-                        k: k_p,
-                        v: v_p,
+            let kind = config.effective_layer_kind(l);
+
+            let token_mixer = match kind {
+                LayerKind::MultiHeadLatentAttn => TokenMixer::Mla(Box::new(
+                    MultiHeadLatentAttn::load(
+                        source,
+                        &p,
+                        local_q_heads,
+                        config.q_lora_rank,
+                        config.kv_lora_rank.unwrap_or(512),
+                        config.qk_nope_head_dim,
+                        config.qk_rope_head_dim,
+                        config.v_head_dim,
+                        layer_rope_cfg(&config, kind, config.qk_rope_head_dim.max(2)),
+                        config.rms_norm_eps,
+                        tp_rank,
+                        tp_size,
+                        backend.as_ref(),
+                    )?,
+                )),
+                LayerKind::GatedDeltaNet => TokenMixer::GatedDeltaNet(Box::new(
+                    GatedDeltaNetLayer::load(
+                        source,
+                        &p,
+                        config.linear_num_key_heads.max(1),
+                        config.linear_num_value_heads.max(1),
+                        config.linear_key_head_dim.max(1),
+                        config.linear_value_head_dim.max(1),
+                        config.linear_conv_kernel_dim,
+                        num_local,
+                        tp_rank,
+                        tp_size,
+                        backend.as_ref(),
+                    )?,
+                )),
+                LayerKind::Mamba2 => TokenMixer::Mamba2(Box::new(Mamba2SsmLayer::load(
+                    source,
+                    &p,
+                    config.mamba_num_heads.max(1),
+                    config.mamba_head_dim.max(1),
+                    config.ssm_state_size,
+                    config.mamba_d_conv,
+                    config.mamba_n_groups,
+                    num_local,
+                    tp_rank,
+                    tp_size,
+                    backend.as_ref(),
+                )?)),
+                LayerKind::LightningLinearAttn => {
+                    return Err(RinferError::Unsupported(
+                        "LightningLinearAttn real checkpoint loading requires checkpoint inspection".into(),
+                    ));
+                }
+                _ => {
+                    let hd = config.layer_head_dim(l);
+                    let kv_h = config.layer_kv_heads(l, tp_size);
+                    max_q_dim = max_q_dim.max(local_q_heads * hd);
+                    max_kv_dim = max_kv_dim.max(kv_h * hd);
+
+                    let q_lin = load_linear(
+                        source,
+                        &format!("{p}.self_attn.q_proj"),
+                        config.attention_bias,
+                        ParallelMode::ColumnParallel,
+                        tp_rank,
+                        tp_size,
+                        backend.as_ref(),
+                    )?;
+
+                    let is_shared = config
+                        .kv_shared_source_global(l)
+                        .is_some_and(|sg| sg >= start_layer && sg < l);
+                    let qkv = if is_shared && !source.contains(&format!("{p}.self_attn.k_proj.weight")) {
+                        QkvProj::QOnlySharedKv(q_lin)
+                    } else if config.attention_k_eq_v && !source.contains(&format!("{p}.self_attn.v_proj.weight")) {
+                        let k_lin = load_linear(
+                            source,
+                            &format!("{p}.self_attn.k_proj"),
+                            config.attention_bias,
+                            ParallelMode::ColumnParallel,
+                            tp_rank,
+                            tp_size,
+                            backend.as_ref(),
+                        )?;
+                        QkvProj::KEqV { q: q_lin, k: k_lin }
+                    } else {
+                        let k_lin = load_linear(
+                            source,
+                            &format!("{p}.self_attn.k_proj"),
+                            config.attention_bias,
+                            ParallelMode::ColumnParallel,
+                            tp_rank,
+                            tp_size,
+                            backend.as_ref(),
+                        )?;
+                        let v_lin = load_linear(
+                            source,
+                            &format!("{p}.self_attn.v_proj"),
+                            config.attention_bias,
+                            ParallelMode::ColumnParallel,
+                            tp_rank,
+                            tp_size,
+                            backend.as_ref(),
+                        )?;
+                        match try_fuse_linears(vec![q_lin, k_lin, v_lin], backend.as_ref())? {
+                            Ok(fused) => QkvProj::Fused(fused),
+                            Err(mut v) => {
+                                let vp = v.pop().unwrap();
+                                let kp = v.pop().unwrap();
+                                let qp = v.pop().unwrap();
+                                QkvProj::Unfused { q: qp, k: kp, v: vp }
+                            }
+                        }
+                    };
+
+                    let q_gate_proj = if config.attn_output_gate
+                        && source.contains(&format!("{p}.self_attn.q_gate_proj.weight"))
+                    {
+                        Some(load_linear(
+                            source,
+                            &format!("{p}.self_attn.q_gate_proj"),
+                            config.attention_bias,
+                            ParallelMode::ColumnParallel,
+                            tp_rank,
+                            tp_size,
+                            backend.as_ref(),
+                        )?)
+                    } else {
+                        None
+                    };
+
+                    let q_norm = if source.contains(&format!("{p}.self_attn.q_norm.weight")) {
+                        Some(source.load_tensor(&format!("{p}.self_attn.q_norm.weight"), backend.as_ref())?)
+                    } else {
+                        None
+                    };
+                    let k_norm = if !is_shared && source.contains(&format!("{p}.self_attn.k_norm.weight")) {
+                        Some(source.load_tensor(&format!("{p}.self_attn.k_norm.weight"), backend.as_ref())?)
+                    } else {
+                        None
+                    };
+                    let o_proj = load_linear(
+                        source,
+                        &format!("{p}.self_attn.o_proj"),
+                        config.attention_bias,
+                        ParallelMode::RowParallel,
+                        tp_rank,
+                        tp_size,
+                        backend.as_ref(),
+                    )?;
+                    let attention_sinks = if config.attention_sinks
+                        && source.contains(&format!("{p}.self_attn.sinks"))
+                    {
+                        let st = source.load_tensor(&format!("{p}.self_attn.sinks"), backend.as_ref())?;
+                        let raw = backend.copy_to_host(&st)?;
+                        Some((0..st.numel()).map(|i| read_f32_elem(&raw, i, st.dtype)).collect())
+                    } else {
+                        None
+                    };
+
+                    let attn_scale = if let Some(sc) = config.query_pre_attn_scalar {
+                        1.0 / sc.sqrt()
+                    } else {
+                        1.0 / (hd as f32).sqrt()
+                    };
+                    let layer_swa = match kind {
+                        LayerKind::SlidingAttention => config.sliding_window,
+                        LayerKind::ChunkedAttention => config.attention_chunk_size,
+                        _ => None,
+                    };
+                    let attn_temp_tuning = if config.attn_temperature_tuning && kind == LayerKind::NoPeAttention {
+                        Some((config.attn_scale_factor, config.floor_scale))
+                    } else {
+                        None
+                    };
+
+                    TokenMixer::StandardGqa(Box::new(StandardGqaLayer {
+                        local_q_heads,
+                        local_kv_heads: kv_h,
+                        head_dim: hd,
+                        qkv,
+                        q_gate_proj,
+                        q_norm,
+                        k_norm,
+                        o_proj,
+                        rope_cfg: layer_rope_cfg(&config, kind, hd),
+                        is_nope: kind == LayerKind::NoPeAttention,
+                        kv_shared: is_shared,
+                        sliding_window: layer_swa,
+                        attn_scale,
+                        attn_temp_tuning,
+                        attention_sinks,
+                    }))
+                }
+            };
+
+            let post_attention_layernorm = source
+                .load_tensor(&format!("{p}.post_attention_layernorm.weight"), backend.as_ref())?;
+            let pre_feedforward_layernorm = if source.contains(&format!("{p}.pre_feedforward_layernorm.weight")) {
+                Some(source.load_tensor(&format!("{p}.pre_feedforward_layernorm.weight"), backend.as_ref())?)
+            } else {
+                None
+            };
+            let post_feedforward_layernorm = if source.contains(&format!("{p}.post_feedforward_layernorm.weight")) {
+                Some(source.load_tensor(&format!("{p}.post_feedforward_layernorm.weight"), backend.as_ref())?)
+            } else {
+                None
+            };
+
+            let load_dense = || -> Result<DenseMlpLayer> {
+                let gate_lin = load_linear(
+                    source,
+                    &format!("{p}.mlp.gate_proj"),
+                    false,
+                    ParallelMode::ColumnParallel,
+                    tp_rank,
+                    tp_size,
+                    backend.as_ref(),
+                )?;
+                let up_lin = load_linear(
+                    source,
+                    &format!("{p}.mlp.up_proj"),
+                    false,
+                    ParallelMode::ColumnParallel,
+                    tp_rank,
+                    tp_size,
+                    backend.as_ref(),
+                )?;
+                let inter_local = gate_lin.out_features;
+                let gate_up = match try_fuse_linears(vec![gate_lin, up_lin], backend.as_ref())? {
+                    Ok(fused) => MlpProj::Fused(fused),
+                    Err(mut v) => {
+                        let up = v.pop().unwrap();
+                        let gate = v.pop().unwrap();
+                        MlpProj::Unfused { gate, up }
                     }
-                }
+                };
+                let down_proj = load_linear(
+                    source,
+                    &format!("{p}.mlp.down_proj"),
+                    false,
+                    ParallelMode::RowParallel,
+                    tp_rank,
+                    tp_size,
+                    backend.as_ref(),
+                )?;
+                Ok(DenseMlpLayer {
+                    gate_up,
+                    down_proj,
+                    inter_local,
+                })
             };
 
-            let q_norm = if config.use_qk_norm && source.contains(&format!("{p}.self_attn.q_norm.weight")) {
-                Some(source.load_tensor(&format!("{p}.self_attn.q_norm.weight"), backend.as_ref())?)
-            } else {
-                None
-            };
-            let k_norm = if config.use_qk_norm && source.contains(&format!("{p}.self_attn.k_norm.weight")) {
-                Some(source.load_tensor(&format!("{p}.self_attn.k_norm.weight"), backend.as_ref())?)
-            } else {
-                None
-            };
-
-            let o_proj = load_linear(
-                source,
-                &format!("{p}.self_attn.o_proj"),
-                false,
-                ParallelMode::RowParallel,
-                tp_rank,
-                tp_size,
-                backend.as_ref(),
-            )?;
-            let post_attention_layernorm = source.load_tensor(
-                &format!("{p}.post_attention_layernorm.weight"),
-                backend.as_ref(),
-            )?;
-            let gate_lin = load_linear(
-                source,
-                &format!("{p}.mlp.gate_proj"),
-                false,
-                ParallelMode::ColumnParallel,
-                tp_rank,
-                tp_size,
-                backend.as_ref(),
-            )?;
-            let up_lin = load_linear(
-                source,
-                &format!("{p}.mlp.up_proj"),
-                false,
-                ParallelMode::ColumnParallel,
-                tp_rank,
-                tp_size,
-                backend.as_ref(),
-            )?;
-            let gate_up = match try_fuse_linears(vec![gate_lin, up_lin], backend.as_ref())? {
-                Ok(fused) => MlpProj::Fused(fused),
-                Err(mut v) => {
-                    let up = v.pop().unwrap();
-                    let gate = v.pop().unwrap();
-                    MlpProj::Unfused { gate, up }
+            let channel_mixer = if config.is_moe_layer(l) && config.parallel_dense_and_moe {
+                let dense = load_dense()?;
+                let moe = SparseMoE::load(
+                    source,
+                    &p,
+                    config.hidden_size,
+                    config.moe_intermediate_size.unwrap_or(config.intermediate_size),
+                    config.shared_expert_intermediate_size,
+                    config.num_experts,
+                    config.num_experts_per_tok,
+                    config.moe_router_kind,
+                    config.moe_has_e_score_correction_bias,
+                    config.moe_norm_topk_prob,
+                    config.moe_routed_scaling_factor,
+                    config.moe_swiglu_limit,
+                    config.hidden_act,
+                    tp_rank,
+                    tp_size,
+                    backend.as_ref(),
+                )?;
+                ChannelMixer::ParallelDenseAndMoE {
+                    dense,
+                    moe: Box::new(moe),
+                    pre_ffn_norm: None,
+                    post_ffn_norm_1: None,
+                    post_ffn_norm_2: None,
                 }
+            } else if config.is_moe_layer(l) {
+                ChannelMixer::SparseMoE(Box::new(SparseMoE::load(
+                    source,
+                    &p,
+                    config.hidden_size,
+                    config.moe_intermediate_size.unwrap_or(config.intermediate_size),
+                    config.shared_expert_intermediate_size,
+                    config.num_experts,
+                    config.num_experts_per_tok,
+                    config.moe_router_kind,
+                    config.moe_has_e_score_correction_bias,
+                    config.moe_norm_topk_prob,
+                    config.moe_routed_scaling_factor,
+                    config.moe_swiglu_limit,
+                    config.hidden_act,
+                    tp_rank,
+                    tp_size,
+                    backend.as_ref(),
+                )?))
+            } else {
+                ChannelMixer::DenseMlp(load_dense()?)
             };
-            let down_proj = load_linear(
-                source,
-                &format!("{p}.mlp.down_proj"),
-                false,
-                ParallelMode::RowParallel,
-                tp_rank,
-                tp_size,
-                backend.as_ref(),
-            )?;
 
             layers.push(TransformerLayer {
                 input_layernorm,
-                qkv,
-                q_norm,
-                k_norm,
-                o_proj,
+                token_mixer,
                 post_attention_layernorm,
-                gate_up,
-                down_proj,
+                pre_feedforward_layernorm,
+                post_feedforward_layernorm,
+                channel_mixer,
+                layer_scalar: None,
             });
         }
 
         let (final_norm, lm_head) = if pp_rank == pp_size - 1 {
-            let norm = source.load_tensor("model.norm.weight", backend.as_ref())?;
+            let norm_key = if source.contains(&format!("{prefix_root}.norm.weight")) {
+                format!("{prefix_root}.norm.weight")
+            } else {
+                "model.norm.weight".into()
+            };
+            let norm = source.load_tensor(&norm_key, backend.as_ref())?;
             let head = if source.contains("lm_head.weight") {
                 load_linear(
                     source,
@@ -275,8 +627,8 @@ impl DecoderTransformer {
                 )?
             } else if config.tie_word_embeddings {
                 let emb = match &embed_tokens {
-                    Some(e) => e.clone(),
-                    None => source.load_tensor("model.embed_tokens.weight", backend.as_ref())?,
+                    Some(t) => t.clone(),
+                    None => source.load_tensor(&format!("{prefix_root}.embed_tokens.weight"), backend.as_ref())?,
                 };
                 Linear::from_dense(emb, None, ParallelMode::Replicated)?
             } else {
@@ -289,14 +641,6 @@ impl DecoderTransformer {
             (None, None)
         };
 
-        let rope_cfg = RopeConfig {
-            theta: config.rope_theta,
-            rotary_dim: config.head_dim,
-            style: config.rope_style,
-            scaling: config.rope_scaling.clone(),
-        };
-        let attn_scale = 1.0f32 / (config.head_dim as f32).sqrt();
-
         Ok(Self {
             config,
             backend,
@@ -306,17 +650,18 @@ impl DecoderTransformer {
             end_layer,
             local_q_heads,
             local_kv_heads,
+            max_q_dim,
+            max_kv_dim,
             embed_tokens,
             layers,
             final_norm,
             lm_head,
-            rope_cfg,
-            attn_scale,
             scratch: Mutex::new(None),
         })
     }
 
-    /// Builds a deterministic synthetic transformer (or TP/PP shard) for unit & parity tests.
+    /// Builds a deterministic synthetic transformer (or TP/PP shard) supporting ALL 2026
+    /// layer types (`GatedDeltaNet`, `Mamba2`, `LightningLinearAttn`, `MLA`, `Gemma 4`, `Llama 4`, `GPT-OSS`, `SparseMoE`).
     pub fn from_synthetic(
         config: ModelConfig,
         backend: Arc<dyn ComputeBackend>,
@@ -328,120 +673,286 @@ impl DecoderTransformer {
         let tp_size = tp_comm.world_size();
         let pp_rank = pp_comm.rank();
         let pp_size = pp_comm.world_size();
+        let dt = config.compute_dtype;
 
         let layers_per_stage = config.num_hidden_layers.div_ceil(pp_size);
         let start_layer = (pp_rank * layers_per_stage).min(config.num_hidden_layers);
         let end_layer = ((pp_rank + 1) * layers_per_stage).min(config.num_hidden_layers);
-        let local_q_heads = config.num_attention_heads / tp_size;
-        let local_kv_heads = config.num_key_value_heads / tp_size;
+        let num_local = end_layer - start_layer;
 
-        let make_tensor = |rows: usize, cols: usize, salt: u64, row_off: usize, col_off: usize, full_cols: usize| -> Result<Tensor> {
-            let mut data = vec![0.0f32; rows * cols];
-            for r in 0..rows {
-                for c in 0..cols {
-                    let gr = row_off + r;
-                    let gc = col_off + c;
-                    let x = ((seed ^ salt).wrapping_mul(6364136223846793005).wrapping_add((gr * full_cols + gc) as u64)) % 997;
-                    data[r * cols + c] = (x as f32 / 997.0 - 0.5) * 0.2;
-                }
-            }
-            let f32_t = backend.from_host_bytes(bytemuck::cast_slice(&data), Shape::new(&[rows, cols])?, DType::F32)?;
-            if config.compute_dtype == DType::F32 {
-                Ok(f32_t)
+        let local_q_heads = config.num_attention_heads / tp_size;
+        let local_kv_heads = config.layer_kv_heads(0, tp_size);
+        let h = config.hidden_size;
+        let inter_full = config.intermediate_size;
+        let inter_local = inter_full / tp_size;
+
+        let make_col = |full_out: usize, in_f: usize, salt: u64| -> Result<Linear> {
+            let full = make_synth_tensor(backend.as_ref(), full_out, in_f, salt, dt)?;
+            if tp_size == 1 {
+                Linear::from_dense(full, None, ParallelMode::ColumnParallel)
             } else {
-                let mut out = backend.alloc(Shape::new(&[rows, cols])?, config.compute_dtype)?;
-                backend.cast_dtype(&f32_t, &mut out)?;
-                Ok(out)
+                let s = full_out / tp_size;
+                let sub = full.slice_outer(tp_rank * s, (tp_rank + 1) * s)?;
+                let mut cp = backend.alloc(Shape::new(&[s, in_f])?, dt)?;
+                backend.copy_tensor(&sub, &mut cp)?;
+                Linear::from_dense(cp, None, ParallelMode::ColumnParallel)
             }
         };
-        let make_ones = |len: usize| -> Result<Tensor> {
-            let data = vec![1.0f32; len];
-            let f32_t = backend.from_host_bytes(bytemuck::cast_slice(&data), Shape::new(&[len])?, DType::F32)?;
-            if config.compute_dtype == DType::F32 {
-                Ok(f32_t)
-            } else {
-                let mut out = backend.alloc(Shape::new(&[len])?, config.compute_dtype)?;
-                backend.cast_dtype(&f32_t, &mut out)?;
-                Ok(out)
+        let make_row = |out_f: usize, full_in: usize, salt: u64| -> Result<Linear> {
+            let mut st = salt.wrapping_mul(6364136223846793005).wrapping_add(1) | 1;
+            let scale = 1.0f32 / (full_in as f32).sqrt().max(1.0);
+            let s_in = full_in / tp_size;
+            let c0 = tp_rank * s_in;
+            let mut vals = vec![0.0f32; out_f * s_in];
+            for r in 0..out_f {
+                for c in 0..full_in {
+                    st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let u = (((st >> 33) as f32) / (u32::MAX as f32)) * 2.0 - 1.0;
+                    if c >= c0 && c < c0 + s_in {
+                        vals[r * s_in + (c - c0)] = u * scale * 0.5;
+                    }
+                }
             }
+            let f = backend.from_host_bytes(bytemuck::cast_slice(&vals), Shape::new(&[out_f, s_in])?, DType::F32)?;
+            let t = if dt == DType::F32 { f } else {
+                let mut o = backend.alloc(Shape::new(&[out_f, s_in])?, dt)?;
+                backend.cast_dtype(&f, &mut o)?;
+                o
+            };
+            Linear::from_dense(t, None, ParallelMode::RowParallel)
         };
 
         let embed_tokens = if pp_rank == 0 {
-            Some(make_tensor(config.vocab_size, config.hidden_size, 1, 0, 0, config.hidden_size)?)
+            Some(make_synth_tensor(backend.as_ref(), config.vocab_size, h, seed + 1, dt)?)
         } else {
             None
         };
 
-        let h = config.hidden_size;
-        let q_dim = config.num_attention_heads * config.head_dim;
-        let kv_dim = config.num_key_value_heads * config.head_dim;
-        let q_local = local_q_heads * config.head_dim;
-        let kv_local = local_kv_heads * config.head_dim;
-        let inter_local = config.intermediate_size / tp_size;
+        let mut max_q_dim = 1usize;
+        let mut max_kv_dim = 1usize;
+        let mut layers = Vec::with_capacity(num_local);
 
-        let mut layers = Vec::new();
         for l in start_layer..end_layer {
-            let salt = (l as u64 + 1) * 100;
-            let q_lin = Linear::from_dense(
-                make_tensor(q_local, h, salt + 1, tp_rank * q_local, 0, h)?,
-                None,
-                ParallelMode::ColumnParallel,
-            )?;
-            let k_lin = Linear::from_dense(
-                make_tensor(kv_local, h, salt + 2, tp_rank * kv_local, 0, h)?,
-                None,
-                ParallelMode::ColumnParallel,
-            )?;
-            let v_lin = Linear::from_dense(
-                make_tensor(kv_local, h, salt + 3, tp_rank * kv_local, 0, h)?,
-                None,
-                ParallelMode::ColumnParallel,
-            )?;
-            let qkv = match try_fuse_linears(vec![q_lin, k_lin, v_lin], backend.as_ref())? {
-                Ok(f) => QkvProj::Fused(f),
-                Err(_) => unreachable!(),
+            let ls = seed + (l as u64 + 1) * 100;
+            let kind = config.effective_layer_kind(l);
+
+            let token_mixer = match kind {
+                LayerKind::MultiHeadLatentAttn => TokenMixer::Mla(Box::new(
+                    MultiHeadLatentAttn::from_synthetic(
+                        h,
+                        local_q_heads,
+                        config.q_lora_rank,
+                        config.kv_lora_rank.unwrap_or(16),
+                        config.qk_nope_head_dim.max(8),
+                        config.qk_rope_head_dim.max(8),
+                        config.v_head_dim.max(8),
+                        layer_rope_cfg(&config, kind, config.qk_rope_head_dim.max(8)),
+                        config.rms_norm_eps,
+                        backend.as_ref(),
+                        dt,
+                        ls,
+                    )?,
+                )),
+                LayerKind::GatedDeltaNet => TokenMixer::GatedDeltaNet(Box::new(
+                    GatedDeltaNetLayer::from_synthetic(
+                        h,
+                        config.linear_num_key_heads.max(2),
+                        config.linear_num_value_heads.max(4),
+                        config.linear_key_head_dim.max(8),
+                        config.linear_value_head_dim.max(8),
+                        config.linear_conv_kernel_dim.max(2),
+                        num_local,
+                        backend.as_ref(),
+                        dt,
+                        ls,
+                    )?,
+                )),
+                LayerKind::LightningLinearAttn => TokenMixer::LightningLinear(Box::new(
+                    LightningLinearAttnLayer::from_synthetic(
+                        h,
+                        config.num_attention_heads.max(2),
+                        config.head_dim.max(8),
+                        num_local,
+                        backend.as_ref(),
+                        dt,
+                        ls,
+                    )?,
+                )),
+                LayerKind::Mamba2 => TokenMixer::Mamba2(Box::new(
+                    Mamba2SsmLayer::from_synthetic(
+                        h,
+                        config.mamba_num_heads.max(4),
+                        config.mamba_head_dim.max(8),
+                        config.ssm_state_size.max(8),
+                        config.mamba_d_conv.max(2),
+                        config.mamba_n_groups.max(1),
+                        num_local,
+                        backend.as_ref(),
+                        dt,
+                        ls,
+                    )?,
+                )),
+                _ => {
+                    let hd = config.layer_head_dim(l);
+                    let full_kv_h = if kind.is_global_attention() {
+                        config.num_global_key_value_heads.unwrap_or(config.num_key_value_heads)
+                    } else {
+                        config.num_key_value_heads
+                    };
+                    let kv_h = config.layer_kv_heads(l, tp_size);
+                    max_q_dim = max_q_dim.max(local_q_heads * hd);
+                    max_kv_dim = max_kv_dim.max(kv_h * hd);
+
+                    let q = make_col(config.num_attention_heads * hd, h, ls + 1)?;
+                    let is_shared = config
+                        .kv_shared_source_global(l)
+                        .is_some_and(|sg| sg >= start_layer && sg < l);
+                    let qkv = if is_shared {
+                        QkvProj::QOnlySharedKv(q)
+                    } else if config.attention_k_eq_v {
+                        let k = make_col(full_kv_h * hd, h, ls + 2)?;
+                        QkvProj::KEqV { q, k }
+                    } else {
+                        let k = make_col(full_kv_h * hd, h, ls + 2)?;
+                        let v = make_col(full_kv_h * hd, h, ls + 3)?;
+                        match try_fuse_linears(vec![q, k, v], backend.as_ref())? {
+                            Ok(f) => QkvProj::Fused(f),
+                            Err(mut vec) => {
+                                let vp = vec.pop().unwrap();
+                                let kp = vec.pop().unwrap();
+                                let qp = vec.pop().unwrap();
+                                QkvProj::Unfused { q: qp, k: kp, v: vp }
+                            }
+                        }
+                    };
+                    let q_gate_proj = if config.attn_output_gate {
+                        Some(make_col(config.num_attention_heads * hd, h, ls + 15)?)
+                    } else {
+                        None
+                    };
+                    let o_proj = make_row(h, config.num_attention_heads * hd, ls + 4)?;
+                    let layer_swa = match kind {
+                        LayerKind::SlidingAttention => config.sliding_window,
+                        LayerKind::ChunkedAttention => config.attention_chunk_size,
+                        _ => None,
+                    };
+                    let attention_sinks = if config.attention_sinks {
+                        Some((0..local_q_heads).map(|qh| 0.2 * (qh as f32 + 1.0)).collect())
+                    } else {
+                        None
+                    };
+                    TokenMixer::StandardGqa(Box::new(StandardGqaLayer {
+                        local_q_heads,
+                        local_kv_heads: kv_h,
+                        head_dim: hd,
+                        qkv,
+                        q_gate_proj,
+                        q_norm: if config.use_qk_norm {
+                            Some(make_synth_ones(backend.as_ref(), hd, dt)?)
+                        } else {
+                            None
+                        },
+                        k_norm: if config.use_qk_norm && !is_shared {
+                            Some(make_synth_ones(backend.as_ref(), hd, dt)?)
+                        } else {
+                            None
+                        },
+                        o_proj,
+                        rope_cfg: layer_rope_cfg(&config, kind, hd),
+                        is_nope: kind == LayerKind::NoPeAttention,
+                        kv_shared: is_shared,
+                        sliding_window: layer_swa,
+                        attn_scale: 1.0 / (hd as f32).sqrt(),
+                        attn_temp_tuning: if config.attn_temperature_tuning && kind == LayerKind::NoPeAttention {
+                            Some((config.attn_scale_factor, config.floor_scale))
+                        } else {
+                            None
+                        },
+                        attention_sinks,
+                    }))
+                }
             };
-            let o_proj = Linear::from_dense(
-                make_tensor(h, q_local, salt + 4, 0, tp_rank * q_local, q_dim)?,
-                None,
-                ParallelMode::RowParallel,
-            )?;
-            let gate_lin = Linear::from_dense(
-                make_tensor(inter_local, h, salt + 5, tp_rank * inter_local, 0, h)?,
-                None,
-                ParallelMode::ColumnParallel,
-            )?;
-            let up_lin = Linear::from_dense(
-                make_tensor(inter_local, h, salt + 6, tp_rank * inter_local, 0, h)?,
-                None,
-                ParallelMode::ColumnParallel,
-            )?;
-            let gate_up = match try_fuse_linears(vec![gate_lin, up_lin], backend.as_ref())? {
-                Ok(f) => MlpProj::Fused(f),
-                Err(_) => unreachable!(),
+
+            let mk_dense = || -> Result<DenseMlpLayer> {
+                let gate = make_col(inter_full, h, ls + 5)?;
+                let up = make_col(inter_full, h, ls + 6)?;
+                let gate_up = match try_fuse_linears(vec![gate, up], backend.as_ref())? {
+                    Ok(f) => MlpProj::Fused(f),
+                    Err(mut vec) => {
+                        let u = vec.pop().unwrap();
+                        let g = vec.pop().unwrap();
+                        MlpProj::Unfused { gate: g, up: u }
+                    }
+                };
+                Ok(DenseMlpLayer {
+                    gate_up,
+                    down_proj: make_row(h, inter_full, ls + 7)?,
+                    inter_local,
+                })
             };
-            let down_proj = Linear::from_dense(
-                make_tensor(h, inter_local, salt + 7, 0, tp_rank * inter_local, config.intermediate_size)?,
-                None,
-                ParallelMode::RowParallel,
-            )?;
+
+            let channel_mixer = if config.is_moe_layer(l) && config.parallel_dense_and_moe {
+                let dense = mk_dense()?;
+                let moe = SparseMoE::from_synthetic(
+                    h,
+                    config.moe_intermediate_size.unwrap_or(inter_full),
+                    config.shared_expert_intermediate_size,
+                    config.num_experts,
+                    config.num_experts_per_tok,
+                    config.moe_router_kind,
+                    config.moe_has_e_score_correction_bias,
+                    config.moe_norm_topk_prob,
+                    config.moe_routed_scaling_factor,
+                    config.moe_swiglu_limit,
+                    config.hidden_act,
+                    backend.as_ref(),
+                    dt,
+                    ls + 50,
+                )?;
+                ChannelMixer::ParallelDenseAndMoE {
+                    dense,
+                    moe: Box::new(moe),
+                    pre_ffn_norm: Some(make_synth_ones(backend.as_ref(), h, dt)?),
+                    post_ffn_norm_1: Some(make_synth_ones(backend.as_ref(), h, dt)?),
+                    post_ffn_norm_2: Some(make_synth_ones(backend.as_ref(), h, dt)?),
+                }
+            } else if config.is_moe_layer(l) {
+                ChannelMixer::SparseMoE(Box::new(SparseMoE::from_synthetic(
+                    h,
+                    config.moe_intermediate_size.unwrap_or(inter_full),
+                    config.shared_expert_intermediate_size,
+                    config.num_experts,
+                    config.num_experts_per_tok,
+                    config.moe_router_kind,
+                    config.moe_has_e_score_correction_bias,
+                    config.moe_norm_topk_prob,
+                    config.moe_routed_scaling_factor,
+                    config.moe_swiglu_limit,
+                    config.hidden_act,
+                    backend.as_ref(),
+                    dt,
+                    ls + 50,
+                )?))
+            } else {
+                ChannelMixer::DenseMlp(mk_dense()?)
+            };
+
             layers.push(TransformerLayer {
-                input_layernorm: make_ones(h)?,
-                qkv,
-                q_norm: if config.use_qk_norm { Some(make_ones(config.head_dim)?) } else { None },
-                k_norm: if config.use_qk_norm { Some(make_ones(config.head_dim)?) } else { None },
-                o_proj,
-                post_attention_layernorm: make_ones(h)?,
-                gate_up,
-                down_proj,
+                input_layernorm: make_synth_ones(backend.as_ref(), h, dt)?,
+                token_mixer,
+                post_attention_layernorm: make_synth_ones(backend.as_ref(), h, dt)?,
+                pre_feedforward_layernorm: None,
+                post_feedforward_layernorm: None,
+                channel_mixer,
+                layer_scalar: if config.use_gemma4_norms { Some(1.0) } else { None },
             });
         }
 
         let (final_norm, lm_head) = if pp_rank == pp_size - 1 {
             (
-                Some(make_ones(h)?),
+                Some(make_synth_ones(backend.as_ref(), h, dt)?),
                 Some(Linear::from_dense(
-                    make_tensor(config.vocab_size, h, 999, 0, 0, h)?,
+                    make_synth_tensor(backend.as_ref(), config.vocab_size, h, seed + 999, dt)?,
                     None,
                     ParallelMode::Replicated,
                 )?),
@@ -449,15 +960,6 @@ impl DecoderTransformer {
         } else {
             (None, None)
         };
-
-        let rope_cfg = RopeConfig {
-            theta: config.rope_theta,
-            rotary_dim: config.head_dim,
-            style: config.rope_style,
-            scaling: config.rope_scaling.clone(),
-        };
-        let attn_scale = 1.0 / (config.head_dim as f32).sqrt();
-        let _ = kv_dim;
 
         Ok(Self {
             config,
@@ -468,20 +970,340 @@ impl DecoderTransformer {
             end_layer,
             local_q_heads,
             local_kv_heads,
+            max_q_dim,
+            max_kv_dim,
             embed_tokens,
             layers,
             final_norm,
             lm_head,
-            rope_cfg,
-            attn_scale,
             scratch: Mutex::new(None),
         })
     }
 }
 
+impl StandardGqaLayer {
+    #[allow(clippy::too_many_arguments)]
+    fn forward(
+        &self,
+        b: &dyn ComputeBackend,
+        tp_comm: &dyn Communicator,
+        norm_buf: &Tensor,
+        pos_t: &Tensor,
+        slot_t: &Tensor,
+        batch: &ForwardBatch,
+        local_l: usize,
+        rms_eps: f32,
+        prefill_meta: Option<&(Tensor, Tensor, Tensor)>,
+        decode_meta: Option<&(Tensor, Tensor)>,
+        kv_pool: &mut KvBlockPool,
+        qkv_scratch: &mut Tensor,
+        q_scratch: &mut Tensor,
+        k_scratch: &mut Tensor,
+        v_scratch: &mut Tensor,
+        attn_scratch: &mut Tensor,
+        proj_out: &mut Tensor,
+    ) -> Result<()> {
+        let t = norm_buf.shape.dim(0)?;
+        let dt = norm_buf.dtype;
+        let hd = self.head_dim;
+        let q_dim = self.local_q_heads * hd;
+        let kv_dim = self.local_kv_heads * hd;
+        let p_toks = batch.num_prefill_tokens;
+
+        let mut q_buf = q_scratch.view_reshape(&[t * q_scratch.shape.dim(1)?])?.slice_outer(0, t * q_dim)?.view_reshape(&[t, q_dim])?;
+        let mut k_buf = k_scratch.view_reshape(&[t * k_scratch.shape.dim(1)?])?.slice_outer(0, t * kv_dim)?.view_reshape(&[t, kv_dim])?;
+        let mut v_buf = v_scratch.view_reshape(&[t * v_scratch.shape.dim(1)?])?.slice_outer(0, t * kv_dim)?.view_reshape(&[t, kv_dim])?;
+        let attn_out = attn_scratch.view_reshape(&[t * attn_scratch.shape.dim(1)?])?.slice_outer(0, t * q_dim)?.view_reshape(&[t, q_dim])?;
+
+        match &self.qkv {
+            QkvProj::Fused(lin) => {
+                let total_qkv = q_dim + 2 * kv_dim;
+                let mut qkv_buf = qkv_scratch
+                    .view_reshape(&[t * qkv_scratch.shape.dim(1)?])?
+                    .slice_outer(0, t * total_qkv)?
+                    .view_reshape(&[t, total_qkv])?;
+                lin.forward(b, tp_comm, norm_buf, &mut qkv_buf)?;
+                b.split_qkv(&qkv_buf, q_dim, kv_dim, kv_dim, &mut q_buf, &mut k_buf, &mut v_buf)?;
+            }
+            QkvProj::Unfused { q, k, v } => {
+                q.forward(b, tp_comm, norm_buf, &mut q_buf)?;
+                k.forward(b, tp_comm, norm_buf, &mut k_buf)?;
+                v.forward(b, tp_comm, norm_buf, &mut v_buf)?;
+            }
+            QkvProj::KEqV { q, k } => {
+                q.forward(b, tp_comm, norm_buf, &mut q_buf)?;
+                k.forward(b, tp_comm, norm_buf, &mut k_buf)?;
+                b.copy_tensor(&k_buf, &mut v_buf)?;
+            }
+            QkvProj::QOnlySharedKv(q) => {
+                q.forward(b, tp_comm, norm_buf, &mut q_buf)?;
+            }
+        }
+
+        let mut q_3d = q_buf.view_reshape(&[t, self.local_q_heads, hd])?;
+        let mut k_3d = k_buf.view_reshape(&[t, self.local_kv_heads, hd])?;
+        let v_3d = v_buf.view_reshape(&[t, self.local_kv_heads, hd])?;
+
+        if !self.is_nope {
+            if batch.positions_3d.is_some() {
+                b.mrope(
+                    &mut q_3d,
+                    &mut k_3d,
+                    self.q_norm.as_ref(),
+                    if self.kv_shared { None } else { self.k_norm.as_ref() },
+                    pos_t,
+                    &self.rope_cfg,
+                    rms_eps,
+                )?;
+            } else {
+                b.qk_norm_rope(
+                    &mut q_3d,
+                    &mut k_3d,
+                    self.q_norm.as_ref(),
+                    if self.kv_shared { None } else { self.k_norm.as_ref() },
+                    pos_t,
+                    &self.rope_cfg,
+                    rms_eps,
+                )?;
+            }
+        } else if let (Some(qn), Some(kn)) = (&self.q_norm, &self.k_norm) {
+            let mut q2 = q_3d.view_reshape(&[t * self.local_q_heads, hd])?;
+            let q_in = q2.clone();
+            b.rmsnorm(&q_in, qn, rms_eps, 0.0, &mut q2)?;
+            if !self.kv_shared {
+                let mut k2 = k_3d.view_reshape(&[t * self.local_kv_heads, hd])?;
+                let k_in = k2.clone();
+                b.rmsnorm(&k_in, kn, rms_eps, 0.0, &mut k2)?;
+            }
+        }
+
+        // Llama 4 iRoPE position-dependent query temperature tuning
+        if let Some((sf, fl)) = self.attn_temp_tuning {
+            let qb = b.copy_to_host(&q_3d)?;
+            let mut scaled = vec![0u8; qb.len()];
+            for ti in 0..t {
+                let p = batch.positions[ti] as f32;
+                let mult = 1.0 + sf * (((p + 1.0) / fl).floor().max(1.0)).ln().max(0.0);
+                for elem in 0..(self.local_q_heads * hd) {
+                    let idx = ti * self.local_q_heads * hd + elem;
+                    write_f32_elem(&mut scaled, idx, dt, read_f32_elem(&qb, idx, dt) * mult);
+                }
+            }
+            let st = b.from_host_bytes(&scaled, q_3d.shape, dt)?;
+            b.copy_tensor(&st, &mut q_3d)?;
+        }
+
+        if !self.kv_shared {
+            b.reshape_and_cache(
+                &k_3d,
+                &v_3d,
+                &mut kv_pool.k_caches[local_l],
+                &mut kv_pool.v_caches[local_l],
+                slot_t,
+                kv_pool.kv_scale,
+            )?;
+        }
+
+        let mut attn_3d = attn_out.view_reshape(&[t, self.local_q_heads, hd])?;
+        if let Some(sinks) = &self.attention_sinks {
+            self.forward_with_sinks(b, &q_3d, batch, local_l, kv_pool, sinks, &mut attn_3d)?;
+        } else {
+            if let Some((q_starts, seq_lens, p_bt)) = prefill_meta {
+                let qp = q_3d.slice_outer(0, p_toks)?;
+                let mut op = attn_3d.slice_outer(0, p_toks)?;
+                b.paged_attention_prefill(
+                    &qp,
+                    &kv_pool.k_caches[local_l],
+                    &kv_pool.v_caches[local_l],
+                    p_bt,
+                    q_starts,
+                    seq_lens,
+                    self.attn_scale,
+                    self.sliding_window,
+                    None,
+                    kv_pool.kv_scale,
+                    &mut op,
+                )?;
+            }
+            if let Some((ctx_lens, d_bt)) = decode_meta {
+                let qd = q_3d.slice_outer(p_toks, t)?;
+                let mut od = attn_3d.slice_outer(p_toks, t)?;
+                b.paged_attention_decode(
+                    &qd,
+                    &kv_pool.k_caches[local_l],
+                    &kv_pool.v_caches[local_l],
+                    d_bt,
+                    ctx_lens,
+                    self.attn_scale,
+                    self.sliding_window,
+                    None,
+                    kv_pool.kv_scale,
+                    &mut od,
+                )?;
+            }
+        }
+
+        // Qwen3.5/3.6/3.8 optional output sigmoid gate: out *= sigmoid(q_gate_proj(x))
+        let o_in = if let Some(glin) = &self.q_gate_proj {
+            let mut gate_t = b.alloc(Shape::new(&[t, q_dim])?, dt)?;
+            glin.forward(b, tp_comm, norm_buf, &mut gate_t)?;
+            let ab = b.copy_to_host(&attn_out)?;
+            let gb = b.copy_to_host(&gate_t)?;
+            let mut gated = vec![0u8; ab.len()];
+            for i in 0..t * q_dim {
+                let av = read_f32_elem(&ab, i, dt);
+                let gv = read_f32_elem(&gb, i, dt);
+                let sig = 1.0 / (1.0 + (-gv).exp());
+                write_f32_elem(&mut gated, i, dt, av * sig);
+            }
+            b.from_host_bytes(&gated, Shape::new(&[t, q_dim])?, dt)?
+        } else {
+            attn_out
+        };
+
+        self.o_proj.forward(b, tp_comm, &o_in, proj_out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_with_sinks(
+        &self,
+        b: &dyn ComputeBackend,
+        q_3d: &Tensor,
+        batch: &ForwardBatch,
+        local_l: usize,
+        kv_pool: &KvBlockPool,
+        sinks: &[f32],
+        out_3d: &mut Tensor,
+    ) -> Result<()> {
+        let t = batch.total_tokens;
+        let dt = q_3d.dtype;
+        let kdt = kv_pool.dtype;
+        let hd = self.head_dim;
+        let bs = kv_pool.block_size;
+        let gqa = self.local_q_heads / self.local_kv_heads.max(1);
+
+        let qb = b.copy_to_host(q_3d)?;
+        let kc = b.copy_to_host(&kv_pool.k_caches[local_l])?;
+        let vc = b.copy_to_host(&kv_pool.v_caches[local_l])?;
+        let mut out_bytes = vec![0u8; t * self.local_q_heads * hd * dt.size_bytes()];
+
+        let attend_one = |ti: usize, kv_start: usize, kv_end: usize, bt_row: &[i32], dst: &mut [u8]| {
+            for qh in 0..self.local_q_heads {
+                let kvh = qh / gqa;
+                let q_off = (ti * self.local_q_heads + qh) * hd;
+                let sink_l = *sinks.get(qh).unwrap_or(&0.0);
+                let mut logits = Vec::with_capacity(kv_end.saturating_sub(kv_start));
+                let mut max_l = sink_l;
+                for pos in kv_start..kv_end {
+                    let blk = bt_row[pos / bs] as usize;
+                    let off = pos % bs;
+                    let kv_base = ((blk * self.local_kv_heads + kvh) * bs + off) * hd;
+                    let mut dot = 0.0f32;
+                    for d in 0..hd {
+                        dot += read_f32_elem(&qb, q_off + d, dt) * read_f32_elem(&kc, kv_base + d, kdt);
+                    }
+                    let l = dot * self.attn_scale;
+                    if l > max_l { max_l = l; }
+                    logits.push(l);
+                }
+                let mut denom = (sink_l - max_l).exp();
+                let mut acc = vec![0.0f32; hd];
+                for (i, pos) in (kv_start..kv_end).enumerate() {
+                    let p = (logits[i] - max_l).exp();
+                    denom += p;
+                    let blk = bt_row[pos / bs] as usize;
+                    let off = pos % bs;
+                    let kv_base = ((blk * self.local_kv_heads + kvh) * bs + off) * hd;
+                    for d in 0..hd {
+                        acc[d] += p * read_f32_elem(&vc, kv_base + d, kdt);
+                    }
+                }
+                let inv = 1.0 / denom.max(1e-12);
+                for d in 0..hd {
+                    write_f32_elem(dst, q_off + d, dt, acc[d] * inv);
+                }
+            }
+        };
+
+        // Prefill
+        let num_p = batch.prefill_seq_lens.len();
+        for s in 0..num_p {
+            let qs = batch.prefill_query_start_loc[s] as usize;
+            let qe = batch.prefill_query_start_loc[s + 1] as usize;
+            let sl = batch.prefill_seq_lens[s] as usize;
+            let chunk = qe - qs;
+            let ctx0 = sl - chunk;
+            let bt = &batch.prefill_block_tables[s * batch.prefill_max_blocks..(s + 1) * batch.prefill_max_blocks];
+            for ci in 0..chunk {
+                let ti = qs + ci;
+                let kv_end = ctx0 + ci + 1;
+                let kv_start = self.sliding_window.map_or(0, |sw| kv_end.saturating_sub(sw));
+                attend_one(ti, kv_start, kv_end, bt, &mut out_bytes);
+            }
+        }
+        // Decode
+        for d in 0..batch.num_decode_seqs {
+            let ti = batch.num_prefill_tokens + d;
+            let kv_end = batch.decode_context_lens[d] as usize;
+            let kv_start = self.sliding_window.map_or(0, |sw| kv_end.saturating_sub(sw));
+            let bt = &batch.decode_block_tables[d * batch.decode_max_blocks..(d + 1) * batch.decode_max_blocks];
+            attend_one(ti, kv_start, kv_end, bt, &mut out_bytes);
+        }
+
+        let res = b.from_host_bytes(&out_bytes, out_3d.shape, dt)?;
+        b.copy_tensor(&res, out_3d)
+    }
+}
+
+fn run_dense_mlp(
+    mlp: &DenseMlpLayer,
+    b: &dyn ComputeBackend,
+    tp_comm: &dyn Communicator,
+    hidden_act: HiddenAct,
+    norm_buf: &Tensor,
+    gate_up_scratch: &mut Tensor,
+    gate_scratch: &mut Tensor,
+    up_scratch: &mut Tensor,
+    act_scratch: &mut Tensor,
+    proj_out: &mut Tensor,
+) -> Result<()> {
+    let t = norm_buf.shape.dim(0)?;
+    let il = mlp.inter_local;
+    let mut gate_up_buf = gate_up_scratch
+        .view_reshape(&[t * gate_up_scratch.shape.dim(1)?])?
+        .slice_outer(0, t * 2 * il)?
+        .view_reshape(&[t, 2 * il])?;
+    let mut gate_tmp = gate_scratch
+        .view_reshape(&[t * gate_scratch.shape.dim(1)?])?
+        .slice_outer(0, t * il)?
+        .view_reshape(&[t, il])?;
+    let mut up_tmp = up_scratch
+        .view_reshape(&[t * up_scratch.shape.dim(1)?])?
+        .slice_outer(0, t * il)?
+        .view_reshape(&[t, il])?;
+    let mut mlp_act = act_scratch
+        .view_reshape(&[t * act_scratch.shape.dim(1)?])?
+        .slice_outer(0, t * il)?
+        .view_reshape(&[t, il])?;
+
+    match &mlp.gate_up {
+        MlpProj::Fused(lin) => {
+            lin.forward(b, tp_comm, norm_buf, &mut gate_up_buf)?;
+        }
+        MlpProj::Unfused { gate, up } => {
+            gate.forward(b, tp_comm, norm_buf, &mut gate_tmp)?;
+            up.forward(b, tp_comm, norm_buf, &mut up_tmp)?;
+            b.concat_last_dim(&gate_tmp, &up_tmp, &mut gate_up_buf)?;
+        }
+    }
+    match hidden_act {
+        HiddenAct::Silu => b.silu_mul(&gate_up_buf, &mut mlp_act)?,
+        HiddenAct::GeluTanh => b.gelu_mul(&gate_up_buf, &mut mlp_act)?,
+    }
+    mlp.down_proj.forward(b, tp_comm, &mlp_act, proj_out)
+}
+
 impl DecoderTransformer {
-    /// Forward pass returning un-synced device logits (`[num_out, vocab_size]` in `compute_dtype`),
-    /// or `None` when this stage has no outputs (`t == 0`, `num_out == 0`, or non-final PP stage).
     fn forward_logits_dt(
         &self,
         batch: &ForwardBatch,
@@ -498,12 +1320,10 @@ impl DecoderTransformer {
 
         b.begin_step()?;
 
-        // Execute any Copy-on-Write KV block copies before attention layers
         if !batch.cow_copies.is_empty() {
             b.copy_blocks(&mut kv_pool.k_caches, &mut kv_pool.v_caches, &batch.cow_copies)?;
         }
 
-        // Input hidden states: either embed_tokens / pre-merged VLM embeds on pp_rank==0, or pp_recv
         let mut hidden = b.alloc(Shape::new(&[t, h])?, dt)?;
         if self.pp_comm.rank() == 0 {
             if let Some(embeds_f32) = &batch.input_embeds_f32 {
@@ -529,7 +1349,6 @@ impl DecoderTransformer {
             self.pp_comm.recv(b, &mut hidden, self.pp_comm.rank() - 1)?;
         }
 
-        // Upload positions & slot_mapping once per step
         let pos_t = if let Some(p3d) = &batch.positions_3d {
             b.from_host_bytes(bytemuck::cast_slice(p3d), Shape::new(&[3, t])?, DType::I32)?
         } else {
@@ -586,17 +1405,12 @@ impl DecoderTransformer {
             None
         };
 
-        let hd = self.config.head_dim;
-        let q_dim = self.local_q_heads * hd;
-        let kv_dim = self.local_kv_heads * hd;
-        let inter_local = self.config.intermediate_size / self.tp_comm.world_size();
-
-        // Persistent step scratchpad: avoids per-step GPU buffer pool alloc/free churn.
+        let inter_local = (self.config.intermediate_size / self.tp_comm.world_size()).max(1);
         let mut scratch_guard = self.scratch.lock().map_err(|_| {
             RinferError::BackendError("transformer scratchpad mutex poisoned".into())
         })?;
         let need_realloc = match scratch_guard.as_ref() {
-            Some(s) => !s.matches(t, h, q_dim, kv_dim, inter_local, dt),
+            Some(s) => !s.matches(t, h, self.max_q_dim, self.max_kv_dim, inter_local, dt),
             None => true,
         };
         if need_realloc {
@@ -605,8 +1419,8 @@ impl DecoderTransformer {
                 b,
                 cap_t,
                 h,
-                q_dim,
-                kv_dim,
+                self.max_q_dim,
+                self.max_kv_dim,
                 inter_local,
                 dt,
             )?);
@@ -617,7 +1431,7 @@ impl DecoderTransformer {
         let mut q_buf = sp.q_buf.slice_outer(0, t)?;
         let mut k_buf = sp.k_buf.slice_outer(0, t)?;
         let mut v_buf = sp.v_buf.slice_outer(0, t)?;
-        let attn_out = sp.attn_out.slice_outer(0, t)?;
+        let mut attn_out = sp.attn_out.slice_outer(0, t)?;
         let mut proj_out = sp.proj_out.slice_outer(0, t)?;
         let mut gate_up_buf = sp.gate_up_buf.slice_outer(0, t)?;
         let mut gate_tmp = sp.gate_tmp.slice_outer(0, t)?;
@@ -625,7 +1439,6 @@ impl DecoderTransformer {
         let mut mlp_act = sp.mlp_act.slice_outer(0, t)?;
 
         for (local_l, layer) in self.layers.iter().enumerate() {
-            // 1. Pre-attention RMSNorm
             b.rmsnorm(
                 &hidden,
                 &layer.input_layernorm,
@@ -634,93 +1447,68 @@ impl DecoderTransformer {
                 &mut norm_buf,
             )?;
 
-            // 2. QKV Projection (zero host round-trips, single GPU split kernel for fused)
-            match &layer.qkv {
-                QkvProj::Fused(lin) => {
-                    lin.forward(b, self.tp_comm.as_ref(), &norm_buf, &mut qkv_buf)?;
-                    b.split_qkv(&qkv_buf, q_dim, kv_dim, kv_dim, &mut q_buf, &mut k_buf, &mut v_buf)?;
-                }
-                QkvProj::Unfused { q, k, v } => {
-                    q.forward(b, self.tp_comm.as_ref(), &norm_buf, &mut q_buf)?;
-                    k.forward(b, self.tp_comm.as_ref(), &norm_buf, &mut k_buf)?;
-                    v.forward(b, self.tp_comm.as_ref(), &norm_buf, &mut v_buf)?;
-                }
-            }
-
-            // 3. QK-Norm + RoPE (or 3D M-RoPE)
-            let mut q_3d = q_buf.view_reshape(&[t, self.local_q_heads, hd])?;
-            let mut k_3d = k_buf.view_reshape(&[t, self.local_kv_heads, hd])?;
-            let v_3d = v_buf.view_reshape(&[t, self.local_kv_heads, hd])?;
-            if batch.positions_3d.is_some() {
-                b.mrope(
-                    &mut q_3d,
-                    &mut k_3d,
-                    layer.q_norm.as_ref(),
-                    layer.k_norm.as_ref(),
+            match &layer.token_mixer {
+                TokenMixer::StandardGqa(gqa) => gqa.forward(
+                    b,
+                    self.tp_comm.as_ref(),
+                    &norm_buf,
                     &pos_t,
-                    &self.rope_cfg,
+                    &slot_t,
+                    batch,
+                    local_l,
                     self.config.rms_norm_eps,
-                )?;
-            } else {
-                b.qk_norm_rope(
-                    &mut q_3d,
-                    &mut k_3d,
-                    layer.q_norm.as_ref(),
-                    layer.k_norm.as_ref(),
+                    prefill_meta.as_ref(),
+                    decode_meta.as_ref(),
+                    kv_pool,
+                    &mut qkv_buf,
+                    &mut q_buf,
+                    &mut k_buf,
+                    &mut v_buf,
+                    &mut attn_out,
+                    &mut proj_out,
+                )?,
+                TokenMixer::Mla(mla) => mla.forward(
+                    b,
+                    self.tp_comm.as_ref(),
+                    &norm_buf,
                     &pos_t,
-                    &self.rope_cfg,
-                    self.config.rms_norm_eps,
-                )?;
+                    &slot_t,
+                    local_l,
+                    p_toks,
+                    prefill_meta.as_ref(),
+                    decode_meta.as_ref(),
+                    kv_pool,
+                    &mut proj_out,
+                )?,
+                TokenMixer::GatedDeltaNet(gdn) => gdn.forward(
+                    b,
+                    self.tp_comm.as_ref(),
+                    &norm_buf,
+                    batch,
+                    local_l,
+                    kv_pool,
+                    &mut proj_out,
+                )?,
+                TokenMixer::LightningLinear(light) => light.forward(
+                    b,
+                    self.tp_comm.as_ref(),
+                    &norm_buf,
+                    batch,
+                    local_l,
+                    kv_pool,
+                    &mut proj_out,
+                )?,
+                TokenMixer::Mamba2(m2) => m2.forward(
+                    b,
+                    self.tp_comm.as_ref(),
+                    &norm_buf,
+                    batch,
+                    local_l,
+                    kv_pool,
+                    &mut proj_out,
+                )?,
             }
 
-            // 4. Write K/V into Paged KV Pool
-            b.reshape_and_cache(
-                &k_3d,
-                &v_3d,
-                &mut kv_pool.k_caches[local_l],
-                &mut kv_pool.v_caches[local_l],
-                &slot_t,
-                kv_pool.kv_scale,
-            )?;
-
-            // 5. Split PagedAttention: Prefill + Decode
-            let attn_3d = attn_out.view_reshape(&[t, self.local_q_heads, hd])?;
-            if let Some((q_starts, seq_lens, p_bt)) = &prefill_meta {
-                let qp = q_3d.slice_outer(0, p_toks)?;
-                let mut op = attn_3d.slice_outer(0, p_toks)?;
-                b.paged_attention_prefill(
-                    &qp,
-                    &kv_pool.k_caches[local_l],
-                    &kv_pool.v_caches[local_l],
-                    p_bt,
-                    q_starts,
-                    seq_lens,
-                    self.attn_scale,
-                    self.config.sliding_window,
-                    self.config.logit_softcap,
-                    kv_pool.kv_scale,
-                    &mut op,
-                )?;
-            }
-            if let Some((ctx_lens, d_bt)) = &decode_meta {
-                let qd = q_3d.slice_outer(p_toks, t)?;
-                let mut od = attn_3d.slice_outer(p_toks, t)?;
-                b.paged_attention_decode(
-                    &qd,
-                    &kv_pool.k_caches[local_l],
-                    &kv_pool.v_caches[local_l],
-                    d_bt,
-                    ctx_lens,
-                    self.attn_scale,
-                    self.config.sliding_window,
-                    self.config.logit_softcap,
-                    kv_pool.kv_scale,
-                    &mut od,
-                )?;
-            }
-
-            // 6. Output projection (+ TP AllReduce) + Fused Residual Add & Post-Attn RMSNorm
-            layer.o_proj.forward(b, self.tp_comm.as_ref(), &attn_out, &mut proj_out)?;
             b.add_rmsnorm(
                 &mut hidden,
                 &proj_out,
@@ -730,27 +1518,92 @@ impl DecoderTransformer {
                 &mut norm_buf,
             )?;
 
-            // 7. MLP (SwiGLU / GeGLU)
-            match &layer.gate_up {
-                MlpProj::Fused(lin) => {
-                    lin.forward(b, self.tp_comm.as_ref(), &norm_buf, &mut gate_up_buf)?;
+            if let Some(pre_ffn) = &layer.pre_feedforward_layernorm {
+                let src_n = norm_buf.clone();
+                b.rmsnorm(
+                    &src_n,
+                    pre_ffn,
+                    self.config.rms_norm_eps,
+                    self.config.rms_norm_offset,
+                    &mut norm_buf,
+                )?;
+            }
+
+            match &layer.channel_mixer {
+                ChannelMixer::DenseMlp(mlp) => {
+                    run_dense_mlp(
+                        mlp,
+                        b,
+                        self.tp_comm.as_ref(),
+                        self.config.hidden_act,
+                        &norm_buf,
+                        &mut gate_up_buf,
+                        &mut gate_tmp,
+                        &mut up_tmp,
+                        &mut mlp_act,
+                        &mut proj_out,
+                    )?;
                 }
-                MlpProj::Unfused { gate, up } => {
-                    gate.forward(b, self.tp_comm.as_ref(), &norm_buf, &mut gate_tmp)?;
-                    up.forward(b, self.tp_comm.as_ref(), &norm_buf, &mut up_tmp)?;
-                    b.concat_last_dim(&gate_tmp, &up_tmp, &mut gate_up_buf)?;
+                ChannelMixer::SparseMoE(moe) => {
+                    moe.forward(b, self.tp_comm.as_ref(), &norm_buf, &mut proj_out)?;
+                }
+                ChannelMixer::ParallelDenseAndMoE {
+                    dense,
+                    moe,
+                    pre_ffn_norm,
+                    post_ffn_norm_1,
+                    post_ffn_norm_2,
+                } => {
+                    let mut dense_out = b.alloc(Shape::new(&[t, h])?, dt)?;
+                    let mut moe_out = b.alloc(Shape::new(&[t, h])?, dt)?;
+                    run_dense_mlp(
+                        dense,
+                        b,
+                        self.tp_comm.as_ref(),
+                        self.config.hidden_act,
+                        &norm_buf,
+                        &mut gate_up_buf,
+                        &mut gate_tmp,
+                        &mut up_tmp,
+                        &mut mlp_act,
+                        &mut dense_out,
+                    )?;
+                    if let Some(pn) = post_ffn_norm_1 {
+                        let tmp = dense_out.clone();
+                        b.rmsnorm(&tmp, pn, self.config.rms_norm_eps, self.config.rms_norm_offset, &mut dense_out)?;
+                    }
+                    let mut moe_in = norm_buf.clone();
+                    if let Some(pfn) = pre_ffn_norm {
+                        b.rmsnorm(&norm_buf, pfn, self.config.rms_norm_eps, self.config.rms_norm_offset, &mut moe_in)?;
+                    }
+                    moe.forward(b, self.tp_comm.as_ref(), &moe_in, &mut moe_out)?;
+                    if let Some(pn2) = post_ffn_norm_2 {
+                        let tmp = moe_out.clone();
+                        b.rmsnorm(&tmp, pn2, self.config.rms_norm_eps, self.config.rms_norm_offset, &mut moe_out)?;
+                    }
+                    b.copy_tensor(&dense_out, &mut proj_out)?;
+                    b.add_inplace(&mut proj_out, &moe_out)?;
                 }
             }
 
-            match self.config.hidden_act {
-                HiddenAct::Silu => b.silu_mul(&gate_up_buf, &mut mlp_act)?,
-                HiddenAct::GeluTanh => b.gelu_mul(&gate_up_buf, &mut mlp_act)?,
+            if let Some(post_ffn) = &layer.post_feedforward_layernorm {
+                let tmp = proj_out.clone();
+                b.rmsnorm(
+                    &tmp,
+                    post_ffn,
+                    self.config.rms_norm_eps,
+                    self.config.rms_norm_offset,
+                    &mut proj_out,
+                )?;
             }
-            layer.down_proj.forward(b, self.tp_comm.as_ref(), &mlp_act, &mut proj_out)?;
             b.add_inplace(&mut hidden, &proj_out)?;
+            if let Some(ls) = layer.layer_scalar {
+                if (ls - 1.0).abs() > 1e-6 {
+                    b.scale_inplace(&mut hidden, ls)?;
+                }
+            }
         }
 
-        // Pipeline send if not last stage
         if self.pp_comm.rank() + 1 < self.pp_comm.world_size() {
             self.pp_comm.send(b, &hidden, self.pp_comm.rank() + 1)?;
             b.end_step_and_sync()?;
@@ -759,22 +1612,26 @@ impl DecoderTransformer {
 
         let norm = self.final_norm.as_ref().unwrap();
         let lm_head = self.lm_head.as_ref().unwrap();
-
         let num_out = batch.last_token_indices.len();
         if num_out == 0 {
             b.end_step_and_sync()?;
             return Ok(None);
         }
 
-        let selected_hidden = if num_out == t && batch.last_token_indices.iter().enumerate().all(|(i, &idx)| i == idx) {
-            hidden
-        } else {
-            let idx_u32: Vec<u32> = batch.last_token_indices.iter().map(|&i| i as u32).collect();
-            let idx_t = b.from_host_bytes(bytemuck::cast_slice(&idx_u32), Shape::new(&[num_out])?, DType::U32)?;
-            let mut sel = b.alloc(Shape::new(&[num_out, h])?, dt)?;
-            b.select_rows(&hidden, &idx_t, &mut sel)?;
-            sel
-        };
+        let selected_hidden =
+            if num_out == t && batch.last_token_indices.iter().enumerate().all(|(i, &idx)| i == idx) {
+                hidden
+            } else {
+                let idx_u32: Vec<u32> = batch.last_token_indices.iter().map(|&i| i as u32).collect();
+                let idx_t = b.from_host_bytes(
+                    bytemuck::cast_slice(&idx_u32),
+                    Shape::new(&[num_out])?,
+                    DType::U32,
+                )?;
+                let mut sel = b.alloc(Shape::new(&[num_out, h])?, dt)?;
+                b.select_rows(&hidden, &idx_t, &mut sel)?;
+                sel
+            };
 
         let mut normed_last = b.alloc(Shape::new(&[num_out, h])?, dt)?;
         b.rmsnorm(
@@ -787,6 +1644,19 @@ impl DecoderTransformer {
 
         let mut logits_dt = b.alloc(Shape::new(&[num_out, self.config.vocab_size])?, dt)?;
         lm_head.forward(b, self.tp_comm.as_ref(), &normed_last, &mut logits_dt)?;
+
+        if let Some(cap) = self.config.logit_softcap {
+            if cap > 0.0 {
+                let raw = b.copy_to_host(&logits_dt)?;
+                let mut out_b = vec![0u8; raw.len()];
+                for i in 0..num_out * self.config.vocab_size {
+                    let v = read_f32_elem(&raw, i, dt);
+                    write_f32_elem(&mut out_b, i, dt, cap * (v / cap).tanh());
+                }
+                let capped = b.from_host_bytes(&out_b, logits_dt.shape, dt)?;
+                b.copy_tensor(&capped, &mut logits_dt)?;
+            }
+        }
         Ok(Some(logits_dt))
     }
 

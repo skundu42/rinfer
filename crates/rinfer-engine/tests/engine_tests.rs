@@ -44,6 +44,7 @@ fn test_cfg() -> ModelConfig {
         image_token_id: None,
         vision_start_token_id: None,
         vision_end_token_id: None,
+        ..Default::default()
     }
 }
 
@@ -99,6 +100,7 @@ fn test_multi_gpu_tp_pp_2x2_exact_parity() {
         decode_max_blocks: 0,
         last_token_indices: vec![3],
         cow_copies: vec![],
+        ..Default::default()
     };
 
     let ref_t = m_single.forward(&batch, &mut kv_single).unwrap();

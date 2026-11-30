@@ -6,8 +6,10 @@ use rinfer_engine::{
     InferenceEngine, ParallelConfig, PromptInput, SamplingParams,
 };
 use rinfer_formats::{resolve_model_path, ResolvedModel, WeightSource};
-use rinfer_kv::KvBlockPool;
-use rinfer_models::{DiffusionPipeline, ImageGenRequest, ModelConfig};
+use rinfer_kv::{KvBlockPool, KvLayerSpec};
+use rinfer_models::{
+    classify_model, supported_families, DiffusionPipeline, ImageGenRequest, ModelConfig,
+};
 use rinfer_server::serve_http;
 use std::io::{self, BufRead, Write};
 use std::net::SocketAddr;
@@ -104,6 +106,8 @@ enum Command {
     },
     /// Inspect model architecture, weights, quantization scheme, and memory footprint
     Inspect { model: String },
+    /// List all supported 2026 LLM/VLM architecture families and quantization schemes
+    Models,
     /// Generate images with a Diffusion / Flow-Matching pipeline (FLUX / SDXL / SD1.5)
     Image {
         model: String,
@@ -193,6 +197,7 @@ async fn real_main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Command::Inspect { model } => cmd_inspect(&model),
+        Command::Models => cmd_models(),
         Command::Run {
             model,
             prompt,
@@ -561,18 +566,48 @@ async fn run_one_turn(
     Ok(())
 }
 
+fn cmd_models() -> Result<()> {
+    let families = supported_families();
+    println!(
+        "Supported Model Families ({} families, 2026 vLLM-parity coverage):",
+        families.len()
+    );
+    println!(
+        "{:<28} {:<30} {:<30} {}",
+        "Family", "Token Mixers", "Channel Mixers", "Key Features"
+    );
+    println!("{}", "-".repeat(120));
+    for f in families {
+        println!(
+            "{:<28} {:<30} {:<30} {}",
+            f.family.as_str(),
+            f.token_mixers,
+            f.channel_mixers,
+            f.key_features
+        );
+    }
+    println!();
+    println!("Quantization Schemes: BF16, F16, F32, FP8 (E4M3), Q4_0, Q4_K, Q8_0, AWQ (INT4), GPTQ (INT4), MXFP4 (FP4 E2M1 + E8M0)");
+    println!("Diffusion Pipelines:  FLUX.1 / FLUX-klein, SDXL, SD 1.5");
+    Ok(())
+}
+
 fn cmd_inspect(model: &str) -> Result<()> {
     let resolved = resolve_model_path(model)?;
-    let source = WeightSource::open(&resolved)?;
+    let source = WeightSource::open(&resolved).ok();
     let cfg = match &resolved {
-        ResolvedModel::SafetensorsDir(dir) => ModelConfig::from_hf_dir(dir, Some(&source))?,
-        ResolvedModel::GgufFile(_) => match &source {
-            WeightSource::Gguf { archive } => ModelConfig::from_gguf(archive)?,
-            _ => unreachable!(),
+        ResolvedModel::SafetensorsDir(dir) => ModelConfig::from_hf_dir(dir, source.as_ref())?,
+        ResolvedModel::GgufFile(_) => match source.as_ref() {
+            Some(WeightSource::Gguf { archive }) => ModelConfig::from_gguf(archive)?,
+            _ => {
+                return Err(RinferError::FormatError(format!(
+                    "could not open GGUF archive for '{model}'"
+                )))
+            }
         },
     };
-    let (total_params, total_bytes, fmt_str) = match &source {
-        WeightSource::Safetensors { archive, quant_cfg } => {
+    let (total_params, total_bytes, fmt_str) = match source.as_ref() {
+        Some(WeightSource::Safetensors { archive, quant_cfg }) => {
             let p: usize = archive
                 .tensors
                 .values()
@@ -587,25 +622,33 @@ fn cmd_inspect(model: &str) -> Result<()> {
                 .quant_method
                 .as_deref()
                 .unwrap_or("none (dense)");
-            (p, b, format!("Safetensors (quant={qm})"))
+            (Some(p), Some(b), format!("Safetensors (quant={qm})"))
         }
-        WeightSource::Gguf { archive } => {
+        Some(WeightSource::Gguf { archive }) => {
             let p: usize = archive
                 .tensors
                 .values()
                 .map(|i| i.shape.iter().product::<usize>())
                 .sum();
             let b: usize = archive.tensors.values().map(|i| i.byte_len).sum();
-            (p, b, format!("GGUF v{}", archive.version))
+            (Some(p), Some(b), format!("GGUF v{}", archive.version))
         }
+        None => (None, None, "HF Config-Only (no weight shards present)".to_string()),
     };
 
+    let family = classify_model(&cfg.model_type, &cfg.architectures);
     println!("Model:         {model}");
     println!("Resolved Path: {}", resolved.root_dir().display());
     println!("Format:        {fmt_str}");
+    println!("Family:        {}", family.as_str());
     println!("Architecture:  {} ({:?})", cfg.model_type, cfg.architectures);
-    println!("Parameters:    {:.2}M ({total_params})", total_params as f64 / 1e6);
-    println!("Weight Size:   {:.2} MiB", total_bytes as f64 / (1024.0 * 1024.0));
+    println!("Summary:       {}", cfg.summary());
+    if let (Some(p), Some(b)) = (total_params, total_bytes) {
+        println!("Parameters:    {:.2}M ({p})", p as f64 / 1e6);
+        println!("Weight Size:   {:.2} MiB", b as f64 / (1024.0 * 1024.0));
+    } else {
+        println!("Parameters:    config-only (weights not downloaded)");
+    }
     println!(
         "Layers/Heads:  {} layers | {} Q-heads | {} KV-heads | head_dim={} | hidden={} | inter={}",
         cfg.num_hidden_layers,
@@ -624,12 +667,28 @@ fn cmd_inspect(model: &str) -> Result<()> {
         cfg.compute_dtype,
         cfg.vocab_size
     );
-    let kv_per_tok_bytes =
-        2 * cfg.num_hidden_layers * cfg.num_key_value_heads * cfg.head_dim * cfg.compute_dtype.size_bytes();
+    let specs = cfg.kv_layer_specs(0, cfg.num_hidden_layers, 1);
+    let kv_per_tok_bytes: usize = specs
+        .iter()
+        .map(|s| match s {
+            KvLayerSpec::Standard {
+                num_kv_heads,
+                head_dim,
+            } => 2 * num_kv_heads * head_dim * cfg.compute_dtype.size_bytes(),
+            KvLayerSpec::SharedFrom(_) | KvLayerSpec::None => 0,
+        })
+        .sum();
+    let rec_layers = specs.iter().filter(|s| matches!(s, KvLayerSpec::None)).count();
+    let shared_kv_layers = specs
+        .iter()
+        .filter(|s| matches!(s, KvLayerSpec::SharedFrom(_)))
+        .count();
     println!(
-        "KV Cache/tok:  {:.1} KiB/tok ({}) | {:.1} MiB per 1K ctx",
+        "KV Cache/tok:  {:.1} KiB/tok ({}, {} recurrent, {} kv-shared) | {:.1} MiB per 1K ctx",
         kv_per_tok_bytes as f64 / 1024.0,
         cfg.compute_dtype,
+        rec_layers,
+        shared_kv_layers,
         (kv_per_tok_bytes * 1024) as f64 / (1024.0 * 1024.0)
     );
     let _ = KvBlockPool::estimate_num_blocks;

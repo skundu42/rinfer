@@ -1,10 +1,16 @@
 pub mod config;
 pub mod linear;
+pub mod linear_attn;
+pub mod mamba2;
+pub mod mla;
+pub mod moe;
+pub mod registry;
 pub mod traits;
 pub mod transformer;
 
-pub use config::{HiddenAct, ModelConfig};
+pub use config::{HiddenAct, LayerKind, ModelConfig, RouterKind};
 pub use linear::{load_linear, try_fuse_linears, Linear, ParallelMode, WeightKind};
+pub use registry::{classify_model, supported_families, ArchitectureFamily, ModelFamilyInfo};
 pub use traits::{
     DiffusionPipeline, EncodedVision, ForwardBatch, GeneratedImage, ImageGenRequest, TextModel,
     VisionEncoder,

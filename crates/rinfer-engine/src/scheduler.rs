@@ -240,6 +240,7 @@ impl ContinuousScheduler {
         let mut pos_3d_h = Vec::new();
         let mut pos_3d_w = Vec::new();
 
+        let mut prefill_seq_ids = Vec::new();
         let mut prefill_query_start_loc = vec![0i32];
         let mut prefill_seq_lens = Vec::new();
         let mut prefill_max_blocks = 0usize;
@@ -251,6 +252,7 @@ impl ContinuousScheduler {
         let mut num_prefill_tokens = 0usize;
         for &(idx, start_pos, chunk) in &scheduled_prefills {
             let seq = &self.running[idx];
+            prefill_seq_ids.push(seq.seq_id);
             let end_pos = start_pos + chunk;
             for p in start_pos..end_pos {
                 let tid = seq.prompt_tokens[p];
@@ -299,11 +301,13 @@ impl ContinuousScheduler {
         }
 
         // Pack Decode tokens
+        let mut decode_seq_ids = Vec::new();
         let mut decode_context_lens = Vec::new();
         let mut decode_max_blocks = 0usize;
         let mut decode_bt_rows = Vec::new();
         for &(idx, slot) in &scheduled_decodes {
             let seq = &self.running[idx];
+            decode_seq_ids.push(seq.seq_id);
             let pos = seq.total_len() - 1;
             let last_tok = *seq
                 .generated_tokens
@@ -357,11 +361,13 @@ impl ContinuousScheduler {
                 positions_3d,
                 slot_mapping,
                 num_prefill_tokens,
+                prefill_seq_ids,
                 prefill_query_start_loc,
                 prefill_seq_lens,
                 prefill_block_tables,
                 prefill_max_blocks,
                 num_decode_seqs: scheduled_decodes.len(),
+                decode_seq_ids,
                 decode_context_lens,
                 decode_block_tables,
                 decode_max_blocks,
