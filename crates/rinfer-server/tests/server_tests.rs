@@ -473,3 +473,268 @@ async fn test_vlm_full_checkpoint_openai_server_and_apc() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_m1_multi_format_tools_and_tool_choice() {
+    use rinfer_server::openai::{apply_tool_choice, parse_reasoning_and_tools};
+
+    // <thought> + [TOOL_CALLS]
+    let s1 = "<thought>Plan</thought>Here is the result:[TOOL_CALLS][{\"name\":\"search\",\"arguments\":{\"q\":\"rust\"}}]";
+    let (r1, c1, t1) = parse_reasoning_and_tools(s1);
+    assert_eq!(r1.as_deref(), Some("Plan"));
+    assert_eq!(c1.as_deref(), Some("Here is the result:"));
+    let t1 = t1.unwrap();
+    assert_eq!(t1.len(), 1);
+    assert_eq!(t1[0].function.name, "search");
+
+    // <|python_tag|> + <function=name>
+    let s2 = "<|python_tag|>{\"name\":\"calc\",\"arguments\":{\"x\":2}}";
+    let (_, _, t2) = parse_reasoning_and_tools(s2);
+    assert_eq!(t2.unwrap()[0].function.name, "calc");
+
+    let s3 = "<function=lookup>{\"id\":9}</function><function=other>{\"id\":1}</function>";
+    let (_, _, t3) = parse_reasoning_and_tools(s3);
+    let t3 = t3.unwrap();
+    assert_eq!(t3.len(), 2);
+
+    // tool_choice filtering
+    let none_res = apply_tool_choice(Some(t3.clone()), Some(&serde_json::json!("none")));
+    assert!(none_res.is_none());
+
+    let named = serde_json::json!({"type": "function", "function": {"name": "other"}});
+    let filtered = apply_tool_choice(Some(t3), Some(&named)).unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].function.name, "other");
+}
+
+#[tokio::test]
+async fn test_m1_responses_batches_tokenize_logprobs_n_and_auth() {
+    use rinfer_server::build_router_with_auth;
+
+    let engine = build_test_engine();
+    let app = build_router_with_auth(engine.handle.clone(), Some("secret-key".into()));
+
+    // 1. Auth checks (/health exempt, /v1/* requires Bearer secret-key)
+    let r_health = app
+        .clone()
+        .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(r_health.status(), StatusCode::OK);
+
+    let r_unauth = app
+        .clone()
+        .oneshot(Request::builder().uri("/v1/models").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let r_auth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models")
+                .header("authorization", "Bearer secret-key")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_auth.status(), StatusCode::OK);
+
+    // 2. /tokenize & /detokenize roundtrip
+    let tok_req = serde_json::json!({ "model": "test-model", "prompt": "hello world" });
+    let r_tok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/tokenize")
+                .header("authorization", "Bearer secret-key")
+                .header("content-type", "application/json")
+                .body(Body::from(tok_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_tok.status(), StatusCode::OK);
+    let tok_v: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(r_tok.into_body(), 1 << 20).await.unwrap(),
+    )
+    .unwrap();
+    let tokens = tok_v["tokens"].as_array().unwrap().clone();
+    assert!(!tokens.is_empty());
+
+    let detok_req = serde_json::json!({ "tokens": tokens });
+    let r_detok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/detokenize")
+                .header("authorization", "Bearer secret-key")
+                .header("content-type", "application/json")
+                .body(Body::from(detok_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_detok.status(), StatusCode::OK);
+    let detok_v: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(r_detok.into_body(), 1 << 20).await.unwrap(),
+    )
+    .unwrap();
+    assert!(detok_v["prompt"].as_str().unwrap().contains("hello"));
+
+    // 3. /v1/chat/completions with n=3 and logprobs=true
+    let chat_req = serde_json::json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hello world"}],
+        "max_tokens": 3,
+        "temperature": 0.0,
+        "n": 3,
+        "logprobs": true,
+        "top_logprobs": 2
+    });
+    let r_chat = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("authorization", "Bearer secret-key")
+                .header("content-type", "application/json")
+                .body(Body::from(chat_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_chat.status(), StatusCode::OK);
+    let chat_v: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(r_chat.into_body(), 1 << 20).await.unwrap(),
+    )
+    .unwrap();
+    let choices = chat_v["choices"].as_array().unwrap();
+    assert_eq!(choices.len(), 3);
+    assert!(choices[0]["logprobs"]["content"].as_array().is_some());
+
+    // 4. /v1/responses (non-streaming and streaming)
+    let resp_req = serde_json::json!({
+        "model": "test-model",
+        "input": "hello",
+        "max_output_tokens": 3,
+        "temperature": 0.0
+    });
+    let r_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("authorization", "Bearer secret-key")
+                .header("content-type", "application/json")
+                .body(Body::from(resp_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_resp.status(), StatusCode::OK);
+    let resp_v: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(r_resp.into_body(), 1 << 20).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(resp_v["object"], "response");
+
+    let resp_sse = serde_json::json!({
+        "model": "test-model",
+        "input": "hello",
+        "max_output_tokens": 2,
+        "stream": true
+    });
+    let r_sse = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("authorization", "Bearer secret-key")
+                .header("content-type", "application/json")
+                .body(Body::from(resp_sse.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_sse.status(), StatusCode::OK);
+    let sse_text = String::from_utf8_lossy(
+        &axum::body::to_bytes(r_sse.into_body(), 1 << 20).await.unwrap(),
+    )
+    .to_string();
+    assert!(sse_text.contains("response.completed"));
+
+    // 5. /v1/batches lifecycle
+    let batch_req = serde_json::json!({
+        "endpoint": "/v1/chat/completions",
+        "requests": [
+            {"messages": [{"role": "user", "content": "hello"}], "max_tokens": 2},
+            {"messages": [{"role": "user", "content": "world"}], "max_tokens": 2}
+        ]
+    });
+    let r_batch = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/batches")
+                .header("authorization", "Bearer secret-key")
+                .header("content-type", "application/json")
+                .body(Body::from(batch_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_batch.status(), StatusCode::OK);
+    let batch_v: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(r_batch.into_body(), 1 << 20).await.unwrap(),
+    )
+    .unwrap();
+    let bid = batch_v["id"].as_str().unwrap().to_string();
+
+    let mut completed_results = 0usize;
+    for _ in 0..100 {
+        let r_get = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/batches/{bid}"))
+                    .header("authorization", "Bearer secret-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_get.status(), StatusCode::OK);
+        let gv: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_get.into_body(), 1 << 20).await.unwrap(),
+        )
+        .unwrap();
+        if gv["status"] == "completed" {
+            completed_results = gv["results"].as_array().map(|a| a.len()).unwrap_or(0);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(completed_results, 2);
+
+    let r_cancel = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/batches/{bid}/cancel"))
+                .header("authorization", "Bearer secret-key")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_cancel.status(), StatusCode::OK);
+}

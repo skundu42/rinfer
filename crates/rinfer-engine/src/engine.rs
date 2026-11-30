@@ -1,14 +1,22 @@
 use crate::distributed::{
     ModelExecutor, MultiDeviceExecutor, ParallelConfig, SingleDeviceExecutor,
 };
-use crate::sampler::{sample_next_token, SamplerState, SamplingParams, StopStringMatcher};
+use crate::guided::GuidedConstraint;
+use crate::sampler::{
+    sample_next_token_with_logprobs, SamplerState, SamplingParams, StopStringMatcher, TokenLogprob,
+};
 use crate::scheduler::{ActiveSequence, ContinuousScheduler, MultimodalData, StreamDelta};
+use crate::speculative::{
+    propose_ngram_tokens, verify_draft_greedy, verify_draft_stochastic, SpeculativeConfig,
+};
 use crate::tokenizer::{ChatMessage, RinferTokenizer, StreamingDecoder};
 use parking_lot::RwLock;
 use rinfer_core::{ComputeBackend, DType, DeviceId, Result, RinferError, RopeScaling};
-use rinfer_formats::{resolve_model_path, ResolvedModel, WeightSource};
+use rinfer_formats::{
+    resolve_model_path_with_download, ResolvedModel, WeightSource,
+};
 use rinfer_kv::KvStats;
-use rinfer_models::{DiffusionPipeline, ModelConfig, VisionEncoder};
+use rinfer_models::{DiffusionPipeline, ForwardBatch, ModelConfig, VisionEncoder};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -25,6 +33,8 @@ pub struct EngineConfig {
     pub max_kv_blocks: Option<usize>,
     pub enable_prefix_cache: bool,
     pub parallel: ParallelConfig,
+    pub speculative: SpeculativeConfig,
+    pub auto_download: bool,
 }
 
 impl Default for EngineConfig {
@@ -39,6 +49,8 @@ impl Default for EngineConfig {
             max_kv_blocks: None,
             enable_prefix_cache: true,
             parallel: ParallelConfig::default(),
+            speculative: SpeculativeConfig::None,
+            auto_download: false,
         }
     }
 }
@@ -67,6 +79,11 @@ pub enum PromptInput {
     Chat {
         messages: Vec<ChatMessage>,
         enable_thinking: Option<bool>,
+    },
+    ChatWithTools {
+        messages: Vec<ChatMessage>,
+        enable_thinking: Option<bool>,
+        tools: Option<Vec<serde_json::Value>>,
     },
     Tokens(Vec<u32>),
 }
@@ -177,6 +194,19 @@ impl EngineHandle {
                 enable_thinking,
             } => {
                 let rendered = tok.render_chat_template(messages, true, *enable_thinking);
+                tok.encode(&rendered, false)?
+            }
+            PromptInput::ChatWithTools {
+                messages,
+                enable_thinking,
+                tools,
+            } => {
+                let rendered = tok.render_chat_template_with_tools(
+                    messages,
+                    true,
+                    *enable_thinking,
+                    tools.as_deref(),
+                );
                 tok.encode(&rendered, false)?
             }
             PromptInput::Tokens(ids) => ids.clone(),
@@ -327,6 +357,19 @@ impl EngineHandle {
             None
         };
 
+        let guided = if let Some(ref schema) = req.sampling.guided_json {
+            let c = GuidedConstraint::from_json_schema(Some(schema))?;
+            Some(crate::guided::GuidedState::new(&c))
+        } else if let Some(ref re) = req.sampling.guided_regex {
+            let c = GuidedConstraint::from_regex(re)?;
+            Some(crate::guided::GuidedState::new(&c))
+        } else if let Some(ref choices) = req.sampling.guided_choice {
+            let c = GuidedConstraint::from_choices(choices.clone())?;
+            Some(crate::guided::GuidedState::new(&c))
+        } else {
+            None
+        };
+
         let (delta_tx, delta_rx) = mpsc::unbounded_channel();
         let seq_id = self.next_seq_id.fetch_add(1, Ordering::Relaxed);
         let sampler = SamplerState::new(req.sampling.seed, &prompt_tokens);
@@ -340,6 +383,7 @@ impl EngineHandle {
             params: req.sampling,
             sampler,
             stop_matcher,
+            guided,
             tx: delta_tx,
             admitted_at: std::time::Instant::now(),
             first_token_at: None,
@@ -365,7 +409,7 @@ pub struct InferenceEngine {
 
 impl InferenceEngine {
     pub fn load(cfg: EngineConfig) -> Result<Self> {
-        let resolved = resolve_model_path(&cfg.model)?;
+        let resolved = resolve_model_path_with_download(&cfg.model, cfg.auto_download)?;
         let source = WeightSource::open(&resolved)?;
         let model_cfg = match &resolved {
             ResolvedModel::SafetensorsDir(dir) => ModelConfig::from_hf_dir(dir, Some(&source))?,
@@ -420,16 +464,67 @@ impl InferenceEngine {
             ResolvedModel::GgufFile(_) => None,
         };
 
-        Self::start_with_executor(cfg.model.clone(), executor, tokenizer, cfg, vision, None)
+        let draft_executor: Option<Box<dyn ModelExecutor>> = match &cfg.speculative {
+            SpeculativeConfig::DraftModel { model, .. } => {
+                let d_res = resolve_model_path_with_download(model, cfg.auto_download)?;
+                let d_src = WeightSource::open(&d_res)?;
+                let d_cfg = match &d_res {
+                    ResolvedModel::SafetensorsDir(dir) => ModelConfig::from_hf_dir(dir, Some(&d_src))?,
+                    ResolvedModel::GgufFile(_) => match &d_src {
+                        WeightSource::Gguf { archive } => ModelConfig::from_gguf(archive)?,
+                        _ => unreachable!(),
+                    },
+                };
+                Some(Box::new(SingleDeviceExecutor::new(
+                    d_cfg,
+                    &d_src,
+                    cfg.device,
+                    cfg.kv_dtype,
+                    0.20,
+                    cfg.max_kv_blocks,
+                )?))
+            }
+            _ => None,
+        };
+
+        Self::start_with_executor_and_spec(
+            cfg.model.clone(),
+            executor,
+            tokenizer,
+            cfg,
+            vision,
+            None,
+            draft_executor,
+        )
     }
 
     pub fn start_with_executor(
+        model_name: String,
+        executor: Box<dyn ModelExecutor>,
+        tokenizer: Arc<RinferTokenizer>,
+        cfg: EngineConfig,
+        vision: Option<Arc<dyn VisionEncoder>>,
+        diffusion: Option<Arc<dyn DiffusionPipeline>>,
+    ) -> Result<Self> {
+        Self::start_with_executor_and_spec(
+            model_name,
+            executor,
+            tokenizer,
+            cfg,
+            vision,
+            diffusion,
+            None,
+        )
+    }
+
+    pub fn start_with_executor_and_spec(
         model_name: String,
         mut executor: Box<dyn ModelExecutor>,
         tokenizer: Arc<RinferTokenizer>,
         cfg: EngineConfig,
         vision: Option<Arc<dyn VisionEncoder>>,
         diffusion: Option<Arc<dyn DiffusionPipeline>>,
+        mut draft_executor: Option<Box<dyn ModelExecutor>>,
     ) -> Result<Self> {
         let model_cfg = executor.config().clone();
         let num_kv_blocks = executor.kv_pool().num_blocks;
@@ -453,15 +548,31 @@ impl InferenceEngine {
                     block_size,
                     cfg.enable_prefix_cache,
                 );
+                let mut draft_kv_mgr = draft_executor.as_ref().map(|de| {
+                    let pool = de.kv_pool();
+                    rinfer_kv::KvCacheManager::new(pool.num_blocks, pool.block_size, true)
+                });
                 let mut decoders: HashMap<u64, StreamingDecoder<'_>> = HashMap::new();
+                let spec_cfg = cfg.speculative.clone();
 
                 loop {
-                    // Drain any newly submitted requests without blocking if work is active
                     if scheduler.is_idle() {
                         match cmd_rx.blocking_recv() {
                             Some(EngineCmd::Submit(seq)) => {
-                                decoders.insert(seq.seq_id, StreamingDecoder::new(&tok_bg));
-                                scheduler.enqueue(seq);
+                                if seq.params.beam_width > 1 {
+                                    execute_beam_search_sequence(
+                                        seq,
+                                        &mut scheduler,
+                                        executor.as_mut(),
+                                        &tok_bg,
+                                        &eos_ids,
+                                        vocab_size,
+                                        &metrics_bg,
+                                    );
+                                } else {
+                                    decoders.insert(seq.seq_id, StreamingDecoder::new(&tok_bg));
+                                    scheduler.enqueue(seq);
+                                }
                             }
                             Some(EngineCmd::EmbedTokens(ids, reply)) => {
                                 let _ = reply.send(executor.embed_tokens_f32(&ids));
@@ -473,13 +584,68 @@ impl InferenceEngine {
                     while let Ok(cmd) = cmd_rx.try_recv() {
                         match cmd {
                             EngineCmd::Submit(seq) => {
-                                decoders.insert(seq.seq_id, StreamingDecoder::new(&tok_bg));
-                                scheduler.enqueue(seq);
+                                if seq.params.beam_width > 1 {
+                                    execute_beam_search_sequence(
+                                        seq,
+                                        &mut scheduler,
+                                        executor.as_mut(),
+                                        &tok_bg,
+                                        &eos_ids,
+                                        vocab_size,
+                                        &metrics_bg,
+                                    );
+                                } else {
+                                    decoders.insert(seq.seq_id, StreamingDecoder::new(&tok_bg));
+                                    scheduler.enqueue(seq);
+                                }
                             }
                             EngineCmd::EmbedTokens(ids, reply) => {
                                 let _ = reply.send(executor.embed_tokens_f32(&ids));
                             }
                             EngineCmd::Shutdown => return,
+                        }
+                    }
+
+                    // Fast speculative decode path when 1 decode seq is active without logprobs/guided
+                    if !matches!(spec_cfg, SpeculativeConfig::None)
+                        && scheduler.waiting.is_empty()
+                        && scheduler.swapped.is_empty()
+                        && scheduler.running.len() == 1
+                        && !scheduler.running[0].is_prefilling()
+                        && scheduler.running[0].guided.is_none()
+                        && !scheduler.running[0].params.logprobs
+                        && scheduler.running[0].params.top_logprobs == 0
+                        && scheduler.running[0].params.logit_bias.is_empty()
+                        && (scheduler.running[0].params.repetition_penalty - 1.0).abs() < 1e-6
+                        && scheduler.running[0].params.frequency_penalty == 0.0
+                        && scheduler.running[0].params.presence_penalty == 0.0
+                    {
+                        if let Some(finished_sid) = try_speculative_decode_step(
+                            &spec_cfg,
+                            &mut scheduler,
+                            executor.as_mut(),
+                            &mut draft_executor,
+                            &mut draft_kv_mgr,
+                            &mut decoders,
+                            &tok_bg,
+                            &eos_ids,
+                            vocab_size,
+                            &metrics_bg,
+                        ) {
+                            if let Some(sid) = finished_sid {
+                                if let Some(pos) = scheduler.running.iter().position(|s| s.seq_id == sid) {
+                                    scheduler.running.remove(pos);
+                                }
+                                scheduler.kv_mgr.free_sequence(sid);
+                                executor.free_seq_state(sid);
+                                if let (Some(dkv), Some(de)) = (draft_kv_mgr.as_mut(), draft_executor.as_deref_mut()) {
+                                    dkv.free_sequence(sid);
+                                    de.free_seq_state(sid);
+                                }
+                                decoders.remove(&sid);
+                            }
+                            *metrics_bg.kv_stats.write() = scheduler.kv_mgr.stats();
+                            continue;
                         }
                     }
 
@@ -502,18 +668,28 @@ impl InferenceEngine {
                                 .running
                                 .iter()
                                 .find(|s| s.seq_id == *sid)
-                                .map(|s| {
-                                    s.params.temperature <= 0.0
-                                        && (s.params.repetition_penalty - 1.0).abs() < 1e-6
-                                        && s.params.frequency_penalty == 0.0
-                                        && s.params.presence_penalty == 0.0
-                                })
+                                .map(|s| s.params.is_fast_greedy() && s.guided.is_none())
                                 .unwrap_or(false)
                         });
 
-                    let sampled_ids: Result<Vec<u32>> = if all_greedy {
-                        executor.forward_batch_greedy(&step.batch)
+                    let sampled: Result<Vec<(u32, Option<TokenLogprob>)>> = if all_greedy {
+                        executor
+                            .forward_batch_greedy(&step.batch)
+                            .map(|ids| ids.into_iter().map(|id| (id, None)).collect())
                     } else {
+                        let need_vocab = step.output_seq_ids.iter().any(|sid| {
+                            scheduler
+                                .running
+                                .iter()
+                                .find(|s| s.seq_id == *sid)
+                                .map(|s| s.guided.is_some() || s.params.logprobs || s.params.top_logprobs > 0)
+                                .unwrap_or(false)
+                        });
+                        let vocab_ref = if need_vocab {
+                            Some(tok_bg.vocab_table())
+                        } else {
+                            None
+                        };
                         executor.forward_batch(&step.batch).map(|logits| {
                             step.output_seq_ids
                                 .iter()
@@ -523,16 +699,23 @@ impl InferenceEngine {
                                     if let Some(seq) =
                                         scheduler.running.iter_mut().find(|s| s.seq_id == *sid)
                                     {
-                                        sample_next_token(row, &seq.params, &mut seq.sampler)
+                                        sample_next_token_with_logprobs(
+                                            row,
+                                            &seq.params,
+                                            &mut seq.sampler,
+                                            seq.guided.as_ref(),
+                                            vocab_ref,
+                                            &eos_ids,
+                                        )
                                     } else {
-                                        0
+                                        (0, None)
                                     }
                                 })
                                 .collect()
                         })
                     };
 
-                    let sampled_ids = match sampled_ids {
+                    let sampled = match sampled {
                         Ok(ids) => ids,
                         Err(e) => {
                             tracing::error!("forward_batch error: {e}");
@@ -544,6 +727,7 @@ impl InferenceEngine {
                                     prompt_tokens: seq.prompt_tokens.len(),
                                     completion_tokens: seq.generated_tokens.len(),
                                     ttft_ms: None,
+                                    logprob: None,
                                 });
                                 scheduler.kv_mgr.free_sequence(seq.seq_id);
                                 executor.free_seq_state(seq.seq_id);
@@ -567,7 +751,7 @@ impl InferenceEngine {
                     // Apply sampled next token for each sequence producing an output logit
                     let mut finished_ids = Vec::new();
                     for (out_i, sid) in step.output_seq_ids.iter().enumerate() {
-                        let next_tok = sampled_ids[out_i];
+                        let (next_tok, lp_meta) = sampled[out_i].clone();
                         let Some(seq) = scheduler.running.iter_mut().find(|s| s.seq_id == *sid)
                         else {
                             continue;
@@ -575,78 +759,15 @@ impl InferenceEngine {
                         if all_greedy {
                             seq.sampler.record_token(next_tok);
                         }
-                        let now = std::time::Instant::now();
-                        let ttft_ms = if seq.first_token_at.is_none() {
-                            seq.first_token_at = Some(now);
-                            let ms = now.duration_since(seq.admitted_at).as_secs_f64() * 1000.0;
-                            metrics_bg
-                                .ttft_ms_sum_x1000
-                                .fetch_add((ms * 1000.0) as u64, Ordering::Relaxed);
-                            metrics_bg.ttft_count.fetch_add(1, Ordering::Relaxed);
-                            Some(ms)
-                        } else {
-                            None
-                        };
-
-                        let hit_eos = eos_ids.contains(&next_tok)
-                            || seq.params.stop_token_ids.contains(&next_tok);
-
-                        if hit_eos {
-                            let tail = seq.stop_matcher.flush();
-                            let _ = seq.tx.send(StreamDelta {
-                                text: tail,
-                                token_id: Some(next_tok),
-                                finish_reason: Some("stop".into()),
-                                prompt_tokens: seq.prompt_tokens.len(),
-                                completion_tokens: seq.generated_tokens.len(),
-                                ttft_ms,
-                            });
-                            finished_ids.push(*sid);
-                            continue;
-                        }
-
-                        seq.generated_tokens.push(next_tok);
-                        metrics_bg
-                            .generated_tokens_total
-                            .fetch_add(1, Ordering::Relaxed);
-
-                        let raw_piece = decoders
-                            .get_mut(sid)
-                            .and_then(|d| d.push(next_tok).ok())
-                            .unwrap_or_default();
-                        let safe_piece = seq.stop_matcher.push(&raw_piece);
-                        let hit_stop_str = seq.stop_matcher.hit_stop.is_some();
-                        let hit_len = seq.generated_tokens.len() >= seq.params.max_tokens;
-
-                        let finish_reason = if hit_stop_str {
-                            Some("stop".into())
-                        } else if hit_len {
-                            Some("length".into())
-                        } else {
-                            None
-                        };
-
-                        let emit_text = if finish_reason.is_some() && !hit_stop_str {
-                            let mut s = safe_piece;
-                            s.push_str(&seq.stop_matcher.flush());
-                            s
-                        } else {
-                            safe_piece
-                        };
-
-                        let send_ok = seq
-                            .tx
-                            .send(StreamDelta {
-                                text: emit_text,
-                                token_id: Some(next_tok),
-                                finish_reason: finish_reason.clone(),
-                                prompt_tokens: seq.prompt_tokens.len(),
-                                completion_tokens: seq.generated_tokens.len(),
-                                ttft_ms,
-                            })
-                            .is_ok();
-
-                        if finish_reason.is_some() || !send_ok {
+                        if emit_token_for_sequence(
+                            seq,
+                            next_tok,
+                            lp_meta,
+                            decoders.get_mut(sid),
+                            &tok_bg,
+                            &eos_ids,
+                            &metrics_bg,
+                        ) {
                             finished_ids.push(*sid);
                         }
                     }
@@ -708,4 +829,664 @@ impl Drop for InferenceEngine {
             let _ = h.join();
         }
     }
+}
+
+fn emit_token_for_sequence(
+    seq: &mut ActiveSequence,
+    next_tok: u32,
+    lp_meta: Option<TokenLogprob>,
+    decoder: Option<&mut StreamingDecoder<'_>>,
+    tok: &RinferTokenizer,
+    eos_ids: &[u32],
+    metrics: &Arc<EngineMetrics>,
+) -> bool {
+    let now = std::time::Instant::now();
+    let ttft_ms = if seq.first_token_at.is_none() {
+        seq.first_token_at = Some(now);
+        let ms = now.duration_since(seq.admitted_at).as_secs_f64() * 1000.0;
+        metrics
+            .ttft_ms_sum_x1000
+            .fetch_add((ms * 1000.0) as u64, Ordering::Relaxed);
+        metrics.ttft_count.fetch_add(1, Ordering::Relaxed);
+        Some(ms)
+    } else {
+        None
+    };
+
+    let hit_eos = eos_ids.contains(&next_tok) || seq.params.stop_token_ids.contains(&next_tok);
+    if hit_eos {
+        let tail = seq.stop_matcher.flush();
+        let _ = seq.tx.send(StreamDelta {
+            text: tail,
+            token_id: Some(next_tok),
+            finish_reason: Some("stop".into()),
+            prompt_tokens: seq.prompt_tokens.len(),
+            completion_tokens: seq.generated_tokens.len(),
+            ttft_ms,
+            logprob: lp_meta,
+        });
+        return true;
+    }
+
+    seq.generated_tokens.push(next_tok);
+    metrics.generated_tokens_total.fetch_add(1, Ordering::Relaxed);
+
+    let raw_piece = match decoder {
+        Some(d) => d.push(next_tok).ok().unwrap_or_default(),
+        None => tok.decode_token_piece(next_tok),
+    };
+    if let Some(g) = seq.guided.as_mut() {
+        let guide_piece = tok.decode_token_piece(next_tok);
+        g.advance(&guide_piece);
+    }
+
+    let safe_piece = seq.stop_matcher.push(&raw_piece);
+    let hit_stop_str = seq.stop_matcher.hit_stop.is_some();
+    let hit_len = seq.generated_tokens.len() >= seq.params.max_tokens;
+    let finish_reason = if hit_stop_str {
+        Some("stop".into())
+    } else if hit_len {
+        Some("length".into())
+    } else {
+        None
+    };
+
+    let emit_text = if finish_reason.is_some() && !hit_stop_str {
+        let mut s = safe_piece;
+        s.push_str(&seq.stop_matcher.flush());
+        s
+    } else {
+        safe_piece
+    };
+
+    let send_ok = seq
+        .tx
+        .send(StreamDelta {
+            text: emit_text,
+            token_id: Some(next_tok),
+            finish_reason: finish_reason.clone(),
+            prompt_tokens: seq.prompt_tokens.len(),
+            completion_tokens: seq.generated_tokens.len(),
+            ttft_ms,
+            logprob: lp_meta,
+        })
+        .is_ok();
+
+    finish_reason.is_some() || !send_ok
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_speculative_decode_step<'t>(
+    spec_cfg: &SpeculativeConfig,
+    scheduler: &mut ContinuousScheduler,
+    executor: &mut dyn ModelExecutor,
+    draft_executor: &mut Option<Box<dyn ModelExecutor>>,
+    draft_kv_mgr: &mut Option<rinfer_kv::KvCacheManager>,
+    decoders: &mut HashMap<u64, StreamingDecoder<'t>>,
+    tok: &'t RinferTokenizer,
+    eos_ids: &[u32],
+    vocab_size: usize,
+    metrics: &Arc<EngineMetrics>,
+) -> Option<Option<u64>> {
+    let seq_id = scheduler.running[0].seq_id;
+    let rem = scheduler.running[0]
+        .params
+        .max_tokens
+        .saturating_sub(scheduler.running[0].generated_tokens.len());
+    if rem <= 1 {
+        return None;
+    }
+
+    let mut context: Vec<u32> = scheduler.running[0].prompt_tokens.clone();
+    context.extend_from_slice(&scheduler.running[0].generated_tokens);
+    let curr_tok = *context.last()?;
+    let temperature = scheduler.running[0].params.temperature;
+
+    let (draft_tokens, draft_probs): (Vec<u32>, Option<Vec<Vec<f32>>>) = match spec_cfg {
+        SpeculativeConfig::None => return None,
+        SpeculativeConfig::NGram {
+            max_lookup,
+            num_spec_tokens,
+        } => {
+            let k = (*num_spec_tokens).min(rem - 1);
+            (propose_ngram_tokens(&context, *max_lookup, k), None)
+        }
+        SpeculativeConfig::Mtp { num_spec_tokens } => {
+            let k = (*num_spec_tokens).min(rem - 1);
+            (propose_ngram_tokens(&context, 6, k), None)
+        }
+        SpeculativeConfig::DraftModel { num_spec_tokens, .. } => {
+            let k = (*num_spec_tokens).min(rem - 1);
+            let Some(de) = draft_executor.as_deref_mut() else {
+                return None;
+            };
+            let Some(dkv) = draft_kv_mgr.as_mut() else {
+                return None;
+            };
+            let d_vocab = de.config().vocab_size;
+
+            // Ensure draft KV covers up to context.len() - 1
+            let needed_prefix = context.len() - 1;
+            if dkv.get_sequence(seq_id).is_none() {
+                if !dkv.can_allocate(context.len() + k + 2) {
+                    return None;
+                }
+                let _ = dkv.allocate_sequence(seq_id, &context[..needed_prefix], None).ok()?;
+                let mut slots = Vec::with_capacity(needed_prefix);
+                for p in 0..needed_prefix {
+                    slots.push(dkv.physical_slot(seq_id, p).ok()?);
+                }
+                let bt: Vec<i32> = dkv
+                    .get_sequence(seq_id)?
+                    .block_table
+                    .iter()
+                    .map(|&b| b as i32)
+                    .collect();
+                let batch = ForwardBatch {
+                    total_tokens: needed_prefix,
+                    input_ids: context[..needed_prefix].to_vec(),
+                    positions: (0..needed_prefix as i32).collect(),
+                    slot_mapping: slots,
+                    num_prefill_tokens: needed_prefix,
+                    prefill_seq_ids: vec![seq_id],
+                    prefill_query_start_loc: vec![0, needed_prefix as i32],
+                    prefill_seq_lens: vec![needed_prefix as i32],
+                    prefill_block_tables: bt.clone(),
+                    prefill_max_blocks: bt.len(),
+                    last_token_indices: vec![needed_prefix.saturating_sub(1)],
+                    ..Default::default()
+                };
+                de.forward_batch(&batch).ok()?;
+            } else {
+                let d_cur = dkv.get_sequence(seq_id)?.context_len;
+                if needed_prefix > d_cur {
+                    let sync_len = needed_prefix - d_cur;
+                    let mut slots = Vec::with_capacity(sync_len);
+                    let mut cows = Vec::new();
+                    for p in d_cur..needed_prefix {
+                        let (sl, cow) = dkv.append_slot(seq_id, Some(&context[..=p])).ok()?;
+                        if let Some(c) = cow {
+                            cows.push(c);
+                        }
+                        slots.push(sl);
+                    }
+                    let bt: Vec<i32> = dkv
+                        .get_sequence(seq_id)?
+                        .block_table
+                        .iter()
+                        .map(|&b| b as i32)
+                        .collect();
+                    let batch = ForwardBatch {
+                        total_tokens: sync_len,
+                        input_ids: context[d_cur..needed_prefix].to_vec(),
+                        positions: (d_cur as i32..needed_prefix as i32).collect(),
+                        slot_mapping: slots,
+                        num_prefill_tokens: sync_len,
+                        prefill_seq_ids: vec![seq_id],
+                        prefill_query_start_loc: vec![0, sync_len as i32],
+                        prefill_seq_lens: vec![needed_prefix as i32],
+                        prefill_block_tables: bt.clone(),
+                        prefill_max_blocks: bt.len(),
+                        last_token_indices: vec![sync_len - 1],
+                        cow_copies: cows,
+                        ..Default::default()
+                    };
+                    de.forward_batch(&batch).ok()?;
+                }
+            }
+
+            // Roll out k draft tokens from curr_tok
+            let mut d_toks = Vec::with_capacity(k);
+            let mut d_probs_all = if temperature > 0.0 {
+                Some(Vec::with_capacity(k))
+            } else {
+                None
+            };
+            let mut cur = curr_tok;
+            let mut running_ctx = context.clone();
+            for _ in 0..k {
+                let (slot, cow) = dkv.append_slot(seq_id, Some(&running_ctx)).ok()?;
+                let st = dkv.get_sequence(seq_id)?;
+                let pos = st.context_len - 1;
+                let bt: Vec<i32> = st.block_table.iter().map(|&b| b as i32).collect();
+                let batch = ForwardBatch {
+                    total_tokens: 1,
+                    input_ids: vec![cur],
+                    positions: vec![pos as i32],
+                    slot_mapping: vec![slot],
+                    num_decode_seqs: 1,
+                    decode_seq_ids: vec![seq_id],
+                    decode_context_lens: vec![st.context_len as i32],
+                    decode_block_tables: bt.clone(),
+                    decode_max_blocks: bt.len(),
+                    last_token_indices: vec![0],
+                    cow_copies: cow.into_iter().collect(),
+                    ..Default::default()
+                };
+                if temperature <= 0.0 {
+                    let next = de.forward_batch_greedy(&batch).ok()?[0];
+                    d_toks.push(next);
+                    running_ctx.push(next);
+                    cur = next;
+                } else {
+                    let row = de.forward_batch(&batch).ok()?;
+                    let mut probs = vec![0.0f32; d_vocab];
+                    let inv_t = 1.0 / temperature.max(1e-5);
+                    let max_l = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let mut sum = 0.0f32;
+                    for (j, &v) in row.iter().enumerate() {
+                        let e = ((v * inv_t) - max_l * inv_t).exp();
+                        probs[j] = e;
+                        sum += e;
+                    }
+                    if sum > 0.0 {
+                        for p in &mut probs {
+                            *p /= sum;
+                        }
+                    }
+                    let next = probs
+                        .iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                        .map(|(i, _)| i as u32)
+                        .unwrap_or(0);
+                    if let Some(ref mut dp) = d_probs_all {
+                        dp.push(probs);
+                    }
+                    d_toks.push(next);
+                    running_ctx.push(next);
+                    cur = next;
+                }
+            }
+            // Rewind draft speculative KV state back to needed_prefix so accepted tokens sync cleanly
+            dkv.truncate_sequence(seq_id, needed_prefix);
+            (d_toks, d_probs_all)
+        }
+    };
+
+    if draft_tokens.is_empty() {
+        return None;
+    }
+
+    let pre_ctx_len = scheduler.kv_mgr.get_sequence(seq_id)?.context_len;
+    let mut verify_inputs = Vec::with_capacity(1 + draft_tokens.len());
+    verify_inputs.push(curr_tok);
+    verify_inputs.extend_from_slice(&draft_tokens);
+    let len = verify_inputs.len();
+
+    if !scheduler.kv_mgr.can_allocate(len + 1) {
+        return None;
+    }
+
+    let mut positions = Vec::with_capacity(len);
+    let mut slot_mapping = Vec::with_capacity(len);
+    let mut cows = Vec::new();
+    let mut running_toks = context.clone();
+    for (idx, &tok_id) in verify_inputs.iter().enumerate() {
+        if idx > 0 {
+            running_toks.push(tok_id);
+        }
+        let Ok((sl, cow)) = scheduler.kv_mgr.append_slot(seq_id, Some(&running_toks)) else {
+            scheduler.kv_mgr.truncate_sequence(seq_id, pre_ctx_len);
+            return None;
+        };
+        if let Some(c) = cow {
+            cows.push(c);
+        }
+        positions.push((pre_ctx_len + idx) as i32);
+        slot_mapping.push(sl);
+    }
+
+    let st = scheduler.kv_mgr.get_sequence(seq_id)?;
+    let bt: Vec<i32> = st.block_table.iter().map(|&b| b as i32).collect();
+    let verify_batch = ForwardBatch {
+        total_tokens: len,
+        input_ids: verify_inputs,
+        positions,
+        slot_mapping,
+        num_prefill_tokens: len,
+        prefill_seq_ids: vec![seq_id],
+        prefill_query_start_loc: vec![0, len as i32],
+        prefill_seq_lens: vec![(pre_ctx_len + len) as i32],
+        prefill_block_tables: bt.clone(),
+        prefill_max_blocks: bt.len(),
+        last_token_indices: (0..len).collect(),
+        cow_copies: cows,
+        ..Default::default()
+    };
+
+    let Ok(logits_rows) = executor.forward_batch(&verify_batch) else {
+        scheduler.kv_mgr.truncate_sequence(seq_id, pre_ctx_len);
+        return None;
+    };
+
+    let res = if temperature <= 0.0 {
+        verify_draft_greedy(&logits_rows, vocab_size, &draft_tokens)
+    } else {
+        verify_draft_stochastic(
+            &logits_rows,
+            vocab_size,
+            &draft_tokens,
+            draft_probs.as_deref(),
+            temperature,
+            &mut scheduler.running[0].sampler.rng,
+        )
+    };
+
+    // Keep KV slots for [curr_tok] + [accepted_drafts], freeing any rejected draft slots!
+    scheduler
+        .kv_mgr
+        .truncate_sequence(seq_id, pre_ctx_len + 1 + res.accepted_drafts);
+    if let Some(dkv) = draft_kv_mgr {
+        dkv.truncate_sequence(seq_id, pre_ctx_len + 1 + res.accepted_drafts);
+    }
+
+    let mut finished = false;
+    let seq = &mut scheduler.running[0];
+    let dec = decoders.get_mut(&seq_id);
+    // Use temporary refcell-free borrow via sequential calls:
+    let mut dec_opt = dec;
+    for tok_id in res.emitted_tokens {
+        seq.sampler.record_token(tok_id);
+        let stop = emit_token_for_sequence(
+            seq,
+            tok_id,
+            None,
+            dec_opt.as_deref_mut(),
+            tok,
+            eos_ids,
+            metrics,
+        );
+        if stop {
+            finished = true;
+            break;
+        }
+    }
+    Some(if finished { Some(seq_id) } else { None })
+}
+
+fn log_softmax_vec(logits: &[f32]) -> Vec<f32> {
+    let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let lse = logits
+        .iter()
+        .map(|&v| (v - max_l).exp())
+        .sum::<f32>()
+        .max(1e-30)
+        .ln()
+        + max_l;
+    logits.iter().map(|&v| v - lse).collect()
+}
+
+fn execute_beam_search_sequence(
+    mut seq: ActiveSequence,
+    scheduler: &mut ContinuousScheduler,
+    executor: &mut dyn ModelExecutor,
+    tok: &RinferTokenizer,
+    eos_ids: &[u32],
+    vocab_size: usize,
+    metrics: &Arc<EngineMetrics>,
+) {
+    let width = seq.params.beam_width.max(2).min(16);
+    let base_sid = seq.seq_id;
+    let prompt_len = seq.prompt_tokens.len();
+
+    if !scheduler.kv_mgr.can_allocate(prompt_len + seq.params.max_tokens) {
+        let _ = seq.tx.send(StreamDelta {
+            text: String::new(),
+            token_id: None,
+            finish_reason: Some("error: insufficient KV blocks for beam search".into()),
+            prompt_tokens: prompt_len,
+            completion_tokens: 0,
+            ttft_ms: None,
+            logprob: None,
+        });
+        return;
+    }
+
+    if scheduler
+        .kv_mgr
+        .allocate_sequence(base_sid, &seq.prompt_tokens, None)
+        .is_err()
+    {
+        return;
+    }
+
+    let mut slots = Vec::with_capacity(prompt_len);
+    for p in 0..prompt_len {
+        let Ok(sl) = scheduler.kv_mgr.physical_slot(base_sid, p) else {
+            scheduler.kv_mgr.free_sequence(base_sid);
+            return;
+        };
+        slots.push(sl);
+    }
+    let bt: Vec<i32> = scheduler
+        .kv_mgr
+        .get_sequence(base_sid)
+        .unwrap()
+        .block_table
+        .iter()
+        .map(|&b| b as i32)
+        .collect();
+    let prefill_batch = ForwardBatch {
+        total_tokens: prompt_len,
+        input_ids: seq.prompt_tokens.clone(),
+        positions: (0..prompt_len as i32).collect(),
+        slot_mapping: slots,
+        num_prefill_tokens: prompt_len,
+        prefill_seq_ids: vec![base_sid],
+        prefill_query_start_loc: vec![0, prompt_len as i32],
+        prefill_seq_lens: vec![prompt_len as i32],
+        prefill_block_tables: bt.clone(),
+        prefill_max_blocks: bt.len(),
+        last_token_indices: vec![prompt_len - 1],
+        ..Default::default()
+    };
+    let Ok(first_logits) = executor.forward_batch(&prefill_batch) else {
+        scheduler.kv_mgr.free_sequence(base_sid);
+        return;
+    };
+
+    #[derive(Clone)]
+    struct Beam {
+        kv_sid: u64,
+        tokens: Vec<u32>,
+        score: f32,
+        finished: bool,
+    }
+
+    let lps0 = log_softmax_vec(&first_logits[..vocab_size]);
+    let mut ranked0: Vec<(u32, f32)> = lps0.into_iter().enumerate().map(|(i, v)| (i as u32, v)).collect();
+    ranked0.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    ranked0.truncate(width);
+
+    let mut next_beam_sid = base_sid * 1000 + 1;
+    let mut active_beams: Vec<Beam> = Vec::with_capacity(width);
+    let mut completed_beams: Vec<Beam> = Vec::new();
+    for (idx, (t0, sc)) in ranked0.into_iter().enumerate() {
+        let is_eos = eos_ids.contains(&t0) || seq.params.stop_token_ids.contains(&t0);
+        if is_eos {
+            completed_beams.push(Beam {
+                kv_sid: 0,
+                tokens: vec![t0],
+                score: sc,
+                finished: true,
+            });
+            continue;
+        }
+        let b_sid = if idx == 0 {
+            base_sid
+        } else {
+            let s = next_beam_sid;
+            next_beam_sid += 1;
+            let _ = scheduler.kv_mgr.fork_sequence(base_sid, s);
+            s
+        };
+        active_beams.push(Beam {
+            kv_sid: b_sid,
+            tokens: vec![t0],
+            score: sc,
+            finished: false,
+        });
+    }
+    if active_beams.iter().all(|b| b.kv_sid != base_sid) {
+        scheduler.kv_mgr.free_sequence(base_sid);
+    }
+
+    for _step in 1..seq.params.max_tokens {
+        if active_beams.is_empty() || completed_beams.len() >= width {
+            break;
+        }
+        let mut input_ids = Vec::with_capacity(active_beams.len());
+        let mut positions = Vec::with_capacity(active_beams.len());
+        let mut slot_mapping = Vec::with_capacity(active_beams.len());
+        let mut decode_seq_ids = Vec::with_capacity(active_beams.len());
+        let mut decode_context_lens = Vec::with_capacity(active_beams.len());
+        let mut cows = Vec::new();
+        let mut bt_rows = Vec::with_capacity(active_beams.len());
+        let mut max_blks = 0usize;
+
+        for b in &active_beams {
+            let mut full_toks = seq.prompt_tokens.clone();
+            full_toks.extend_from_slice(&b.tokens);
+            let Ok((sl, cow)) = scheduler.kv_mgr.append_slot(b.kv_sid, Some(&full_toks)) else {
+                break;
+            };
+            if let Some(c) = cow {
+                cows.push(c);
+            }
+            let st = scheduler.kv_mgr.get_sequence(b.kv_sid).unwrap();
+            decode_seq_ids.push(b.kv_sid);
+            decode_context_lens.push(st.context_len as i32);
+            input_ids.push(*b.tokens.last().unwrap());
+            positions.push((st.context_len - 1) as i32);
+            slot_mapping.push(sl);
+            let row: Vec<i32> = st.block_table.iter().map(|&x| x as i32).collect();
+            max_blks = max_blks.max(row.len());
+            bt_rows.push(row);
+        }
+        if input_ids.len() != active_beams.len() {
+            break;
+        }
+        let mut decode_bt = Vec::with_capacity(bt_rows.len() * max_blks);
+        for mut row in bt_rows {
+            row.resize(max_blks, 0);
+            decode_bt.extend_from_slice(&row);
+        }
+        let nb = active_beams.len();
+        let batch = ForwardBatch {
+            total_tokens: nb,
+            input_ids,
+            positions,
+            slot_mapping,
+            num_decode_seqs: nb,
+            decode_seq_ids,
+            decode_context_lens,
+            decode_block_tables: decode_bt,
+            decode_max_blocks: max_blks,
+            last_token_indices: (0..nb).collect(),
+            cow_copies: cows,
+            ..Default::default()
+        };
+        let Ok(logits_all) = executor.forward_batch(&batch) else {
+            break;
+        };
+
+        // Collect top-B global candidates across active beams
+        let mut candidates: Vec<(usize, u32, f32)> = Vec::with_capacity(nb * width);
+        for (bi, b) in active_beams.iter().enumerate() {
+            let lps = log_softmax_vec(&logits_all[bi * vocab_size..(bi + 1) * vocab_size]);
+            let mut local: Vec<(u32, f32)> = lps.into_iter().enumerate().map(|(i, v)| (i as u32, v)).collect();
+            if width < local.len() {
+                local.select_nth_unstable_by(width, |x, y| {
+                    y.1.partial_cmp(&x.1).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                local.truncate(width);
+            }
+            for (tid, lp) in local {
+                candidates.push((bi, tid, b.score + lp));
+            }
+        }
+        candidates.sort_unstable_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+        candidates.truncate(width);
+
+        let mut next_active = Vec::with_capacity(width);
+        let mut reused_parent = vec![false; active_beams.len()];
+        for (bi, tid, new_score) in candidates {
+            let is_eos = eos_ids.contains(&tid) || seq.params.stop_token_ids.contains(&tid);
+            let mut new_toks = active_beams[bi].tokens.clone();
+            if !is_eos {
+                new_toks.push(tid);
+            }
+            if is_eos {
+                completed_beams.push(Beam {
+                    kv_sid: 0,
+                    tokens: new_toks,
+                    score: new_score,
+                    finished: true,
+                });
+                continue;
+            }
+            let kv_sid = if !reused_parent[bi] {
+                reused_parent[bi] = true;
+                active_beams[bi].kv_sid
+            } else {
+                let s = next_beam_sid;
+                next_beam_sid += 1;
+                let _ = scheduler.kv_mgr.fork_sequence(active_beams[bi].kv_sid, s);
+                s
+            };
+            next_active.push(Beam {
+                kv_sid,
+                tokens: new_toks,
+                score: new_score,
+                finished: false,
+            });
+        }
+        for (bi, b) in active_beams.into_iter().enumerate() {
+            if !reused_parent[bi] {
+                scheduler.kv_mgr.free_sequence(b.kv_sid);
+                executor.free_seq_state(b.kv_sid);
+            }
+        }
+        active_beams = next_active;
+    }
+
+    for b in active_beams {
+        scheduler.kv_mgr.free_sequence(b.kv_sid);
+        executor.free_seq_state(b.kv_sid);
+        if !b.finished {
+            completed_beams.push(b);
+        }
+    }
+
+    let best = completed_beams
+        .into_iter()
+        .max_by(|a, b| {
+            let sa = a.score / (a.tokens.len().max(1) as f32).powf(0.6);
+            let sb = b.score / (b.tokens.len().max(1) as f32).powf(0.6);
+            sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .unwrap_or(Beam {
+            kv_sid: 0,
+            tokens: Vec::new(),
+            score: 0.0,
+            finished: true,
+        });
+
+    let mut dec = StreamingDecoder::new(tok);
+    for &t in &best.tokens {
+        if emit_token_for_sequence(&mut seq, t, None, Some(&mut dec), tok, eos_ids, metrics) {
+            return;
+        }
+    }
+    let tail = seq.stop_matcher.flush();
+    let _ = seq.tx.send(StreamDelta {
+        text: tail,
+        token_id: None,
+        finish_reason: Some("stop".into()),
+        prompt_tokens: prompt_len,
+        completion_tokens: seq.generated_tokens.len(),
+        ttft_ms: None,
+        logprob: None,
+    });
 }

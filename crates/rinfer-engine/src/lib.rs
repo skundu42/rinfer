@@ -1,7 +1,9 @@
 pub mod distributed;
 pub mod engine;
+pub mod guided;
 pub mod sampler;
 pub mod scheduler;
+pub mod speculative;
 pub mod tokenizer;
 
 pub use distributed::{
@@ -11,6 +13,14 @@ pub use engine::{
     default_auto_device, EngineConfig, EngineHandle, EngineMetrics, GenerateRequest,
     InferenceEngine, PromptInput,
 };
-pub use sampler::{sample_next_token, SamplerState, SamplingParams, StopStringMatcher};
+pub use guided::{GuidedConstraint, GuidedState, RegexNfa, VocabTokenTable};
+pub use sampler::{
+    sample_next_token, sample_next_token_with_logprobs, SamplerState, SamplingParams,
+    StopStringMatcher, TokenLogprob,
+};
 pub use scheduler::{ContinuousScheduler, MultimodalData, StreamDelta};
+pub use speculative::{
+    propose_ngram_tokens, verify_draft_greedy, verify_draft_stochastic, SpecVerifyResult,
+    SpeculativeConfig,
+};
 pub use tokenizer::{ChatMessage, RinferTokenizer, StreamingDecoder};

@@ -3,7 +3,7 @@ pub mod resolver;
 pub mod safetensors;
 
 pub use gguf::{gguf_to_hf_name, EitherWeight, GgmlType, GgufArchive, GgufTensorInfo, GgufValue};
-pub use resolver::{resolve_model_path, ResolvedModel};
+pub use resolver::{resolve_model_path, resolve_model_path_with_download, ResolvedModel};
 pub use safetensors::{QuantizationConfig, SafetensorInfo, SafetensorsArchive};
 
 use rinfer_core::{ComputeBackend, Result, RinferError, Tensor};

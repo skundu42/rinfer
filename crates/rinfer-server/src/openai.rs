@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ModelCard {
@@ -77,12 +78,22 @@ pub struct ChatCompletionRequest {
     pub max_completion_tokens: Option<usize>,
     pub stop: Option<StopInput>,
     pub seed: Option<u64>,
+    pub n: Option<usize>,
     pub presence_penalty: Option<f32>,
     pub frequency_penalty: Option<f32>,
     pub repetition_penalty: Option<f32>,
     pub enable_thinking: Option<bool>,
     pub tools: Option<Vec<serde_json::Value>>,
     pub tool_choice: Option<serde_json::Value>,
+    pub logit_bias: Option<HashMap<u32, f32>>,
+    pub logprobs: Option<bool>,
+    pub top_logprobs: Option<usize>,
+    pub response_format: Option<serde_json::Value>,
+    pub guided_json: Option<serde_json::Value>,
+    pub guided_regex: Option<String>,
+    pub guided_choice: Option<Vec<String>>,
+    pub priority: Option<i32>,
+    pub beam_width: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -100,9 +111,18 @@ pub struct CompletionRequest {
     pub max_tokens: Option<usize>,
     pub stop: Option<StopInput>,
     pub seed: Option<u64>,
+    pub n: Option<usize>,
     pub presence_penalty: Option<f32>,
     pub frequency_penalty: Option<f32>,
     pub repetition_penalty: Option<f32>,
+    pub logit_bias: Option<HashMap<u32, f32>>,
+    pub logprobs: Option<bool>,
+    pub top_logprobs: Option<usize>,
+    pub guided_json: Option<serde_json::Value>,
+    pub guided_regex: Option<String>,
+    pub guided_choice: Option<Vec<String>>,
+    pub priority: Option<i32>,
+    pub beam_width: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -155,10 +175,30 @@ pub struct ChatResponseMessage {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct TopLogprobItem {
+    pub token: String,
+    pub logprob: f32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ContentLogprob {
+    pub token: String,
+    pub logprob: f32,
+    pub top_logprobs: Vec<TopLogprobItem>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChoiceLogprobs {
+    pub content: Vec<ContentLogprob>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ChatChoice {
     pub index: usize,
     pub message: ChatResponseMessage,
     pub finish_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logprobs: Option<ChoiceLogprobs>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -188,6 +228,8 @@ pub struct ChatStreamChoice {
     pub index: usize,
     pub delta: ChatDelta,
     pub finish_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logprobs: Option<ChoiceLogprobs>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -206,6 +248,77 @@ pub struct CompletionChoice {
     pub index: usize,
     pub text: String,
     pub finish_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logprobs: Option<ChoiceLogprobs>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TokenizeRequest {
+    pub model: Option<String>,
+    pub prompt: String,
+    #[serde(default = "default_true")]
+    pub add_special_tokens: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TokenizeResponse {
+    pub count: usize,
+    pub max_model_len: usize,
+    pub tokens: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DetokenizeRequest {
+    pub model: Option<String>,
+    pub tokens: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DetokenizeResponse {
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ResponsesRequest {
+    pub model: Option<String>,
+    pub input: serde_json::Value,
+    pub instructions: Option<String>,
+    #[serde(default)]
+    pub stream: bool,
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub max_output_tokens: Option<usize>,
+    pub tools: Option<Vec<serde_json::Value>>,
+    pub text: Option<serde_json::Value>,
+    pub seed: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchJob {
+    pub id: String,
+    pub object: &'static str,
+    pub endpoint: String,
+    pub status: String,
+    pub created_at: u64,
+    pub request_counts: BatchRequestCounts,
+    pub results: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BatchRequestCounts {
+    pub total: usize,
+    pub completed: usize,
+    pub failed: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateBatchRequest {
+    pub endpoint: String,
+    pub requests: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -435,14 +548,97 @@ impl StreamTagParser {
 }
 
 /// Parses complete text into `(reasoning_content, content, tool_calls)`.
+/// Supports `<think>...</think>`, `<thought>...</thought>`, `<tool_call>...</tool_call>`,
+/// Mistral `[TOOL_CALLS][...]`, Llama-3 `<|python_tag|>...`, and Hermes/Qwen `<function=name>{...}</function>`.
 pub fn parse_reasoning_and_tools(full: &str) -> (Option<String>, Option<String>, Option<Vec<ToolCall>>) {
+    // Normalize `<thought>` / `</thought>` to `<think>` / `</think>` for reasoning extraction
+    let normalized = full
+        .replace("<thought>", "<think>")
+        .replace("</thought>", "</think>");
+
     let mut parser = StreamTagParser::new();
-    let d1 = parser.push(full);
+    let d1 = parser.push(&normalized);
     let d2 = parser.finish();
     let reasoning = format!("{}{}", d1.reasoning_content, d2.reasoning_content);
-    let content = format!("{}{}", d1.content, d2.content);
+    let mut content = format!("{}{}", d1.content, d2.content);
     let mut tools = d1.tool_calls;
     tools.extend(d2.tool_calls);
+
+    // Additional tool formats: Mistral `[TOOL_CALLS]`
+    if let Some(pos) = content.find("[TOOL_CALLS]") {
+        let rest = content[pos + "[TOOL_CALLS]".len()..].trim();
+        if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(rest) {
+            for item in arr {
+                if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+                    let args = item.get("arguments").cloned().unwrap_or(serde_json::json!({}));
+                    tools.push(ToolCall {
+                        id: format!("call_{}", tools.len()),
+                        kind: "function",
+                        function: ToolFunctionCall {
+                            name: name.to_string(),
+                            arguments: if let Some(s) = args.as_str() {
+                                s.to_string()
+                            } else {
+                                args.to_string()
+                            },
+                        },
+                    });
+                }
+            }
+            content.truncate(pos);
+        }
+    }
+
+    // Llama-3 `<|python_tag|>{...}`
+    if let Some(pos) = content.find("<|python_tag|>") {
+        let rest = content[pos + "<|python_tag|>".len()..].trim();
+        if let Ok(obj) = serde_json::from_str::<serde_json::Value>(rest) {
+            if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
+                let args = obj
+                    .get("parameters")
+                    .or_else(|| obj.get("arguments"))
+                    .cloned()
+                    .unwrap_or(serde_json::json!({}));
+                tools.push(ToolCall {
+                    id: format!("call_{}", tools.len()),
+                    kind: "function",
+                    function: ToolFunctionCall {
+                        name: name.to_string(),
+                        arguments: if let Some(s) = args.as_str() {
+                            s.to_string()
+                        } else {
+                            args.to_string()
+                        },
+                    },
+                });
+                content.truncate(pos);
+            }
+        }
+    }
+
+    // XML `<function=name>{...}</function>`
+    while let Some(pos) = content.find("<function=") {
+        let after = &content[pos + "<function=".len()..];
+        let Some(gt) = after.find('>') else { break };
+        let fn_name = after[..gt].trim().to_string();
+        let body = &after[gt + 1..];
+        let Some(end) = body.find("</function>") else { break };
+        let args_str = body[..end].trim().to_string();
+        let total_end = pos + "<function=".len() + gt + 1 + end + "</function>".len();
+        tools.push(ToolCall {
+            id: format!("call_{}", tools.len()),
+            kind: "function",
+            function: ToolFunctionCall {
+                name: fn_name,
+                arguments: if args_str.is_empty() {
+                    "{}".into()
+                } else {
+                    args_str
+                },
+            },
+        });
+        content.replace_range(pos..total_end, "");
+    }
 
     let r_trim = reasoning.trim();
     let c_trim = content.trim();
@@ -455,4 +651,38 @@ pub fn parse_reasoning_and_tools(full: &str) -> (Option<String>, Option<String>,
         },
         if tools.is_empty() { None } else { Some(tools) },
     )
+}
+
+/// Applies OpenAI `tool_choice` (`"none"`, `"required"`, `{"type":"function","function":{"name":"..."}}`).
+pub fn apply_tool_choice(
+    tools: Option<Vec<ToolCall>>,
+    tool_choice: Option<&serde_json::Value>,
+) -> Option<Vec<ToolCall>> {
+    let Some(tc_val) = tool_choice else {
+        return tools;
+    };
+    if let Some(s) = tc_val.as_str() {
+        if s == "none" {
+            return None;
+        }
+        return tools;
+    }
+    if let Some(target_name) = tc_val
+        .get("function")
+        .and_then(|f| f.get("name"))
+        .and_then(|n| n.as_str())
+    {
+        return tools.and_then(|v| {
+            let filtered: Vec<ToolCall> = v
+                .into_iter()
+                .filter(|c| c.function.name == target_name)
+                .collect();
+            if filtered.is_empty() {
+                None
+            } else {
+                Some(filtered)
+            }
+        });
+    }
+    tools
 }

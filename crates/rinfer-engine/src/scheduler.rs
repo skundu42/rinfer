@@ -1,5 +1,6 @@
 use crate::distributed::ModelExecutor;
-use crate::sampler::{SamplerState, SamplingParams, StopStringMatcher};
+use crate::guided::GuidedState;
+use crate::sampler::{SamplerState, SamplingParams, StopStringMatcher, TokenLogprob};
 use rinfer_core::Result;
 use rinfer_kv::KvCacheManager;
 use rinfer_models::ForwardBatch;
@@ -15,6 +16,7 @@ pub struct StreamDelta {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
     pub ttft_ms: Option<f64>,
+    pub logprob: Option<TokenLogprob>,
 }
 
 /// Optional multimodal prefill data (for VLM prompts).
@@ -37,6 +39,7 @@ pub struct ActiveSequence {
     pub params: SamplingParams,
     pub sampler: SamplerState,
     pub stop_matcher: StopStringMatcher,
+    pub guided: Option<GuidedState>,
     pub tx: mpsc::UnboundedSender<StreamDelta>,
     pub admitted_at: std::time::Instant,
     pub first_token_at: Option<std::time::Instant>,
@@ -128,15 +131,25 @@ impl ContinuousScheduler {
             }
         }
 
-        // 2. Admit waiting sequences while capacity and KV blocks permit
+        // 2. Admit waiting sequences sorted by highest priority (FIFO on ties)
         while allow_swap_in && self.running.len() < self.max_num_seqs {
-            let Some(next) = self.waiting.front() else {
-                break;
-            };
-            if !self.kv_mgr.can_allocate(next.prompt_tokens.len()) {
+            if self.waiting.is_empty() {
                 break;
             }
-            let mut seq = self.waiting.pop_front().unwrap();
+            let best_idx = self
+                .waiting
+                .iter()
+                .enumerate()
+                .max_by(|(ia, a), (ib, b)| {
+                    a.params.priority.cmp(&b.params.priority).then_with(|| ib.cmp(ia))
+                })
+                .map(|(i, _)| i)
+                .unwrap();
+            let next_len = self.waiting[best_idx].prompt_tokens.len();
+            if !self.kv_mgr.can_allocate(next_len) {
+                break;
+            }
+            let mut seq = self.waiting.remove(best_idx).unwrap();
             let mm_h = seq
                 .multimodal
                 .as_ref()
@@ -191,6 +204,7 @@ impl ContinuousScheduler {
                         prompt_tokens: victim.prompt_tokens.len(),
                         completion_tokens: victim.generated_tokens.len(),
                         ttft_ms: None,
+                        logprob: None,
                     });
                     self.kv_mgr.free_sequence(victim.seq_id);
                     executor.free_seq_state(victim.seq_id);

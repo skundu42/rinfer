@@ -1,9 +1,11 @@
+use crate::guided::VocabTokenTable;
 use minijinja::{context, Environment};
 use rinfer_core::{Result, RinferError};
 use rinfer_formats::{GgufArchive, ResolvedModel};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::OnceLock;
 use tokenizers::Tokenizer;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +46,7 @@ pub struct RinferTokenizer {
     chat_template: Option<String>,
     bos_token: Option<String>,
     eos_token: Option<String>,
+    vocab_table: OnceLock<VocabTokenTable>,
 }
 
 impl RinferTokenizer {
@@ -103,6 +106,7 @@ impl RinferTokenizer {
             chat_template,
             bos_token,
             eos_token,
+            vocab_table: OnceLock::new(),
         })
     }
 
@@ -134,6 +138,7 @@ impl RinferTokenizer {
             chat_template,
             bos_token: None,
             eos_token: None,
+            vocab_table: OnceLock::new(),
         })
     }
 
@@ -143,6 +148,7 @@ impl RinferTokenizer {
             chat_template,
             bos_token: None,
             eos_token: None,
+            vocab_table: OnceLock::new(),
         }
     }
 
@@ -210,24 +216,51 @@ impl RinferTokenizer {
         add_generation_prompt: bool,
         enable_thinking: Option<bool>,
     ) -> String {
+        self.render_chat_template_with_tools(messages, add_generation_prompt, enable_thinking, None)
+    }
+
+    pub fn render_chat_template_with_tools(
+        &self,
+        messages: &[ChatMessage],
+        add_generation_prompt: bool,
+        enable_thinking: Option<bool>,
+        tools: Option<&[serde_json::Value]>,
+    ) -> String {
         if let Some(tpl) = &self.chat_template {
             let mut env = Environment::new();
             env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
             if env.add_template("chat", tpl).is_ok() {
                 if let Ok(tmpl) = env.get_template("chat") {
-                    let ctx = match enable_thinking {
-                        Some(th) => context!(
+                    let bos = self.bos_token.as_deref().unwrap_or("");
+                    let eos = self.eos_token.as_deref().unwrap_or("");
+                    let ctx = match (enable_thinking, tools) {
+                        (Some(th), Some(tls)) => context!(
                             messages => messages,
                             add_generation_prompt => add_generation_prompt,
                             enable_thinking => th,
-                            bos_token => self.bos_token.as_deref().unwrap_or(""),
-                            eos_token => self.eos_token.as_deref().unwrap_or(""),
+                            tools => tls,
+                            bos_token => bos,
+                            eos_token => eos,
                         ),
-                        None => context!(
+                        (Some(th), None) => context!(
                             messages => messages,
                             add_generation_prompt => add_generation_prompt,
-                            bos_token => self.bos_token.as_deref().unwrap_or(""),
-                            eos_token => self.eos_token.as_deref().unwrap_or(""),
+                            enable_thinking => th,
+                            bos_token => bos,
+                            eos_token => eos,
+                        ),
+                        (None, Some(tls)) => context!(
+                            messages => messages,
+                            add_generation_prompt => add_generation_prompt,
+                            tools => tls,
+                            bos_token => bos,
+                            eos_token => eos,
+                        ),
+                        (None, None) => context!(
+                            messages => messages,
+                            add_generation_prompt => add_generation_prompt,
+                            bos_token => bos,
+                            eos_token => eos,
                         ),
                     };
                     if let Ok(mut rendered) = tmpl.render(ctx) {
@@ -243,8 +276,16 @@ impl RinferTokenizer {
             }
         }
 
-        // ChatML fallback
+        // ChatML fallback (with optional OpenAI tool definitions injected into system block)
         let mut out = String::new();
+        if let Some(tls) = tools {
+            if !tls.is_empty() {
+                let tools_json = serde_json::to_string(tls).unwrap_or_default();
+                out.push_str(&format!(
+                    "<|im_start|>system\n# Tools\nYou may call one or more functions to assist with the user query. Call tools with <tool_call>{{\"name\": \"...\", \"arguments\": {{...}}}}</tool_call>.\n<tools>{tools_json}</tools><|im_end|>\n"
+                ));
+            }
+        }
         for m in messages {
             out.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", m.role, m.content));
         }
@@ -262,6 +303,30 @@ impl RinferTokenizer {
             TokenizerBackend::Hf(tok) => tok.token_to_id(token),
             TokenizerBackend::GgufBpe { tok_to_id, .. } => tok_to_id.get(token).copied(),
         }
+    }
+
+    pub fn vocab_size(&self) -> usize {
+        match &self.inner {
+            TokenizerBackend::Hf(tok) => tok.get_vocab_size(true),
+            TokenizerBackend::GgufBpe { vocab, .. } => vocab.len(),
+        }
+    }
+
+    pub fn decode_token_piece(&self, id: u32) -> String {
+        match &self.inner {
+            TokenizerBackend::Hf(tok) => tok.decode(&[id], false).unwrap_or_default(),
+            TokenizerBackend::GgufBpe { vocab, .. } => vocab
+                .get(id as usize)
+                .map(|p| p.replace('▁', " ").replace('Ġ', " "))
+                .unwrap_or_default(),
+        }
+    }
+
+    pub fn vocab_table(&self) -> &VocabTokenTable {
+        self.vocab_table.get_or_init(|| {
+            let n = self.vocab_size();
+            VocabTokenTable::build(n, |id| self.decode_token_piece(id))
+        })
     }
 }
 

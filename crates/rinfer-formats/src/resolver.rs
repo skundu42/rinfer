@@ -73,8 +73,56 @@ pub fn resolve_model_path(spec: &str) -> Result<ResolvedModel> {
         }
     }
 
+    if std::env::var("RINFER_AUTO_DOWNLOAD").as_deref() == Ok("1") {
+        if let Ok(model) = download_hf_repo_cli(spec) {
+            return Ok(model);
+        }
+    }
+
     Err(RinferError::FormatError(format!(
         "could not resolve model '{spec}' as a local path or cached HuggingFace repo in {}",
         snapshots_dir.display()
     )))
+}
+
+/// Resolves a model path, optionally invoking `hf` / `huggingface-cli` to download
+/// a HuggingFace repo ID (`org/repo`) if it is not yet in `$HF_HOME/hub`.
+pub fn resolve_model_path_with_download(spec: &str, auto_download: bool) -> Result<ResolvedModel> {
+    match resolve_model_path(spec) {
+        Ok(m) => Ok(m),
+        Err(orig_err) => {
+            if !auto_download || !spec.contains('/') || Path::new(spec).exists() {
+                return Err(orig_err);
+            }
+            download_hf_repo_cli(spec).map_err(|dl_err| {
+                RinferError::FormatError(format!("{orig_err}; auto-download failed: {dl_err}"))
+            })
+        }
+    }
+}
+
+fn download_hf_repo_cli(repo_id: &str) -> Result<ResolvedModel> {
+    if !repo_id.contains('/') || Path::new(repo_id).exists() {
+        return Err(RinferError::FormatError(format!(
+            "'{repo_id}' is not a HuggingFace org/repo identifier"
+        )));
+    }
+    let mut downloaded = false;
+    for (bin, args) in [
+        ("hf", ["download", repo_id].as_slice()),
+        ("huggingface-cli", ["download", repo_id].as_slice()),
+    ] {
+        if let Ok(st) = std::process::Command::new(bin).args(args).status() {
+            if st.success() {
+                downloaded = true;
+                break;
+            }
+        }
+    }
+    if !downloaded {
+        return Err(RinferError::FormatError(format!(
+            "failed running 'hf download {repo_id}' or 'huggingface-cli download {repo_id}'"
+        )));
+    }
+    resolve_model_path(repo_id)
 }

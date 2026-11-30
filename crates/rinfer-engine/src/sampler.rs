@@ -1,7 +1,16 @@
+use crate::guided::{GuidedState, VocabTokenTable};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenLogprob {
+    pub token_id: u32,
+    pub token: String,
+    pub logprob: f32,
+    pub top_logprobs: Vec<(u32, String, f32)>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SamplingParams {
@@ -17,6 +26,28 @@ pub struct SamplingParams {
     pub stop_token_ids: Vec<u32>,
     pub seed: Option<u64>,
     pub n: usize,
+    #[serde(default)]
+    pub logit_bias: HashMap<u32, f32>,
+    #[serde(default)]
+    pub logprobs: bool,
+    #[serde(default)]
+    pub top_logprobs: usize,
+    #[serde(default)]
+    pub guided_json: Option<serde_json::Value>,
+    #[serde(default)]
+    pub guided_regex: Option<String>,
+    #[serde(default)]
+    pub guided_choice: Option<Vec<String>>,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub lora_name: Option<String>,
+    #[serde(default = "default_beam_width")]
+    pub beam_width: usize,
+}
+
+fn default_beam_width() -> usize {
+    1
 }
 
 impl Default for SamplingParams {
@@ -34,7 +65,32 @@ impl Default for SamplingParams {
             stop_token_ids: Vec::new(),
             seed: None,
             n: 1,
+            logit_bias: HashMap::new(),
+            logprobs: false,
+            top_logprobs: 0,
+            guided_json: None,
+            guided_regex: None,
+            guided_choice: None,
+            priority: 0,
+            lora_name: None,
+            beam_width: 1,
         }
+    }
+}
+
+impl SamplingParams {
+    pub fn is_fast_greedy(&self) -> bool {
+        self.temperature <= 0.0
+            && (self.repetition_penalty - 1.0).abs() < 1e-6
+            && self.frequency_penalty == 0.0
+            && self.presence_penalty == 0.0
+            && self.logit_bias.is_empty()
+            && !self.logprobs
+            && self.top_logprobs == 0
+            && self.guided_json.is_none()
+            && self.guided_regex.is_none()
+            && self.guided_choice.is_none()
+            && self.beam_width <= 1
     }
 }
 
@@ -68,50 +124,91 @@ pub fn sample_next_token(
     params: &SamplingParams,
     state: &mut SamplerState,
 ) -> u32 {
-    let mut work: Vec<(u32, f32)> = if (params.repetition_penalty - 1.0).abs() < 1e-6
+    sample_next_token_with_logprobs(logits, params, state, None, None, &[]).0
+}
+
+/// Computes log-softmax over `logits`, applies logit bias, penalties, optional guided decoding mask,
+/// and samples a token ID plus optional `TokenLogprob` metadata.
+pub fn sample_next_token_with_logprobs(
+    logits: &[f32],
+    params: &SamplingParams,
+    state: &mut SamplerState,
+    guided: Option<&GuidedState>,
+    vocab: Option<&VocabTokenTable>,
+    eos_ids: &[u32],
+) -> (u32, Option<TokenLogprob>) {
+    let simple_fast = (params.repetition_penalty - 1.0).abs() < 1e-6
         && params.frequency_penalty == 0.0
         && params.presence_penalty == 0.0
-    {
-        if params.temperature <= 0.0 {
-            // Ultra-fast greedy argmax without allocating
-            let mut best_id = 0u32;
-            let mut best_val = f32::NEG_INFINITY;
-            for (i, &v) in logits.iter().enumerate() {
-                if v > best_val {
-                    best_val = v;
-                    best_id = i as u32;
-                }
+        && params.logit_bias.is_empty()
+        && guided.is_none()
+        && !params.logprobs
+        && params.top_logprobs == 0
+        && params.temperature <= 0.0;
+
+    if simple_fast {
+        let mut best_id = 0u32;
+        let mut best_val = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if v > best_val {
+                best_val = v;
+                best_id = i as u32;
             }
-            state.record_token(best_id);
-            return best_id;
         }
-        logits
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| (i as u32, v))
-            .collect()
-    } else {
-        let mut vec: Vec<(u32, f32)> = logits
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| (i as u32, v))
-            .collect();
+        state.record_token(best_id);
+        return (best_id, None);
+    }
+
+    let mut adj = logits.to_vec();
+    for (&tid, &bias) in &params.logit_bias {
+        if let Some(slot) = adj.get_mut(tid as usize) {
+            *slot += bias;
+        }
+    }
+    if (params.repetition_penalty - 1.0).abs() >= 1e-6
+        || params.frequency_penalty != 0.0
+        || params.presence_penalty != 0.0
+    {
         for (&tok_id, &cnt) in &state.token_counts {
-            if let Some(entry) = vec.get_mut(tok_id as usize) {
+            if let Some(slot) = adj.get_mut(tok_id as usize) {
                 if (params.repetition_penalty - 1.0).abs() >= 1e-6 {
-                    if entry.1 > 0.0 {
-                        entry.1 /= params.repetition_penalty;
+                    if *slot > 0.0 {
+                        *slot /= params.repetition_penalty;
                     } else {
-                        entry.1 *= params.repetition_penalty;
+                        *slot *= params.repetition_penalty;
                     }
                 }
-                entry.1 -= params.frequency_penalty * (cnt as f32) + params.presence_penalty;
+                *slot -= params.frequency_penalty * (cnt as f32) + params.presence_penalty;
             }
         }
-        vec
+    }
+    if let (Some(g), Some(vt)) = (guided, vocab) {
+        g.mask_logits(&mut adj, vt, eos_ids);
+    }
+
+    // Compute exact logprobs before temperature truncation if requested
+    let logprobs_vec = if params.logprobs || params.top_logprobs > 0 {
+        let max_l = adj.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let lse = adj
+            .iter()
+            .filter(|v| v.is_finite())
+            .map(|&v| (v - max_l).exp())
+            .sum::<f32>()
+            .max(1e-30)
+            .ln()
+            + max_l;
+        Some(adj.iter().map(|&v| v - lse).collect::<Vec<f32>>())
+    } else {
+        None
     };
 
-    if params.temperature <= 0.0 {
+    let mut work: Vec<(u32, f32)> = adj
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (i as u32, v))
+        .collect();
+
+    let chosen = if params.temperature <= 0.0 {
         let mut best_id = 0u32;
         let mut best_val = f32::NEG_INFINITY;
         for &(id, v) in &work {
@@ -120,77 +217,108 @@ pub fn sample_next_token(
                 best_id = id;
             }
         }
-        state.record_token(best_id);
-        return best_id;
-    }
-
-    // Temperature scaling
-    let inv_temp = 1.0f32 / params.temperature.max(1e-5);
-    for (_, v) in &mut work {
-        *v *= inv_temp;
-    }
-
-    // Top-K partial sort (if active)
-    if params.top_k > 0 && params.top_k < work.len() {
-        work.select_nth_unstable_by(params.top_k, |a, b| {
+        best_id
+    } else {
+        let inv_temp = 1.0f32 / params.temperature.max(1e-5);
+        for (_, v) in &mut work {
+            *v *= inv_temp;
+        }
+        if params.top_k > 0 && params.top_k < work.len() {
+            work.select_nth_unstable_by(params.top_k, |a, b| {
+                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            work.truncate(params.top_k);
+        }
+        work.sort_unstable_by(|a, b| {
             b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
         });
-        work.truncate(params.top_k);
-    }
-
-    // Sort descending for Top-P / Min-P
-    work.sort_unstable_by(|a, b| {
-        b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    let max_logit = work[0].1;
-    let mut probs: Vec<(u32, f32)> = work
-        .into_iter()
-        .map(|(id, l)| (id, (l - max_logit).exp()))
-        .collect();
-    let sum: f32 = probs.iter().map(|(_, p)| *p).sum();
-    if sum <= 0.0 || !sum.is_finite() {
-        let id = probs[0].0;
-        state.record_token(id);
-        return id;
-    }
-    for (_, p) in &mut probs {
-        *p /= sum;
-    }
-
-    // Min-P filter relative to top probability
-    if params.min_p > 0.0 {
-        let thresh = probs[0].1 * params.min_p;
-        let keep = probs.iter().take_while(|(_, p)| *p >= thresh).count().max(1);
-        probs.truncate(keep);
-    }
-
-    // Top-P (nucleus) filter
-    if params.top_p > 0.0 && params.top_p < 1.0 {
-        let mut cum = 0.0f32;
-        let mut keep = 0usize;
-        for (_, p) in &probs {
-            cum += *p;
-            keep += 1;
-            if cum >= params.top_p {
-                break;
+        let max_logit = work[0].1;
+        let mut probs: Vec<(u32, f32)> = work
+            .into_iter()
+            .map(|(id, l)| (id, (l - max_logit).exp()))
+            .collect();
+        let sum: f32 = probs.iter().map(|(_, p)| *p).sum();
+        if sum <= 0.0 || !sum.is_finite() {
+            probs[0].0
+        } else {
+            for (_, p) in &mut probs {
+                *p /= sum;
             }
+            if params.min_p > 0.0 {
+                let thresh = probs[0].1 * params.min_p;
+                let keep = probs.iter().take_while(|(_, p)| *p >= thresh).count().max(1);
+                probs.truncate(keep);
+            }
+            if params.top_p > 0.0 && params.top_p < 1.0 {
+                let mut cum = 0.0f32;
+                let mut keep = 0usize;
+                for (_, p) in &probs {
+                    cum += *p;
+                    keep += 1;
+                    if cum >= params.top_p {
+                        break;
+                    }
+                }
+                probs.truncate(keep.max(1));
+            }
+            let kept_sum: f32 = probs.iter().map(|(_, p)| *p).sum();
+            let mut r: f32 = state.rng.random::<f32>() * kept_sum;
+            let mut picked = probs[0].0;
+            for &(id, p) in &probs {
+                if r <= p {
+                    picked = id;
+                    break;
+                }
+                r -= p;
+            }
+            picked
         }
-        probs.truncate(keep.max(1));
-    }
+    };
 
-    let kept_sum: f32 = probs.iter().map(|(_, p)| *p).sum();
-    let mut r: f32 = state.rng.random::<f32>() * kept_sum;
-    let mut chosen = probs[0].0;
-    for &(id, p) in &probs {
-        if r <= p {
-            chosen = id;
-            break;
-        }
-        r -= p;
-    }
     state.record_token(chosen);
-    chosen
+    let lp_meta = logprobs_vec.map(|lps| {
+        let tok_str = vocab
+            .and_then(|vt| vt.pieces.get(chosen as usize))
+            .cloned()
+            .unwrap_or_else(|| format!("<{chosen}>"));
+        let chosen_lp = *lps.get(chosen as usize).unwrap_or(&-100.0);
+        let top_k_lp = if params.top_logprobs > 0 {
+            let mut ranked: Vec<(u32, f32)> = lps
+                .iter()
+                .enumerate()
+                .map(|(i, &lp)| (i as u32, lp))
+                .collect();
+            let k = params.top_logprobs.min(ranked.len());
+            if k < ranked.len() {
+                ranked.select_nth_unstable_by(k, |a, b| {
+                    b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                ranked.truncate(k);
+            }
+            ranked.sort_unstable_by(|a, b| {
+                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            ranked
+                .into_iter()
+                .map(|(id, lp)| {
+                    let s = vocab
+                        .and_then(|vt| vt.pieces.get(id as usize))
+                        .cloned()
+                        .unwrap_or_else(|| format!("<{id}>"));
+                    (id, s, lp)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        TokenLogprob {
+            token_id: chosen,
+            token: tok_str,
+            logprob: chosen_lp,
+            top_logprobs: top_k_lp,
+        }
+    });
+    (chosen, lp_meta)
 }
 
 /// Buffers streamed text so multi-token stop sequences are detected without leaking partial stop matches.

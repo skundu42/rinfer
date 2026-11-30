@@ -285,3 +285,354 @@ async fn test_vlm_embedding_merge_mrope_and_apc_mm_hash() {
         "expected APC queries>=3 and hits>=1, got {kv_stats:?}"
     );
 }
+
+#[tokio::test]
+async fn test_guided_outputs_json_regex_and_choice() {
+    use rinfer_engine::{EngineConfig, GenerateRequest, InferenceEngine, PromptInput, SingleDeviceExecutor};
+    use tokenizers::Tokenizer;
+
+    let mut vocab = serde_json::Map::new();
+    let tokens = [
+        "<unk>", "<s>", "</s>", "{", "}", "\"", ":", ",", "name", "age", "alice", "bob", "1", "2",
+        "true", "false", "ok", "yes", "no",
+    ];
+    for (i, t) in tokens.iter().enumerate() {
+        vocab.insert((*t).to_string(), serde_json::json!(i));
+    }
+    let tok_json = serde_json::json!({
+        "version": "1.0",
+        "model": {
+            "type": "WordLevel",
+            "vocab": vocab,
+            "unk_token": "<unk>"
+        },
+        "pre_tokenizer": { "type": "Whitespace" },
+        "decoder": { "type": "Fuse" }
+    });
+    let tok = Tokenizer::from_bytes(tok_json.to_string().as_bytes()).unwrap();
+    let rtok = Arc::new(RinferTokenizer::from_hf_tokenizer(tok, None));
+
+    let mut cfg = test_cfg();
+    cfg.vocab_size = tokens.len();
+    cfg.num_hidden_layers = 2;
+
+    let cpu = Arc::new(CpuBackend::new());
+    let comm = Arc::new(SingleDeviceComm);
+    let model = DecoderTransformer::from_synthetic(cfg.clone(), cpu.clone(), comm.clone(), comm, 55).unwrap();
+    let kv_pool = KvBlockPool::allocate(&*cpu, 2, 16, 2, 16, 16, DType::F32).unwrap();
+    let exec = Box::new(SingleDeviceExecutor::from_parts(model, cpu, kv_pool));
+
+    let engine = InferenceEngine::start_with_executor(
+        "guided-synth".into(),
+        exec,
+        rtok,
+        EngineConfig {
+            enable_prefix_cache: false,
+            ..Default::default()
+        },
+        None,
+        None,
+    )
+    .unwrap();
+
+    // 1. JSON Schema guided generation (bounded enum values ensure untrained synth weights terminate < 32 toks)
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "name": { "type": "string", "enum": ["alice", "bob"] },
+            "age": { "type": "integer", "enum": [1, 2] }
+        },
+        "required": ["name", "age"]
+    });
+    let mut rx = engine
+        .handle
+        .submit(GenerateRequest {
+            prompt: PromptInput::Tokens(vec![1, 8]),
+            images: vec![],
+            sampling: SamplingParams {
+                temperature: 0.0,
+                max_tokens: 32,
+                guided_json: Some(schema),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    let mut json_text = String::new();
+    while let Some(d) = rx.recv().await {
+        json_text.push_str(&d.text);
+        if d.finish_reason.is_some() {
+            break;
+        }
+    }
+    let parsed: serde_json::Value = serde_json::from_str(json_text.trim())
+        .unwrap_or_else(|e| panic!("guided_json must produce valid JSON, got {json_text:?}: {e}"));
+    assert!(parsed.get("name").and_then(|v| v.as_str()).is_some(), "missing name in {parsed}");
+    assert!(parsed.get("age").and_then(|v| v.as_i64()).is_some(), "missing age in {parsed}");
+
+    // 2. Guided regex
+    let mut rx_re = engine
+        .handle
+        .submit(GenerateRequest {
+            prompt: PromptInput::Tokens(vec![1, 8]),
+            images: vec![],
+            sampling: SamplingParams {
+                temperature: 0.0,
+                max_tokens: 8,
+                guided_regex: Some("(alice|bob):[12]".into()),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    let mut re_text = String::new();
+    while let Some(d) = rx_re.recv().await {
+        re_text.push_str(&d.text);
+        if d.finish_reason.is_some() {
+            break;
+        }
+    }
+    assert!(
+        matches!(re_text.trim(), "alice:1" | "alice:2" | "bob:1" | "bob:2"),
+        "unexpected guided_regex output: {re_text:?}"
+    );
+
+    // 3. Guided choice
+    let mut rx_ch = engine
+        .handle
+        .submit(GenerateRequest {
+            prompt: PromptInput::Tokens(vec![1, 8]),
+            images: vec![],
+            sampling: SamplingParams {
+                temperature: 0.0,
+                max_tokens: 8,
+                guided_choice: Some(vec!["yes".into(), "no".into()]),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    let mut ch_text = String::new();
+    while let Some(d) = rx_ch.recv().await {
+        ch_text.push_str(&d.text);
+        if d.finish_reason.is_some() {
+            break;
+        }
+    }
+    assert!(
+        ch_text.trim() == "yes" || ch_text.trim() == "no",
+        "unexpected guided_choice output: {ch_text:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_speculative_decoding_ngram_and_draft_parity() {
+    use rinfer_engine::{
+        EngineConfig, GenerateRequest, InferenceEngine, PromptInput, SingleDeviceExecutor,
+        SpeculativeConfig,
+    };
+    use tokenizers::Tokenizer;
+
+    let mut vocab = serde_json::Map::new();
+    for i in 0..64usize {
+        let name = match i {
+            0 => "<unk>".to_string(),
+            1 => "<s>".to_string(),
+            2 => "</s>".to_string(),
+            k => format!("t{k}"),
+        };
+        vocab.insert(name, serde_json::json!(i));
+    }
+    let tok_json = serde_json::json!({
+        "version": "1.0",
+        "model": { "type": "WordLevel", "vocab": vocab, "unk_token": "<unk>" },
+        "pre_tokenizer": { "type": "Whitespace" }
+    });
+    let rtok = Arc::new(RinferTokenizer::from_hf_tokenizer(
+        Tokenizer::from_bytes(tok_json.to_string().as_bytes()).unwrap(),
+        None,
+    ));
+
+    let mut cfg = test_cfg();
+    cfg.num_hidden_layers = 2;
+    cfg.eos_token_ids = vec![]; // ensure full max_tokens rollout
+
+    let make_exec = |seed: u64| {
+        let cpu = Arc::new(CpuBackend::new());
+        let comm = Arc::new(SingleDeviceComm);
+        let m = DecoderTransformer::from_synthetic(cfg.clone(), cpu.clone(), comm.clone(), comm, seed).unwrap();
+        let kv = KvBlockPool::allocate(&*cpu, 2, 16, 2, 16, 16, DType::F32).unwrap();
+        Box::new(SingleDeviceExecutor::from_parts(m, cpu, kv))
+    };
+
+    let run_seq = |spec: SpeculativeConfig, with_draft: bool| {
+        let target = make_exec(909);
+        let draft = if with_draft { Some(make_exec(1234) as Box<dyn ModelExecutor>) } else { None };
+        let rtok_c = Arc::clone(&rtok);
+        async move {
+            let eng = InferenceEngine::start_with_executor_and_spec(
+                "spec-test".into(),
+                target,
+                rtok_c,
+                EngineConfig {
+                    speculative: spec,
+                    enable_prefix_cache: false,
+                    ..Default::default()
+                },
+                None,
+                None,
+                draft,
+            )
+            .unwrap();
+            let mut rx = eng
+                .handle
+                .submit(GenerateRequest {
+                    prompt: PromptInput::Tokens(vec![1, 5, 6, 7, 8, 5, 6, 7]),
+                    images: vec![],
+                    sampling: SamplingParams {
+                        temperature: 0.0,
+                        max_tokens: 12,
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+            let mut out_toks = Vec::new();
+            while let Some(d) = rx.recv().await {
+                if let Some(id) = d.token_id {
+                    out_toks.push(id);
+                }
+                if d.finish_reason.is_some() {
+                    break;
+                }
+            }
+            out_toks
+        }
+    };
+
+    let base_toks = run_seq(SpeculativeConfig::None, false).await;
+    let ngram_toks = run_seq(
+        SpeculativeConfig::NGram {
+            max_lookup: 3,
+            num_spec_tokens: 3,
+        },
+        false,
+    )
+    .await;
+    let draft_toks = run_seq(
+        SpeculativeConfig::DraftModel {
+            model: "synthetic-draft".into(),
+            num_spec_tokens: 3,
+        },
+        true,
+    )
+    .await;
+
+    assert_eq!(base_toks.len(), 12);
+    assert_eq!(ngram_toks, base_toks, "N-Gram speculative decoding must be lossless");
+    assert_eq!(draft_toks, base_toks, "Draft-model speculative decoding must be lossless");
+}
+
+#[tokio::test]
+async fn test_logit_bias_logprobs_and_beam_search() {
+    use rinfer_engine::{EngineConfig, GenerateRequest, InferenceEngine, PromptInput, SingleDeviceExecutor};
+    use std::collections::HashMap;
+    use tokenizers::Tokenizer;
+
+    let mut vocab = serde_json::Map::new();
+    for i in 0..64usize {
+        let name = match i {
+            0 => "<unk>".to_string(),
+            1 => "<s>".to_string(),
+            2 => "</s>".to_string(),
+            k => format!("w{k}"),
+        };
+        vocab.insert(name, serde_json::json!(i));
+    }
+    let tok_json = serde_json::json!({
+        "version": "1.0",
+        "model": { "type": "WordLevel", "vocab": vocab, "unk_token": "<unk>" },
+        "pre_tokenizer": { "type": "Whitespace" }
+    });
+    let rtok = Arc::new(RinferTokenizer::from_hf_tokenizer(
+        Tokenizer::from_bytes(tok_json.to_string().as_bytes()).unwrap(),
+        None,
+    ));
+
+    let mut cfg = test_cfg();
+    cfg.num_hidden_layers = 2;
+    cfg.eos_token_ids = vec![2];
+    let cpu = Arc::new(CpuBackend::new());
+    let comm = Arc::new(SingleDeviceComm);
+    let m = DecoderTransformer::from_synthetic(cfg.clone(), cpu.clone(), comm.clone(), comm, 321).unwrap();
+    let kv = KvBlockPool::allocate(&*cpu, 2, 16, 2, 16, 16, DType::F32).unwrap();
+    let eng = InferenceEngine::start_with_executor(
+        "samp-test".into(),
+        Box::new(SingleDeviceExecutor::from_parts(m, cpu, kv)),
+        rtok,
+        EngineConfig::default(),
+        None,
+        None,
+    )
+    .unwrap();
+
+    // 1. logit_bias forcing token 42 + logprobs & top_logprobs=3
+    let mut bias = HashMap::new();
+    bias.insert(42u32, 100.0f32);
+    let mut rx = eng
+        .handle
+        .submit(GenerateRequest {
+            prompt: PromptInput::Tokens(vec![1, 5, 6]),
+            images: vec![],
+            sampling: SamplingParams {
+                temperature: 0.0,
+                max_tokens: 3,
+                logit_bias: bias,
+                logprobs: true,
+                top_logprobs: 3,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    let mut got_toks = Vec::new();
+    let mut got_lps = Vec::new();
+    while let Some(d) = rx.recv().await {
+        if let Some(tid) = d.token_id {
+            got_toks.push(tid);
+        }
+        if let Some(lp) = d.logprob {
+            got_lps.push(lp);
+        }
+        if d.finish_reason.is_some() {
+            break;
+        }
+    }
+    assert_eq!(got_toks, vec![42, 42, 42]);
+    assert_eq!(got_lps.len(), 3);
+    assert_eq!(got_lps[0].token_id, 42);
+    assert_eq!(got_lps[0].top_logprobs.len(), 3);
+    assert!(got_lps[0].logprob <= 0.0);
+
+    // 2. beam_width = 3
+    let mut rx_beam = eng
+        .handle
+        .submit(GenerateRequest {
+            prompt: PromptInput::Tokens(vec![1, 7, 8]),
+            images: vec![],
+            sampling: SamplingParams {
+                temperature: 0.0,
+                max_tokens: 5,
+                beam_width: 3,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    let mut beam_toks = Vec::new();
+    let mut finish = None;
+    while let Some(d) = rx_beam.recv().await {
+        if let Some(tid) = d.token_id {
+            beam_toks.push(tid);
+        }
+        if d.finish_reason.is_some() {
+            finish = d.finish_reason;
+        }
+    }
+    assert!(finish.is_some());
+    assert!(!beam_toks.is_empty());
+}

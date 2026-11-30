@@ -290,6 +290,26 @@ impl KvCacheManager {
         self.swapped.remove(&seq_id);
     }
 
+    /// Rolls back trailing uncommitted/rejected tokens (for speculative decoding) so
+    /// `seq_id` retains `new_context_len` tokens and frees any now-unused trailing blocks.
+    pub fn truncate_sequence(&mut self, seq_id: u64, new_context_len: usize) {
+        let Some(st) = self.sequences.get_mut(&seq_id) else {
+            return;
+        };
+        if new_context_len >= st.context_len {
+            return;
+        }
+        st.context_len = new_context_len;
+        let keep_blocks = new_context_len.div_ceil(self.block_size);
+        if keep_blocks < st.block_table.len() {
+            for blk in st.block_table.drain(keep_blocks..) {
+                if blk != u32::MAX {
+                    self.allocator.free_block(blk);
+                }
+            }
+        }
+    }
+
     pub fn get_sequence(&self, seq_id: u64) -> Option<&SequenceKvState> {
         self.sequences.get(&seq_id)
     }

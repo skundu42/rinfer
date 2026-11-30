@@ -3,15 +3,15 @@ use rinfer_core::{DType, DeviceId, Result, RinferError};
 use rinfer_diffusion::{DiffusionEngine, SchedulerKind};
 use rinfer_engine::{
     default_auto_device, make_backend, ChatMessage, EngineConfig, EngineHandle, GenerateRequest,
-    InferenceEngine, ParallelConfig, PromptInput, SamplingParams,
+    InferenceEngine, ParallelConfig, PromptInput, SamplingParams, SpeculativeConfig,
 };
-use rinfer_formats::{resolve_model_path, ResolvedModel, WeightSource};
+use rinfer_formats::{resolve_model_path_with_download, ResolvedModel, WeightSource};
 use rinfer_kv::{KvBlockPool, KvLayerSpec};
 use rinfer_models::{
     classify_model, supported_families, ArchitectureFamily, DiffusionPipeline, ImageGenRequest,
     ModelConfig,
 };
-use rinfer_server::serve_http;
+use rinfer_server::serve_http_with_auth;
 use std::io::{self, BufRead, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -64,6 +64,14 @@ enum Command {
         no_think: bool,
         #[arg(long, default_value_t = false)]
         no_prefix_cache: bool,
+        #[arg(long, default_value = "none")]
+        speculative_method: String,
+        #[arg(long)]
+        speculative_model: Option<String>,
+        #[arg(long, default_value_t = 4)]
+        num_speculative_tokens: usize,
+        #[arg(long, default_value_t = false)]
+        download: bool,
     },
     /// Start an OpenAI-compatible HTTP / SSE server
     Serve {
@@ -95,6 +103,16 @@ enum Command {
         diffusion_offload: bool,
         #[arg(long, default_value_t = false)]
         no_prefix_cache: bool,
+        #[arg(long)]
+        api_key: Option<String>,
+        #[arg(long, default_value = "none")]
+        speculative_method: String,
+        #[arg(long)]
+        speculative_model: Option<String>,
+        #[arg(long, default_value_t = 4)]
+        num_speculative_tokens: usize,
+        #[arg(long, default_value_t = false)]
+        download: bool,
     },
     /// Benchmark TTFT, prefill/decode tok/s, and concurrency scaling
     Bench {
@@ -115,6 +133,12 @@ enum Command {
         pp: usize,
         #[arg(long)]
         devices: Option<String>,
+        #[arg(long, default_value = "none")]
+        speculative_method: String,
+        #[arg(long)]
+        speculative_model: Option<String>,
+        #[arg(long, default_value_t = 4)]
+        num_speculative_tokens: usize,
     },
     /// Inspect model architecture, weights, quantization scheme, and memory footprint
     Inspect { model: String },
@@ -194,6 +218,37 @@ fn parse_kv_dtype(s: &str) -> Result<DType> {
     }
 }
 
+fn parse_speculative(
+    method: &str,
+    model: Option<String>,
+    num_tokens: usize,
+) -> Result<SpeculativeConfig> {
+    match method.to_ascii_lowercase().as_str() {
+        "none" | "" => Ok(SpeculativeConfig::None),
+        "ngram" => Ok(SpeculativeConfig::NGram {
+            max_lookup: 5,
+            num_spec_tokens: num_tokens.max(1),
+        }),
+        "mtp" => Ok(SpeculativeConfig::Mtp {
+            num_spec_tokens: num_tokens.max(1),
+        }),
+        "draft" => {
+            let m = model.ok_or_else(|| {
+                RinferError::InvalidArgument(
+                    "--speculative-model <MODEL> required with --speculative-method draft".into(),
+                )
+            })?;
+            Ok(SpeculativeConfig::DraftModel {
+                model: m,
+                num_spec_tokens: num_tokens.max(1),
+            })
+        }
+        other => Err(RinferError::InvalidArgument(format!(
+            "unknown --speculative-method '{other}' (expected none|ngram|draft|mtp)"
+        ))),
+    }
+}
+
 fn build_parallel(
     device: DeviceId,
     tp: usize,
@@ -257,15 +312,26 @@ async fn real_main() -> Result<()> {
             seed,
             no_think,
             no_prefix_cache,
+            speculative_method,
+            speculative_model,
+            num_speculative_tokens,
+            download,
         } => {
             let dev = parse_device(&device)?;
             let kv_dt = parse_kv_dtype(&kv_dtype)?;
+            let spec = parse_speculative(
+                &speculative_method,
+                speculative_model,
+                num_speculative_tokens,
+            )?;
             let eng_cfg = EngineConfig {
                 model: model.clone(),
                 device: dev,
                 kv_dtype: kv_dt,
                 enable_prefix_cache: !no_prefix_cache,
                 parallel: build_parallel(dev, tp, pp, devices.as_deref())?,
+                speculative: spec,
+                auto_download: download,
                 ..Default::default()
             };
             let t0 = Instant::now();
@@ -416,9 +482,19 @@ async fn real_main() -> Result<()> {
             diffusion_model,
             diffusion_offload,
             no_prefix_cache,
+            api_key,
+            speculative_method,
+            speculative_model,
+            num_speculative_tokens,
+            download,
         } => {
             let dev = parse_device(&device)?;
             let kv_dt = parse_kv_dtype(&kv_dtype)?;
+            let spec = parse_speculative(
+                &speculative_method,
+                speculative_model,
+                num_speculative_tokens,
+            )?;
             let mut engine = if let Some(m) = model {
                 let eng_cfg = EngineConfig {
                     model: m,
@@ -430,6 +506,8 @@ async fn real_main() -> Result<()> {
                     max_kv_blocks: None,
                     enable_prefix_cache: !no_prefix_cache,
                     parallel: build_parallel(dev, tp, pp, devices.as_deref())?,
+                    speculative: spec,
+                    auto_download: download,
                 };
                 let mut e = InferenceEngine::load(eng_cfg)?;
                 if let Some(d_spec) = diffusion_model {
@@ -463,7 +541,7 @@ async fn real_main() -> Result<()> {
             let addr: SocketAddr = format!("{host}:{port}")
                 .parse()
                 .map_err(|e| RinferError::InvalidArgument(format!("bad addr: {e}")))?;
-            serve_http(engine.handle.clone(), addr).await
+            serve_http_with_auth(engine.handle.clone(), addr, api_key).await
         }
         Command::Bench {
             model,
@@ -475,15 +553,24 @@ async fn real_main() -> Result<()> {
             tp,
             pp,
             devices,
+            speculative_method,
+            speculative_model,
+            num_speculative_tokens,
         } => {
             let dev = parse_device(&device)?;
             let kv_dt = parse_kv_dtype(&kv_dtype)?;
+            let spec = parse_speculative(
+                &speculative_method,
+                speculative_model,
+                num_speculative_tokens,
+            )?;
             let eng_cfg = EngineConfig {
                 model: model.clone(),
                 device: dev,
                 kv_dtype: kv_dt,
                 enable_prefix_cache: false,
                 parallel: build_parallel(dev, tp, pp, devices.as_deref())?,
+                speculative: spec,
                 ..Default::default()
             };
             let engine = InferenceEngine::load(eng_cfg)?;
@@ -729,7 +816,7 @@ fn cmd_models() -> Result<()> {
 }
 
 fn cmd_inspect(model: &str) -> Result<()> {
-    let resolved = resolve_model_path(model)?;
+    let resolved = resolve_model_path_with_download(model, false)?;
     let source = WeightSource::open(&resolved).ok();
     let cfg = match &resolved {
         ResolvedModel::SafetensorsDir(dir) => ModelConfig::from_hf_dir(dir, source.as_ref())?,

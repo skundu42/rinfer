@@ -1,7 +1,8 @@
 pub mod openai;
 
-use axum::extract::State;
+use axum::extract::{Path as AxumPath, Request, State};
 use axum::http::StatusCode;
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -9,11 +10,16 @@ use axum::{Json, Router};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use futures::stream;
 use openai::*;
-use rinfer_engine::{ChatMessage, EngineHandle, GenerateRequest, PromptInput, SamplingParams};
+use parking_lot::RwLock;
+use rinfer_engine::{
+    ChatMessage, EngineHandle, GenerateRequest, PromptInput, SamplingParams, TokenLogprob,
+};
 use rinfer_models::{classify_model, ArchitectureFamily, ImageGenRequest, ModelConfig};
 use rinfer_vision::decode_image_source;
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
@@ -22,6 +28,8 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub struct AppState {
     pub engine: EngineHandle,
+    pub api_key: Option<String>,
+    pub batches: Arc<RwLock<HashMap<String, BatchJob>>>,
 }
 
 fn unix_ts() -> u64 {
@@ -41,8 +49,32 @@ fn err_resp(status: StatusCode, msg: impl Into<String>) -> Response {
         .into_response()
 }
 
+async fn auth_middleware(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    if let Some(expected) = &st.api_key {
+        if req.uri().path() != "/health" {
+            let hdr = req
+                .headers()
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.strip_prefix("Bearer "));
+            if hdr != Some(expected.as_str()) {
+                return err_resp(StatusCode::UNAUTHORIZED, "invalid or missing API key");
+            }
+        }
+    }
+    next.run(req).await
+}
+
 pub fn build_router(engine: EngineHandle) -> Router {
-    let state = AppState { engine };
+    build_router_with_auth(engine, None)
+}
+
+pub fn build_router_with_auth(engine: EngineHandle, api_key: Option<String>) -> Router {
+    let state = AppState {
+        engine,
+        api_key,
+        batches: Arc::new(RwLock::new(HashMap::new())),
+    };
     Router::new()
         .route("/health", get(health))
         .route("/metrics", get(metrics))
@@ -50,13 +82,31 @@ pub fn build_router(engine: EngineHandle) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
         .route("/v1/images/generations", post(image_generations))
+        .route("/v1/responses", post(responses_api))
+        .route("/v1/batches", post(create_batch))
+        .route("/v1/batches/{id}", get(get_batch))
+        .route("/v1/batches/{id}/cancel", post(cancel_batch))
+        .route("/tokenize", post(tokenize_endpoint))
+        .route("/detokenize", post(detokenize_endpoint))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
 
 pub async fn serve_http(engine: EngineHandle, addr: SocketAddr) -> rinfer_core::Result<()> {
-    let app = build_router(engine);
+    serve_http_with_auth(engine, addr, None).await
+}
+
+pub async fn serve_http_with_auth(
+    engine: EngineHandle,
+    addr: SocketAddr,
+    api_key: Option<String>,
+) -> rinfer_core::Result<()> {
+    let app = build_router_with_auth(engine, api_key);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("rinfer OpenAI server listening on http://{addr}");
     axum::serve(listener, app).await?;
@@ -158,7 +208,10 @@ async fn chat_completions(
     }
 
     let cfg = st.engine.model_config.as_ref();
-    let sampling = SamplingParams {
+    let guided_json = extract_guided_json(req.guided_json, req.response_format);
+    let n_choices = req.n.unwrap_or(1).max(1);
+    let want_logprobs = req.logprobs.unwrap_or(false) || req.top_logprobs.unwrap_or(0) > 0;
+    let base_sampling = SamplingParams {
         temperature: req
             .temperature
             .unwrap_or_else(|| cfg.map_or(0.7, |c| c.default_temperature)),
@@ -177,18 +230,15 @@ async fn chat_completions(
         stop_token_ids: Vec::new(),
         seed: req.seed,
         n: 1,
-    };
-
-    let mut rx = match st.engine.submit(GenerateRequest {
-        prompt: PromptInput::Chat {
-            messages: chat_msgs,
-            enable_thinking: req.enable_thinking,
-        },
-        images,
-        sampling,
-    }) {
-        Ok(r) => r,
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        logit_bias: req.logit_bias.unwrap_or_default(),
+        logprobs: want_logprobs,
+        top_logprobs: req.top_logprobs.unwrap_or(0),
+        guided_json,
+        guided_regex: req.guided_regex,
+        guided_choice: req.guided_choice,
+        priority: req.priority.unwrap_or(0),
+        lora_name: None,
+        beam_width: req.beam_width.unwrap_or(1),
     };
 
     let req_id = format!("chatcmpl-{}", Uuid::new_v4());
@@ -196,30 +246,57 @@ async fn chat_completions(
     let model = req.model.unwrap_or_else(|| st.engine.model_name.clone());
 
     if !req.stream {
-        let mut full = String::new();
-        let mut finish_reason = None;
-        let mut prompt_tokens = 0;
-        let mut completion_tokens = 0;
-        while let Some(delta) = rx.recv().await {
-            full.push_str(&delta.text);
-            prompt_tokens = delta.prompt_tokens;
-            completion_tokens = delta.completion_tokens;
-            if delta.finish_reason.is_some() {
-                finish_reason = delta.finish_reason;
-                break;
+        let mut rxs = Vec::with_capacity(n_choices);
+        for c_idx in 0..n_choices {
+            let mut sp = base_sampling.clone();
+            if n_choices > 1 {
+                sp.seed = Some(base_sampling.seed.unwrap_or(42).wrapping_add(c_idx as u64));
+            }
+            match st.engine.submit(GenerateRequest {
+                prompt: PromptInput::ChatWithTools {
+                    messages: chat_msgs.clone(),
+                    enable_thinking: req.enable_thinking,
+                    tools: req.tools.clone(),
+                },
+                images: images.clone(),
+                sampling: sp,
+            }) {
+                Ok(r) => rxs.push(r),
+                Err(rinfer_core::RinferError::InvalidArgument(m)) => {
+                    return err_resp(StatusCode::BAD_REQUEST, m)
+                }
+                Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
             }
         }
-        let (reasoning_content, content, tool_calls) = parse_reasoning_and_tools(&full);
-        if tool_calls.is_some() && finish_reason.as_deref() == Some("stop") {
-            finish_reason = Some("tool_calls".into());
-        }
-        return Json(ChatCompletionResponse {
-            id: req_id,
-            object: "chat.completion",
-            created,
-            model,
-            choices: vec![ChatChoice {
-                index: 0,
+
+        let mut choices = Vec::with_capacity(n_choices);
+        let mut prompt_tokens = 0usize;
+        let mut total_comp = 0usize;
+        for (c_idx, mut rx) in rxs.into_iter().enumerate() {
+            let mut full = String::new();
+            let mut finish_reason = None;
+            let mut c_toks = 0usize;
+            let mut lp_items = Vec::new();
+            while let Some(delta) = rx.recv().await {
+                full.push_str(&delta.text);
+                prompt_tokens = delta.prompt_tokens;
+                c_toks = delta.completion_tokens;
+                if let Some(lp) = delta.logprob {
+                    lp_items.push(to_content_logprob(lp));
+                }
+                if delta.finish_reason.is_some() {
+                    finish_reason = delta.finish_reason;
+                    break;
+                }
+            }
+            total_comp += c_toks;
+            let (reasoning_content, content, raw_tc) = parse_reasoning_and_tools(&full);
+            let tool_calls = apply_tool_choice(raw_tc, req.tool_choice.as_ref());
+            if tool_calls.is_some() && finish_reason.as_deref() == Some("stop") {
+                finish_reason = Some("tool_calls".into());
+            }
+            choices.push(ChatChoice {
+                index: c_idx,
                 message: ChatResponseMessage {
                     role: "assistant",
                     content,
@@ -227,15 +304,43 @@ async fn chat_completions(
                     tool_calls,
                 },
                 finish_reason,
-            }],
+                logprobs: if want_logprobs {
+                    Some(ChoiceLogprobs { content: lp_items })
+                } else {
+                    None
+                },
+            });
+        }
+        return Json(ChatCompletionResponse {
+            id: req_id,
+            object: "chat.completion",
+            created,
+            model,
+            choices,
             usage: Usage {
                 prompt_tokens,
-                completion_tokens,
-                total_tokens: prompt_tokens + completion_tokens,
+                completion_tokens: total_comp,
+                total_tokens: prompt_tokens + total_comp,
             },
         })
         .into_response();
     }
+
+    let rx = match st.engine.submit(GenerateRequest {
+        prompt: PromptInput::ChatWithTools {
+            messages: chat_msgs,
+            enable_thinking: req.enable_thinking,
+            tools: req.tools,
+        },
+        images,
+        sampling: base_sampling,
+    }) {
+        Ok(r) => r,
+        Err(rinfer_core::RinferError::InvalidArgument(m)) => {
+            return err_resp(StatusCode::BAD_REQUEST, m)
+        }
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
 
     let include_usage = req.stream_options.map_or(false, |o| o.include_usage);
     let init_chunk = ChatCompletionChunk {
@@ -252,6 +357,7 @@ async fn chat_completions(
                 tool_calls: None,
             },
             finish_reason: None,
+            logprobs: None,
         }],
         usage: None,
     };
@@ -267,8 +373,9 @@ async fn chat_completions(
             model,
             created,
             include_usage,
+            want_logprobs,
         ),
-        |(mut rx, mut init, mut parser, mut tool_seq, mut done, id, model, created, inc_usage)| async move {
+        |(mut rx, mut init, mut parser, mut tool_seq, mut done, id, model, created, inc_usage, want_lp)| async move {
             if done {
                 return None;
             }
@@ -276,12 +383,19 @@ async fn chat_completions(
                 let data = serde_json::to_string(&ic).unwrap();
                 return Some((
                     Ok::<Event, Infallible>(Event::default().data(data)),
-                    (rx, None, parser, tool_seq, false, id, model, created, inc_usage),
+                    (rx, None, parser, tool_seq, false, id, model, created, inc_usage, want_lp),
                 ));
             }
             match rx.recv().await {
                 Some(delta) => {
                     let is_last = delta.finish_reason.is_some();
+                    let step_lp = if want_lp {
+                        delta.logprob.map(|lp| ChoiceLogprobs {
+                            content: vec![to_content_logprob(lp)],
+                        })
+                    } else {
+                        None
+                    };
                     let mut parsed = parser.push(&delta.text);
                     if is_last {
                         let tail = parser.finish();
@@ -339,6 +453,7 @@ async fn chat_completions(
                                 tool_calls: tc_deltas,
                             },
                             finish_reason: fin,
+                            logprobs: step_lp,
                         }],
                         usage: if is_last && inc_usage {
                             Some(Usage {
@@ -353,14 +468,14 @@ async fn chat_completions(
                     let json = serde_json::to_string(&chunk).unwrap();
                     Some((
                         Ok(Event::default().data(json)),
-                        (rx, None, parser, tool_seq, false, id, model, created, inc_usage),
+                        (rx, None, parser, tool_seq, false, id, model, created, inc_usage, want_lp),
                     ))
                 }
                 None => {
                     done = true;
                     Some((
                         Ok(Event::default().data("[DONE]")),
-                        (rx, None, parser, tool_seq, done, id, model, created, inc_usage),
+                        (rx, None, parser, tool_seq, done, id, model, created, inc_usage, want_lp),
                     ))
                 }
             }
@@ -372,12 +487,53 @@ async fn chat_completions(
         .into_response()
 }
 
+fn to_content_logprob(lp: TokenLogprob) -> ContentLogprob {
+    ContentLogprob {
+        token: lp.token,
+        logprob: lp.logprob,
+        top_logprobs: lp
+            .top_logprobs
+            .into_iter()
+            .map(|(_, tok, v)| TopLogprobItem {
+                token: tok,
+                logprob: v,
+            })
+            .collect(),
+    }
+}
+
+fn extract_guided_json(
+    explicit: Option<serde_json::Value>,
+    response_format: Option<serde_json::Value>,
+) -> Option<serde_json::Value> {
+    if explicit.is_some() {
+        return explicit;
+    }
+    let rf = response_format?;
+    let ty = rf.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match ty {
+        "json_object" => Some(serde_json::json!({ "type": "object" })),
+        "json_schema" => {
+            let schema = rf
+                .get("json_schema")
+                .and_then(|js| js.get("schema"))
+                .cloned()
+                .or_else(|| rf.get("schema").cloned())
+                .unwrap_or_else(|| serde_json::json!({ "type": "object" }));
+            Some(schema)
+        }
+        _ => None,
+    }
+}
+
 async fn completions(
     State(st): State<AppState>,
     Json(req): Json<CompletionRequest>,
 ) -> Response {
     let cfg = st.engine.model_config.as_ref();
-    let sampling = SamplingParams {
+    let n_choices = req.n.unwrap_or(1).max(1);
+    let want_logprobs = req.logprobs.unwrap_or(false) || req.top_logprobs.unwrap_or(0) > 0;
+    let base_sampling = SamplingParams {
         temperature: req
             .temperature
             .unwrap_or_else(|| cfg.map_or(0.7, |c| c.default_temperature)),
@@ -396,15 +552,15 @@ async fn completions(
         stop_token_ids: Vec::new(),
         seed: req.seed,
         n: 1,
-    };
-
-    let mut rx = match st.engine.submit(GenerateRequest {
-        prompt: PromptInput::RawText(req.prompt),
-        images: Vec::new(),
-        sampling,
-    }) {
-        Ok(r) => r,
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        logit_bias: req.logit_bias.unwrap_or_default(),
+        logprobs: want_logprobs,
+        top_logprobs: req.top_logprobs.unwrap_or(0),
+        guided_json: req.guided_json,
+        guided_regex: req.guided_regex,
+        guided_choice: req.guided_choice,
+        priority: req.priority.unwrap_or(0),
+        lora_name: None,
+        beam_width: req.beam_width.unwrap_or(1),
     };
 
     let req_id = format!("cmpl-{}", Uuid::new_v4());
@@ -412,48 +568,100 @@ async fn completions(
     let model = req.model.unwrap_or_else(|| st.engine.model_name.clone());
 
     if !req.stream {
-        let mut full = String::new();
-        let mut finish_reason = None;
-        let mut prompt_tokens = 0;
-        let mut completion_tokens = 0;
-        while let Some(delta) = rx.recv().await {
-            full.push_str(&delta.text);
-            prompt_tokens = delta.prompt_tokens;
-            completion_tokens = delta.completion_tokens;
-            if delta.finish_reason.is_some() {
-                finish_reason = delta.finish_reason;
-                break;
+        let mut rxs = Vec::with_capacity(n_choices);
+        for c_idx in 0..n_choices {
+            let mut sp = base_sampling.clone();
+            if n_choices > 1 {
+                sp.seed = Some(base_sampling.seed.unwrap_or(42).wrapping_add(c_idx as u64));
             }
+            match st.engine.submit(GenerateRequest {
+                prompt: PromptInput::RawText(req.prompt.clone()),
+                images: Vec::new(),
+                sampling: sp,
+            }) {
+                Ok(r) => rxs.push(r),
+                Err(rinfer_core::RinferError::InvalidArgument(m)) => {
+                    return err_resp(StatusCode::BAD_REQUEST, m)
+                }
+                Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            }
+        }
+        let mut choices = Vec::with_capacity(n_choices);
+        let mut prompt_tokens = 0usize;
+        let mut total_comp = 0usize;
+        for (c_idx, mut rx) in rxs.into_iter().enumerate() {
+            let mut full = String::new();
+            let mut finish_reason = None;
+            let mut c_toks = 0usize;
+            let mut lp_items = Vec::new();
+            while let Some(delta) = rx.recv().await {
+                full.push_str(&delta.text);
+                prompt_tokens = delta.prompt_tokens;
+                c_toks = delta.completion_tokens;
+                if let Some(lp) = delta.logprob {
+                    lp_items.push(to_content_logprob(lp));
+                }
+                if delta.finish_reason.is_some() {
+                    finish_reason = delta.finish_reason;
+                    break;
+                }
+            }
+            total_comp += c_toks;
+            choices.push(CompletionChoice {
+                index: c_idx,
+                text: full,
+                finish_reason,
+                logprobs: if want_logprobs {
+                    Some(ChoiceLogprobs { content: lp_items })
+                } else {
+                    None
+                },
+            });
         }
         return Json(CompletionResponse {
             id: req_id,
             object: "text_completion",
             created,
             model,
-            choices: vec![CompletionChoice {
-                index: 0,
-                text: full,
-                finish_reason,
-            }],
+            choices,
             usage: Usage {
                 prompt_tokens,
-                completion_tokens,
-                total_tokens: prompt_tokens + completion_tokens,
+                completion_tokens: total_comp,
+                total_tokens: prompt_tokens + total_comp,
             },
         })
         .into_response();
     }
 
+    let rx = match st.engine.submit(GenerateRequest {
+        prompt: PromptInput::RawText(req.prompt),
+        images: Vec::new(),
+        sampling: base_sampling,
+    }) {
+        Ok(r) => r,
+        Err(rinfer_core::RinferError::InvalidArgument(m)) => {
+            return err_resp(StatusCode::BAD_REQUEST, m)
+        }
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
     let inc_usage = req.stream_options.map_or(false, |o| o.include_usage);
     let s = stream::unfold(
-        (rx, false, req_id, model, created, inc_usage),
-        |(mut rx, mut done, id, model, created, inc_usage)| async move {
+        (rx, false, req_id, model, created, inc_usage, want_logprobs),
+        |(mut rx, mut done, id, model, created, inc_usage, want_lp)| async move {
             if done {
                 return None;
             }
             match rx.recv().await {
                 Some(delta) => {
                     let is_last = delta.finish_reason.is_some();
+                    let step_lp = if want_lp {
+                        delta.logprob.map(|lp| ChoiceLogprobs {
+                            content: vec![to_content_logprob(lp)],
+                        })
+                    } else {
+                        None
+                    };
                     let chunk = CompletionChunk {
                         id: id.clone(),
                         object: "text_completion",
@@ -463,6 +671,7 @@ async fn completions(
                             index: 0,
                             text: delta.text,
                             finish_reason: delta.finish_reason,
+                            logprobs: step_lp,
                         }],
                         usage: if is_last && inc_usage {
                             Some(Usage {
@@ -477,14 +686,14 @@ async fn completions(
                     let json = serde_json::to_string(&chunk).unwrap();
                     Some((
                         Ok::<Event, Infallible>(Event::default().data(json)),
-                        (rx, false, id, model, created, inc_usage),
+                        (rx, false, id, model, created, inc_usage, want_lp),
                     ))
                 }
                 None => {
                     done = true;
                     Some((
                         Ok(Event::default().data("[DONE]")),
-                        (rx, done, id, model, created, inc_usage),
+                        (rx, done, id, model, created, inc_usage, want_lp),
                     ))
                 }
             }
@@ -539,5 +748,350 @@ async fn image_generations(
         }
         Ok(Err(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn tokenize_endpoint(
+    State(st): State<AppState>,
+    Json(req): Json<TokenizeRequest>,
+) -> Response {
+    let Some(tok) = st.engine.tokenizer.as_ref() else {
+        return err_resp(StatusCode::NOT_IMPLEMENTED, "text tokenizer not loaded");
+    };
+    match tok.encode(&req.prompt, req.add_special_tokens) {
+        Ok(tokens) => {
+            let max_model_len = st
+                .engine
+                .model_config
+                .as_ref()
+                .map(|c| c.max_position_embeddings)
+                .unwrap_or(0);
+            Json(TokenizeResponse {
+                count: tokens.len(),
+                max_model_len,
+                tokens,
+            })
+            .into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn detokenize_endpoint(
+    State(st): State<AppState>,
+    Json(req): Json<DetokenizeRequest>,
+) -> Response {
+    let Some(tok) = st.engine.tokenizer.as_ref() else {
+        return err_resp(StatusCode::NOT_IMPLEMENTED, "text tokenizer not loaded");
+    };
+    match tok.decode(&req.tokens, false) {
+        Ok(prompt) => Json(DetokenizeResponse { prompt }).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn responses_api(
+    State(st): State<AppState>,
+    Json(req): Json<ResponsesRequest>,
+) -> Response {
+    let mut messages = Vec::new();
+    if let Some(inst) = req.instructions {
+        messages.push(ChatMessage {
+            role: "system".into(),
+            content: inst,
+        });
+    }
+    let placeholder = image_placeholder_for_model(st.engine.model_config.as_ref());
+    let mut images = Vec::new();
+    match req.input {
+        serde_json::Value::String(s) => messages.push(ChatMessage {
+            role: "user".into(),
+            content: s,
+        }),
+        serde_json::Value::Array(items) => {
+            for it in items {
+                let role = it
+                    .get("role")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("user")
+                    .to_string();
+                let mut text = String::new();
+                if let Some(s) = it.get("content").and_then(|v| v.as_str()) {
+                    text.push_str(s);
+                } else if let Some(parts) = it.get("content").and_then(|v| v.as_array()) {
+                    for p in parts {
+                        let ty = p.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        if matches!(ty, "input_text" | "text") {
+                            if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                                text.push_str(t);
+                            }
+                        } else if matches!(ty, "input_image" | "image_url") {
+                            let url = p
+                                .get("image_url")
+                                .and_then(|u| u.as_str().or_else(|| u.get("url").and_then(|s| s.as_str())));
+                            if let Some(u) = url {
+                                match decode_image_source(u) {
+                                    Ok(b) => {
+                                        images.push(b);
+                                        text.push_str(placeholder);
+                                    }
+                                    Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+                                }
+                            }
+                        }
+                    }
+                }
+                messages.push(ChatMessage { role, content: text });
+            }
+        }
+        other => messages.push(ChatMessage {
+            role: "user".into(),
+            content: other.to_string(),
+        }),
+    }
+
+    let guided_json = req.text.and_then(|t| extract_guided_json(None, t.get("format").cloned()));
+    let cfg = st.engine.model_config.as_ref();
+    let sampling = SamplingParams {
+        temperature: req
+            .temperature
+            .unwrap_or_else(|| cfg.map_or(0.7, |c| c.default_temperature)),
+        top_p: req
+            .top_p
+            .unwrap_or_else(|| cfg.map_or(0.95, |c| c.default_top_p)),
+        top_k: cfg.map_or(20, |c| c.default_top_k),
+        max_tokens: req.max_output_tokens.unwrap_or(512),
+        seed: req.seed,
+        guided_json,
+        ..Default::default()
+    };
+
+    let mut rx = match st.engine.submit(GenerateRequest {
+        prompt: PromptInput::ChatWithTools {
+            messages,
+            enable_thinking: None,
+            tools: req.tools,
+        },
+        images,
+        sampling,
+    }) {
+        Ok(r) => r,
+        Err(rinfer_core::RinferError::InvalidArgument(m)) => {
+            return err_resp(StatusCode::BAD_REQUEST, m)
+        }
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    let resp_id = format!("resp_{}", Uuid::new_v4());
+    let msg_id = format!("msg_{}", Uuid::new_v4());
+    let model = req.model.unwrap_or_else(|| st.engine.model_name.clone());
+    let created = unix_ts();
+
+    if !req.stream {
+        let mut full = String::new();
+        let mut p_toks = 0;
+        let mut c_toks = 0;
+        while let Some(d) = rx.recv().await {
+            full.push_str(&d.text);
+            p_toks = d.prompt_tokens;
+            c_toks = d.completion_tokens;
+            if d.finish_reason.is_some() {
+                break;
+            }
+        }
+        return Json(serde_json::json!({
+            "id": resp_id,
+            "object": "response",
+            "created_at": created,
+            "status": "completed",
+            "model": model,
+            "output": [{
+                "id": msg_id,
+                "type": "message",
+                "role": "assistant",
+                "content": [{
+                    "type": "output_text",
+                    "text": full,
+                }]
+            }],
+            "output_text": full,
+            "usage": {
+                "input_tokens": p_toks,
+                "output_tokens": c_toks,
+                "total_tokens": p_toks + c_toks,
+            }
+        }))
+        .into_response();
+    }
+
+    let s = stream::unfold(
+        (rx, false, resp_id, model, created, String::new()),
+        |(mut rx, mut done, rid, model, created, mut acc)| async move {
+            if done {
+                return None;
+            }
+            match rx.recv().await {
+                Some(d) => {
+                    acc.push_str(&d.text);
+                    let is_last = d.finish_reason.is_some();
+                    let ev = if is_last {
+                        serde_json::json!({
+                            "type": "response.completed",
+                            "response": {
+                                "id": rid,
+                                "object": "response",
+                                "created_at": created,
+                                "status": "completed",
+                                "model": model,
+                                "output_text": acc,
+                                "usage": {
+                                    "input_tokens": d.prompt_tokens,
+                                    "output_tokens": d.completion_tokens,
+                                    "total_tokens": d.prompt_tokens + d.completion_tokens,
+                                }
+                            }
+                        })
+                    } else {
+                        serde_json::json!({
+                            "type": "response.output_text.delta",
+                            "delta": d.text
+                        })
+                    };
+                    Some((
+                        Ok::<Event, Infallible>(Event::default().data(ev.to_string())),
+                        (rx, false, rid, model, created, acc),
+                    ))
+                }
+                None => {
+                    done = true;
+                    Some((
+                        Ok(Event::default().data("[DONE]")),
+                        (rx, done, rid, model, created, acc),
+                    ))
+                }
+            }
+        },
+    );
+    Sse::new(s).keep_alive(KeepAlive::default()).into_response()
+}
+
+async fn create_batch(
+    State(st): State<AppState>,
+    Json(req): Json<CreateBatchRequest>,
+) -> Response {
+    let batch_id = format!("batch_{}", Uuid::new_v4());
+    let total = req.requests.len();
+    let job = BatchJob {
+        id: batch_id.clone(),
+        object: "batch",
+        endpoint: req.endpoint.clone(),
+        status: "in_progress".into(),
+        created_at: unix_ts(),
+        request_counts: BatchRequestCounts {
+            total,
+            completed: 0,
+            failed: 0,
+        },
+        results: Vec::new(),
+    };
+    st.batches.write().insert(batch_id.clone(), job.clone());
+
+    let engine = st.engine.clone();
+    let batches = Arc::clone(&st.batches);
+    let bid = batch_id.clone();
+    tokio::spawn(async move {
+        let mut results = Vec::with_capacity(total);
+        let mut completed = 0usize;
+        let mut failed = 0usize;
+        for (idx, item) in req.requests.into_iter().enumerate() {
+            if batches
+                .read()
+                .get(&bid)
+                .map(|b| b.status == "cancelled")
+                .unwrap_or(false)
+            {
+                break;
+            }
+            let prompt_txt = item
+                .get("prompt")
+                .and_then(|p| p.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    item.get("messages")
+                        .and_then(|m| m.as_array())
+                        .and_then(|a| a.last())
+                        .and_then(|m| m.get("content"))
+                        .and_then(|c| c.as_str())
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or_default();
+            let max_tokens = item
+                .get("max_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(64) as usize;
+            let temperature = item
+                .get("temperature")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as f32;
+            let sp = SamplingParams {
+                temperature,
+                max_tokens,
+                ..Default::default()
+            };
+            match engine.submit(GenerateRequest {
+                prompt: PromptInput::RawText(prompt_txt),
+                images: Vec::new(),
+                sampling: sp,
+            }) {
+                Ok(mut rx) => {
+                    let mut text = String::new();
+                    while let Some(d) = rx.recv().await {
+                        text.push_str(&d.text);
+                        if d.finish_reason.is_some() {
+                            break;
+                        }
+                    }
+                    completed += 1;
+                    results.push(serde_json::json!({
+                        "custom_id": item.get("custom_id").cloned().unwrap_or_else(|| serde_json::json!(format!("req-{idx}"))),
+                        "response": { "status_code": 200, "body": { "text": text } }
+                    }));
+                }
+                Err(e) => {
+                    failed += 1;
+                    results.push(serde_json::json!({
+                        "custom_id": item.get("custom_id").cloned().unwrap_or_else(|| serde_json::json!(format!("req-{idx}"))),
+                        "error": e.to_string()
+                    }));
+                }
+            }
+        }
+        if let Some(b) = batches.write().get_mut(&bid) {
+            if b.status != "cancelled" {
+                b.status = "completed".into();
+            }
+            b.request_counts.completed = completed;
+            b.request_counts.failed = failed;
+            b.results = results;
+        }
+    });
+
+    Json(job).into_response()
+}
+
+async fn get_batch(State(st): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
+    match st.batches.read().get(&id).cloned() {
+        Some(job) => Json(job).into_response(),
+        None => err_resp(StatusCode::NOT_FOUND, format!("unknown batch {id}")),
+    }
+}
+
+async fn cancel_batch(State(st): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
+    match st.batches.write().get_mut(&id) {
+        Some(job) => {
+            job.status = "cancelled".into();
+            Json(job.clone()).into_response()
+        }
+        None => err_resp(StatusCode::NOT_FOUND, format!("unknown batch {id}")),
     }
 }

@@ -1457,6 +1457,7 @@ dependencies = [
  "base64 0.22.1",
  "futures",
  "image",
+ "parking_lot",
  "rinfer-core",
  "rinfer-cpu",
  "rinfer-diffusion",
