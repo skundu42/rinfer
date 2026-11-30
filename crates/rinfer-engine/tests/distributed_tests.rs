@@ -1,0 +1,324 @@
+use rinfer_core::{
+    ComputeBackend, DType, RopeScaling, RopeStyle, SingleDeviceComm,
+};
+use rinfer_cpu::CpuBackend;
+use rinfer_engine::distributed::{build_2d_comms, ModelExecutor, MultiDeviceExecutor, SingleDeviceExecutor};
+use rinfer_engine::scheduler::{ActiveSequence, ContinuousScheduler};
+use rinfer_engine::{SamplerState, SamplingParams, StopStringMatcher};
+use rinfer_kv::KvBlockPool;
+use rinfer_models::{DecoderTransformer, ForwardBatch, HiddenAct, LayerKind, ModelConfig};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+fn base_cfg() -> ModelConfig {
+    ModelConfig {
+        model_type: "qwen3".into(),
+        architectures: vec!["Qwen3ForCausalLM".into()],
+        vocab_size: 64,
+        hidden_size: 32,
+        intermediate_size: 64,
+        num_hidden_layers: 4,
+        num_attention_heads: 4,
+        num_key_value_heads: 2,
+        head_dim: 16,
+        rms_norm_eps: 1e-6,
+        use_qk_norm: true,
+        hidden_act: HiddenAct::Silu,
+        max_position_embeddings: 256,
+        rope_theta: 1_000_000.0,
+        rope_style: RopeStyle::NeoX,
+        rope_scaling: RopeScaling::None,
+        compute_dtype: DType::F32,
+        ..Default::default()
+    }
+}
+
+fn build_multi_exec(
+    cfg: &ModelConfig,
+    tp: usize,
+    pp: usize,
+    num_blocks: usize,
+    block_size: usize,
+    seed: u64,
+) -> MultiDeviceExecutor {
+    let world = tp * pp;
+    let backends: Vec<Arc<dyn ComputeBackend>> =
+        (0..world).map(|_| Arc::new(CpuBackend::new()) as _).collect();
+    let (tp_comms, pp_comms) = build_2d_comms(&backends, tp, pp).unwrap();
+    let mut workers = Vec::with_capacity(world);
+    for pp_r in 0..pp {
+        for tp_r in 0..tp {
+            let idx = pp_r * tp + tp_r;
+            let b = Arc::clone(&backends[idx]);
+            let m = DecoderTransformer::from_synthetic(
+                cfg.clone(),
+                Arc::clone(&b),
+                Arc::clone(&tp_comms[pp_r][tp_r]),
+                Arc::clone(&pp_comms[tp_r][pp_r]),
+                seed,
+            )
+            .unwrap();
+            let specs = m.kv_layer_specs();
+            let kv = KvBlockPool::allocate_per_layer(&*b, &specs, num_blocks, block_size, cfg.compute_dtype)
+                .unwrap();
+            workers.push((m, b, kv));
+        }
+    }
+    MultiDeviceExecutor::from_models(workers).unwrap()
+}
+
+fn build_single_exec(
+    cfg: &ModelConfig,
+    num_blocks: usize,
+    block_size: usize,
+    seed: u64,
+) -> SingleDeviceExecutor {
+    let b: Arc<dyn ComputeBackend> = Arc::new(CpuBackend::new());
+    let comm = Arc::new(SingleDeviceComm);
+    let m = DecoderTransformer::from_synthetic(
+        cfg.clone(),
+        Arc::clone(&b),
+        Arc::clone(&comm) as _,
+        comm,
+        seed,
+    )
+    .unwrap();
+    let specs = m.kv_layer_specs();
+    let kv = KvBlockPool::allocate_per_layer(&*b, &specs, num_blocks, block_size, cfg.compute_dtype)
+        .unwrap();
+    SingleDeviceExecutor::from_parts(m, b, kv)
+}
+
+#[test]
+fn test_pp_microbatching_multi_seq_exact_parity() {
+    let cfg = base_cfg();
+    let mut ref_exec = build_single_exec(&cfg, 8, 16, 123);
+
+    // 4 sequences in one batch: 2 prefill sequences + 2 decode sequences
+    // Wait: decode sequences need prior context written in blocks 2 and 3.
+    let warmup = ForwardBatch {
+        total_tokens: 4,
+        input_ids: vec![1, 2, 3, 4],
+        positions: vec![0, 1, 0, 1],
+        slot_mapping: vec![32, 33, 48, 49], // blk 2 slots 0..1, blk 3 slots 0..1
+        num_prefill_tokens: 4,
+        prefill_seq_ids: vec![10, 11],
+        prefill_query_start_loc: vec![0, 2, 4],
+        prefill_seq_lens: vec![2, 2],
+        prefill_block_tables: vec![2, 3],
+        prefill_max_blocks: 1,
+        last_token_indices: vec![1, 3],
+        ..Default::default()
+    };
+
+    let mixed_batch = ForwardBatch {
+        total_tokens: 8,
+        // 2 prefills (len 3 and len 3) on blks 0, 1 + 2 decodes on blks 2, 3
+        input_ids: vec![11, 12, 13, 21, 22, 23, 31, 41],
+        positions: vec![0, 1, 2, 0, 1, 2, 2, 2],
+        slot_mapping: vec![0, 1, 2, 16, 17, 18, 34, 50],
+        num_prefill_tokens: 6,
+        prefill_seq_ids: vec![20, 21],
+        prefill_query_start_loc: vec![0, 3, 6],
+        prefill_seq_lens: vec![3, 3],
+        prefill_block_tables: vec![0, 1],
+        prefill_max_blocks: 1,
+        num_decode_seqs: 2,
+        decode_seq_ids: vec![10, 11],
+        decode_context_lens: vec![3, 3],
+        decode_block_tables: vec![2, 3],
+        decode_max_blocks: 1,
+        last_token_indices: vec![2, 5, 6, 7],
+        ..Default::default()
+    };
+
+    let _ = ref_exec.forward_batch(&warmup).unwrap();
+    let ref_logits = ref_exec.forward_batch(&mixed_batch).unwrap();
+    let ref_greedy = ref_exec.forward_batch_greedy(&ForwardBatch {
+        total_tokens: 2,
+        input_ids: vec![7, 8],
+        positions: vec![3, 3],
+        slot_mapping: vec![35, 51],
+        num_decode_seqs: 2,
+        decode_seq_ids: vec![10, 11],
+        decode_context_lens: vec![4, 4],
+        decode_block_tables: vec![2, 3],
+        decode_max_blocks: 1,
+        last_token_indices: vec![0, 1],
+        ..Default::default()
+    })
+    .unwrap();
+
+    for (tp, pp) in [(1usize, 2usize), (2, 2)] {
+        let mut exec = build_multi_exec(&cfg, tp, pp, 8, 16, 123);
+        let _ = exec.forward_batch(&warmup).unwrap();
+        let got_logits = exec.forward_batch(&mixed_batch).unwrap();
+        let max_d = ref_logits
+            .iter()
+            .zip(&got_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_d < 5e-3,
+            "PP micro-batch parity tp={tp} pp={pp} failed: max_d={max_d}"
+        );
+
+        let got_greedy = exec
+            .forward_batch_greedy(&ForwardBatch {
+                total_tokens: 2,
+                input_ids: vec![7, 8],
+                positions: vec![3, 3],
+                slot_mapping: vec![35, 51],
+                num_decode_seqs: 2,
+                decode_seq_ids: vec![10, 11],
+                decode_context_lens: vec![4, 4],
+                decode_block_tables: vec![2, 3],
+                decode_max_blocks: 1,
+                last_token_indices: vec![0, 1],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(ref_greedy, got_greedy, "PP greedy mismatch tp={tp} pp={pp}");
+    }
+}
+
+#[test]
+fn test_distributed_kv_swap_and_hybrid_state_cleanup() {
+    let mut cfg = base_cfg();
+    cfg.model_type = "qwen3_5_text".into();
+    cfg.layer_types = vec![
+        LayerKind::GatedDeltaNet,
+        LayerKind::FullAttention,
+        LayerKind::GatedDeltaNet,
+        LayerKind::FullAttention,
+    ];
+    cfg.linear_num_key_heads = 2;
+    cfg.linear_num_value_heads = 4;
+    cfg.linear_key_head_dim = 8;
+    cfg.linear_value_head_dim = 8;
+    cfg.linear_conv_kernel_dim = 4;
+
+    // Tiny pool of 4 blocks (block_size=4) so 2 sequences requiring 3+3 blocks force swap preemption!
+    let mut sched = ContinuousScheduler::new(4, 16, 4, 4, false);
+    let mut exec = build_multi_exec(&cfg, 2, 2, 4, 4, 999);
+
+    let mk_seq = |seq_id: u64, toks: Vec<u32>| {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        ActiveSequence {
+            seq_id,
+            prompt_tokens: toks.clone(),
+            generated_tokens: Vec::new(),
+            num_computed_tokens: 0,
+            multimodal: None,
+            params: SamplingParams {
+                temperature: 0.0,
+                max_tokens: 8,
+                ..Default::default()
+            },
+            sampler: SamplerState::new(Some(1), &toks),
+            stop_matcher: StopStringMatcher::new(vec![]),
+            tx,
+            admitted_at: std::time::Instant::now(),
+            first_token_at: None,
+        }
+    };
+
+    // Seq 1 needs 2 blocks initially (7 toks -> 2 blocks, grows to 3rd block after 1 decode).
+    // Seq 2 needs 2 blocks initially (8 toks -> 2 blocks). Together 4 blocks = 100% full!
+    sched.enqueue(mk_seq(1, vec![5, 6, 7, 8, 9, 10, 11]));
+    sched.enqueue(mk_seq(2, vec![15, 16, 17, 18, 19, 20, 21, 22]));
+
+    let step1 = sched.schedule_step(&mut exec).unwrap().unwrap();
+    let greedy1 = exec.forward_batch_greedy(&step1.batch).unwrap();
+    for (sid, nc) in step1.prefill_progress {
+        if let Some(s) = sched.running.iter_mut().find(|x| x.seq_id == sid) {
+            s.num_computed_tokens = nc;
+        }
+    }
+    for (i, sid) in step1.output_seq_ids.iter().enumerate() {
+        if let Some(s) = sched.running.iter_mut().find(|x| x.seq_id == *sid) {
+            s.generated_tokens.push(greedy1[i]);
+        }
+    }
+
+    // Step 2: Seq 2 hits pos=8 (needs block 3 -> 0 free blocks!), forcing preemption swap_out of victim (Seq 2 or Seq 1)!
+    let step2 = sched.schedule_step(&mut exec).unwrap().unwrap();
+    assert_eq!(sched.swapped.len(), 1, "expected 1 swapped sequence under block pressure");
+    let _ = exec.forward_batch_greedy(&step2.batch).unwrap();
+
+    let mid_counts = exec.worker_hybrid_state_counts().unwrap();
+    assert!(mid_counts.iter().all(|&c| c >= 1), "expected active hybrid state on all workers: {mid_counts:?}");
+
+    // Finish active running sequence to free its blocks, allowing swap_in to restore the preempted seq!
+    let finished_sid = sched.running.pop().unwrap().seq_id;
+    sched.kv_mgr.free_sequence(finished_sid);
+    exec.free_seq_state(finished_sid);
+
+    let step3 = sched.schedule_step(&mut exec).unwrap().unwrap();
+    assert!(sched.swapped.is_empty(), "swapped sequence should swap back in once blocks free");
+    let greedy3 = exec.forward_batch_greedy(&step3.batch).unwrap();
+    assert_eq!(greedy3.len(), 1);
+
+    let last_sid = sched.running.pop().unwrap().seq_id;
+    sched.kv_mgr.free_sequence(last_sid);
+    exec.free_seq_state(last_sid);
+    let final_counts = exec.worker_hybrid_state_counts().unwrap();
+    assert_eq!(final_counts, vec![0; 4], "expected all worker hybrid states freed: {final_counts:?}");
+}
+
+#[test]
+fn test_multi_gpu_tp2_moe_and_mla_exact_parity() {
+    for (label, cfg) in [
+        (
+            "SparseMoE",
+            ModelConfig {
+                model_type: "qwen3_moe".into(),
+                num_experts: 4,
+                num_experts_per_tok: 2,
+                moe_intermediate_size: Some(32),
+                shared_expert_intermediate_size: Some(32),
+                num_shared_experts: 1,
+                ..base_cfg()
+            },
+        ),
+        (
+            "MLA",
+            ModelConfig {
+                model_type: "deepseek_v3".into(),
+                num_key_value_heads: 4,
+                q_lora_rank: Some(16),
+                kv_lora_rank: Some(16),
+                qk_nope_head_dim: 8,
+                qk_rope_head_dim: 8,
+                v_head_dim: 16,
+                layer_types: vec![LayerKind::MultiHeadLatentAttn; 4],
+                ..base_cfg()
+            },
+        ),
+    ] {
+        let mut s_exec = build_single_exec(&cfg, 4, 16, 404);
+        let mut m_exec = build_multi_exec(&cfg, 2, 1, 4, 16, 404);
+        let batch = ForwardBatch {
+            total_tokens: 4,
+            input_ids: vec![3, 19, 41, 7],
+            positions: vec![0, 1, 2, 3],
+            slot_mapping: vec![0, 1, 2, 3],
+            num_prefill_tokens: 4,
+            prefill_seq_ids: vec![1],
+            prefill_query_start_loc: vec![0, 4],
+            prefill_seq_lens: vec![4],
+            prefill_block_tables: vec![0],
+            prefill_max_blocks: 1,
+            last_token_indices: vec![3],
+            ..Default::default()
+        };
+        let r_l = s_exec.forward_batch(&batch).unwrap();
+        let m_l = m_exec.forward_batch(&batch).unwrap();
+        let max_d = r_l
+            .iter()
+            .zip(&m_l)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_d < 5e-3, "{label} TP=2 parity failed: max_d={max_d}");
+    }
+}

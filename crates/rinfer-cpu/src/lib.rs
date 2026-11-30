@@ -33,6 +33,10 @@ impl Default for CpuBackend {
 }
 
 impl ComputeBackend for CpuBackend {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     fn device_id(&self) -> DeviceId {
         DeviceId::Cpu
     }

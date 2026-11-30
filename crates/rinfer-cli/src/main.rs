@@ -47,6 +47,8 @@ enum Command {
         tp: usize,
         #[arg(long, default_value_t = 1)]
         pp: usize,
+        #[arg(long)]
+        devices: Option<String>,
         #[arg(long, default_value_t = 256)]
         max_tokens: usize,
         #[arg(long)]
@@ -84,6 +86,8 @@ enum Command {
         #[arg(long, default_value_t = 1)]
         pp: usize,
         #[arg(long)]
+        devices: Option<String>,
+        #[arg(long)]
         diffusion_model: Option<String>,
         #[arg(long, default_value_t = false)]
         no_prefix_cache: bool,
@@ -103,6 +107,10 @@ enum Command {
         kv_dtype: String,
         #[arg(long, default_value_t = 1)]
         tp: usize,
+        #[arg(long, default_value_t = 1)]
+        pp: usize,
+        #[arg(long)]
+        devices: Option<String>,
     },
     /// Inspect model architecture, weights, quantization scheme, and memory footprint
     Inspect { model: String },
@@ -165,17 +173,30 @@ fn parse_kv_dtype(s: &str) -> Result<DType> {
     }
 }
 
-fn build_parallel(device: DeviceId, tp: usize, pp: usize) -> ParallelConfig {
+fn build_parallel(
+    device: DeviceId,
+    tp: usize,
+    pp: usize,
+    devices_csv: Option<&str>,
+) -> Result<ParallelConfig> {
     let world = tp * pp;
-    let devices = match device {
-        DeviceId::Cuda(start) if world > 1 => (0..world).map(|i| DeviceId::Cuda(start + i)).collect(),
-        _ => vec![device],
+    let devices = if let Some(csv) = devices_csv {
+        csv.split(',')
+            .map(|s| parse_device(s.trim()))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        match device {
+            DeviceId::Cuda(start) if world > 1 => {
+                (0..world).map(|i| DeviceId::Cuda(start + i)).collect()
+            }
+            _ => vec![device],
+        }
     };
-    ParallelConfig {
+    Ok(ParallelConfig {
         tp_size: tp,
         pp_size: pp,
         devices,
-    }
+    })
 }
 
 #[tokio::main]
@@ -207,6 +228,7 @@ async fn real_main() -> Result<()> {
             kv_dtype,
             tp,
             pp,
+            devices,
             max_tokens,
             temp,
             top_p,
@@ -222,7 +244,7 @@ async fn real_main() -> Result<()> {
                 device: dev,
                 kv_dtype: kv_dt,
                 enable_prefix_cache: !no_prefix_cache,
-                parallel: build_parallel(dev, tp, pp),
+                parallel: build_parallel(dev, tp, pp, devices.as_deref())?,
                 ..Default::default()
             };
             let t0 = Instant::now();
@@ -346,6 +368,7 @@ async fn real_main() -> Result<()> {
             kv_dtype,
             tp,
             pp,
+            devices,
             diffusion_model,
             no_prefix_cache,
         } => {
@@ -360,7 +383,7 @@ async fn real_main() -> Result<()> {
                 gpu_memory_utilization: gpu_mem_util,
                 max_kv_blocks: None,
                 enable_prefix_cache: !no_prefix_cache,
-                parallel: build_parallel(dev, tp, pp),
+                parallel: build_parallel(dev, tp, pp, devices.as_deref())?,
             };
             let mut engine = InferenceEngine::load(eng_cfg)?;
             if let Some(d_path) = diffusion_model {
@@ -385,6 +408,8 @@ async fn real_main() -> Result<()> {
             device,
             kv_dtype,
             tp,
+            pp,
+            devices,
         } => {
             let dev = parse_device(&device)?;
             let kv_dt = parse_kv_dtype(&kv_dtype)?;
@@ -393,7 +418,7 @@ async fn real_main() -> Result<()> {
                 device: dev,
                 kv_dtype: kv_dt,
                 enable_prefix_cache: false,
-                parallel: build_parallel(dev, tp, 1),
+                parallel: build_parallel(dev, tp, pp, devices.as_deref())?,
                 ..Default::default()
             };
             let engine = InferenceEngine::load(eng_cfg)?;
@@ -403,8 +428,8 @@ async fn real_main() -> Result<()> {
                 .collect();
 
             println!(
-                "Benchmarking '{}' on {} (kv={}, tp={}, prompt_len={}, gen_len={})",
-                model, dev, kv_dt, tp, prompt_len, gen_len
+                "Benchmarking '{}' on {} (kv={}, tp={}, pp={}, prompt_len={}, gen_len={})",
+                model, dev, kv_dt, tp, pp, prompt_len, gen_len
             );
             for conc in concs {
                 let prompt_ids: Vec<u32> = (0..prompt_len).map(|i| 100 + (i as u32 % 500)).collect();

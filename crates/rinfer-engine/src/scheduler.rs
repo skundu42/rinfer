@@ -1,6 +1,7 @@
+use crate::distributed::ModelExecutor;
 use crate::sampler::{SamplerState, SamplingParams, StopStringMatcher};
-use rinfer_core::{ComputeBackend, Result};
-use rinfer_kv::{KvBlockPool, KvCacheManager};
+use rinfer_core::Result;
+use rinfer_kv::KvCacheManager;
 use rinfer_models::ForwardBatch;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -101,27 +102,34 @@ impl ContinuousScheduler {
     /// 1. Try swapping in preempted sequences if KV blocks allow.
     /// 2. Schedule decode slots for running decode sequences (preempting newest if blocks exhausted).
     /// 3. Fill remaining token budget from running chunked-prefill & waiting sequences (with APC hits).
-    pub fn schedule_step(
+    pub fn schedule_step(&mut self, executor: &mut dyn ModelExecutor) -> Result<Option<StepSchedule>> {
+        self.schedule_step_inner(executor, true)
+    }
+
+    fn schedule_step_inner(
         &mut self,
-        backend: &dyn ComputeBackend,
-        kv_pool: &mut KvBlockPool,
+        executor: &mut dyn ModelExecutor,
+        allow_swap_in: bool,
     ) -> Result<Option<StepSchedule>> {
-        // 1. Restore swapped sequences if blocks are free
-        while let Some(sw) = self.swapped.front() {
-            if self.running.len() >= self.max_num_seqs {
-                break;
-            }
-            let seq_id = sw.seq_id;
-            if self.kv_mgr.swap_in_sequence(seq_id, backend, kv_pool)? {
-                let restored = self.swapped.pop_front().unwrap();
-                self.running.push(restored);
-            } else {
-                break;
+        // 1. Restore swapped sequences if blocks are free (skip if we already preempted this step)
+        if allow_swap_in {
+            while let Some(sw) = self.swapped.front() {
+                if self.running.len() >= self.max_num_seqs {
+                    break;
+                }
+                let seq_id = sw.seq_id;
+                if let Some(new_blocks) = self.kv_mgr.begin_swap_in_meta(seq_id)? {
+                    executor.swap_in_seq(seq_id, &new_blocks)?;
+                    let restored = self.swapped.pop_front().unwrap();
+                    self.running.push(restored);
+                } else {
+                    break;
+                }
             }
         }
 
         // 2. Admit waiting sequences while capacity and KV blocks permit
-        while self.running.len() < self.max_num_seqs {
+        while allow_swap_in && self.running.len() < self.max_num_seqs {
             let Some(next) = self.waiting.front() else {
                 break;
             };
@@ -168,10 +176,11 @@ impl ContinuousScheduler {
                 // Preempt another running sequence (prefer latest in running list != idx)
                 if let Some(victim_pos) = (0..self.running.len()).rev().find(|&p| p != idx) {
                     let victim = self.running.remove(victim_pos);
-                    self.kv_mgr.swap_out_sequence(victim.seq_id, backend, kv_pool)?;
+                    let evicted_blocks = self.kv_mgr.begin_swap_out_meta(victim.seq_id)?;
+                    executor.swap_out_seq(victim.seq_id, &evicted_blocks)?;
                     self.swapped.push_back(victim);
-                    // Indices shifted; restart scheduling cleanly
-                    return self.schedule_step(backend, kv_pool);
+                    // Indices shifted; restart scheduling without re-admitting swapped/waiting seqs
+                    return self.schedule_step_inner(executor, false);
                 } else {
                     // Only 1 running sequence and KV blocks are genuinely exhausted: finish it cleanly.
                     let victim = self.running.remove(idx);
@@ -184,7 +193,8 @@ impl ContinuousScheduler {
                         ttft_ms: None,
                     });
                     self.kv_mgr.free_sequence(victim.seq_id);
-                    return self.schedule_step(backend, kv_pool);
+                    executor.free_seq_state(victim.seq_id);
+                    return self.schedule_step_inner(executor, false);
                 }
             }
             let all_toks: Vec<u32> = self.running[idx]

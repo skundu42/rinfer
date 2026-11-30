@@ -482,10 +482,7 @@ impl InferenceEngine {
                         }
                     }
 
-                    let sched = {
-                        let backend = Arc::clone(executor.primary_backend());
-                        scheduler.schedule_step(backend.as_ref(), executor.kv_pool_mut())
-                    };
+                    let sched = scheduler.schedule_step(executor.as_mut());
                     let Ok(Some(step)) = sched else {
                         std::thread::yield_now();
                         continue;
@@ -548,6 +545,7 @@ impl InferenceEngine {
                                     ttft_ms: None,
                                 });
                                 scheduler.kv_mgr.free_sequence(seq.seq_id);
+                                executor.free_seq_state(seq.seq_id);
                                 decoders.remove(&seq.seq_id);
                             }
                             continue;
@@ -657,7 +655,7 @@ impl InferenceEngine {
                             scheduler.running.remove(pos);
                         }
                         scheduler.kv_mgr.free_sequence(sid);
-                        executor.kv_pool_mut().hybrid_states.remove_seq(sid);
+                        executor.free_seq_state(sid);
                         decoders.remove(&sid);
                     }
                     *metrics_bg.kv_stats.write() = scheduler.kv_mgr.stats();

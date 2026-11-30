@@ -93,29 +93,61 @@ mod nccl_impl {
                 backend.copy_tensor(tensor, &mut out)?;
                 return Ok(out);
             }
-            if dim != 0 {
-                return Err(RinferError::Unsupported(
-                    "NCCL all_gather currently fast-paths dim == 0".into(),
-                ));
+            let rank = tensor.shape.rank();
+            if dim >= rank {
+                return Err(RinferError::ShapeMismatch(format!(
+                    "all_gather dim {dim} out of range for rank {rank}"
+                )));
             }
+            let w = self.world_size();
             let mut out_dims = tensor.shape.as_slice().to_vec();
-            out_dims[0] *= self.world_size();
-            let out = backend.alloc(Shape::new(&out_dims)?, tensor.dtype)?;
-            let stream = self.comm.stream();
-            let s_ptr = crate::context::cuda_ptr(tensor)?;
-            let r_ptr = crate::context::cuda_ptr(&out)?;
+            out_dims[dim] *= w;
             let n_bytes = tensor.size_bytes();
-            let mut s_view = unsafe { stream.upgrade_device_ptr::<u8>(s_ptr, n_bytes) };
-            let mut r_view =
-                unsafe { stream.upgrade_device_ptr::<u8>(r_ptr, n_bytes * self.world_size()) };
-            self.comm
-                .all_gather(&s_view, &mut r_view)
-                .map_err(|e| RinferError::CommError(format!("NCCL all_gather: {e:?}")))?;
-            let _ = (&mut s_view, &mut r_view);
-            s_view.leak();
-            r_view.leak();
-            let _ = CudaBuffer::alloc;
-            Ok(out)
+
+            if dim == 0 {
+                let out = backend.alloc(Shape::new(&out_dims)?, tensor.dtype)?;
+                let stream = self.comm.stream();
+                let s_ptr = crate::context::cuda_ptr(tensor)?;
+                let r_ptr = crate::context::cuda_ptr(&out)?;
+                let s_view = unsafe { stream.upgrade_device_ptr::<u8>(s_ptr, n_bytes) };
+                let mut r_view =
+                    unsafe { stream.upgrade_device_ptr::<u8>(r_ptr, n_bytes * w) };
+                self.comm
+                    .all_gather(&s_view, &mut r_view)
+                    .map_err(|e| RinferError::CommError(format!("NCCL all_gather: {e:?}")))?;
+                s_view.leak();
+                r_view.leak();
+                let _ = CudaBuffer::alloc;
+                return Ok(out);
+            }
+
+            // General dim > 0: all_gather flat [W * n_bytes], then transpose-repack [W, outer, inner] -> [outer, W, inner]
+            let staging = backend.alloc(Shape::new(&[w * n_bytes])?, DType::U8)?;
+            {
+                let stream = self.comm.stream();
+                let s_ptr = crate::context::cuda_ptr(tensor)?;
+                let r_ptr = crate::context::cuda_ptr(&staging)?;
+                let s_view = unsafe { stream.upgrade_device_ptr::<u8>(s_ptr, n_bytes) };
+                let mut r_view = unsafe { stream.upgrade_device_ptr::<u8>(r_ptr, n_bytes * w) };
+                self.comm
+                    .all_gather(&s_view, &mut r_view)
+                    .map_err(|e| RinferError::CommError(format!("NCCL all_gather(dim={dim}): {e:?}")))?;
+                s_view.leak();
+                r_view.leak();
+            }
+            let raw = backend.copy_to_host(&staging)?;
+            let outer: usize = tensor.shape.as_slice()[..dim].iter().product();
+            let inner_bytes = n_bytes / outer.max(1);
+            let mut repacked = vec![0u8; n_bytes * w];
+            for o in 0..outer {
+                for r in 0..w {
+                    let src_off = r * n_bytes + o * inner_bytes;
+                    let dst_off = (o * w + r) * inner_bytes;
+                    repacked[dst_off..dst_off + inner_bytes]
+                        .copy_from_slice(&raw[src_off..src_off + inner_bytes]);
+                }
+            }
+            backend.from_host_bytes(&repacked, Shape::new(&out_dims)?, tensor.dtype)
         }
 
         fn broadcast(&self, _backend: &dyn ComputeBackend, tensor: &mut Tensor, root: usize) -> Result<()> {

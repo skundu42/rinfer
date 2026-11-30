@@ -43,6 +43,10 @@ mod cuda_backend {
     }
 
     impl ComputeBackend for CudaBackend {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
         fn device_id(&self) -> DeviceId {
             self.rt.device_id
         }

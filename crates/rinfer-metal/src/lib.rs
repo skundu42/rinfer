@@ -410,6 +410,10 @@ mod backend_impl {
     }
 
     impl ComputeBackend for MetalBackend {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
         fn device_id(&self) -> DeviceId {
             self.ctx.device_id
         }

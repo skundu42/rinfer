@@ -22,6 +22,7 @@ pub struct SparseMoE {
     pub routed_scaling_factor: f32,
     pub swiglu_limit: Option<f32>,
     pub hidden_act: HiddenAct,
+    pub tp_sharded: bool,
 }
 
 impl SparseMoE {
@@ -38,24 +39,28 @@ impl SparseMoE {
         routed_scaling_factor: f32,
         swiglu_limit: Option<f32>,
         hidden_act: HiddenAct,
+        tp_rank: usize,
+        tp_size: usize,
         backend: &dyn ComputeBackend,
         dt: DType,
         seed: u64,
     ) -> Result<Self> {
-        let make_w = |rows: usize, cols: usize, salt: u64| -> Result<Tensor> {
-            let n = rows * cols;
-            let mut vals = Vec::with_capacity(n);
+        let make_full = |rows: usize, cols: usize, salt: u64| -> Vec<f32> {
+            let mut vals = Vec::with_capacity(rows * cols);
             let mut st = seed
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(salt.wrapping_mul(1442695040888963407))
                 | 1;
             let sc = 1.0f32 / (cols as f32).sqrt().max(1.0);
-            for _ in 0..n {
+            for _ in 0..rows * cols {
                 st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
                 let u = (((st >> 33) as f32) / (u32::MAX as f32)) * 2.0 - 1.0;
                 vals.push(u * sc * 0.4);
             }
-            let f = backend.from_host_bytes(bytemuck::cast_slice(&vals), Shape::new(&[rows, cols])?, DType::F32)?;
+            vals
+        };
+        let to_tensor = |vals: &[f32], rows: usize, cols: usize| -> Result<Tensor> {
+            let f = backend.from_host_bytes(bytemuck::cast_slice(vals), Shape::new(&[rows, cols])?, DType::F32)?;
             if dt == DType::F32 {
                 Ok(f)
             } else {
@@ -63,6 +68,26 @@ impl SparseMoE {
                 backend.cast_dtype(&f, &mut o)?;
                 Ok(o)
             }
+        };
+        let make_w = |rows: usize, cols: usize, salt: u64| -> Result<Tensor> {
+            to_tensor(&make_full(rows, cols, salt), rows, cols)
+        };
+        let tp_size = tp_size.max(1);
+        let make_col = |full_rows: usize, cols: usize, salt: u64| -> Result<Tensor> {
+            let vals = make_full(full_rows, cols, salt);
+            let shard = full_rows / tp_size;
+            let r0 = tp_rank * shard;
+            to_tensor(&vals[r0 * cols..(r0 + shard) * cols], shard, cols)
+        };
+        let make_row = |rows: usize, full_cols: usize, salt: u64| -> Result<Tensor> {
+            let vals = make_full(rows, full_cols, salt);
+            let shard = full_cols / tp_size;
+            let c0 = tp_rank * shard;
+            let mut sub = Vec::with_capacity(rows * shard);
+            for r in 0..rows {
+                sub.extend_from_slice(&vals[r * full_cols + c0..r * full_cols + c0 + shard]);
+            }
+            to_tensor(&sub, rows, shard)
         };
 
         let router = Linear::from_dense(
@@ -80,18 +105,18 @@ impl SparseMoE {
         for e in 0..num_experts {
             let base = 100 + (e as u64) * 17;
             experts.push(ExpertMlp {
-                gate_proj: Linear::from_dense(make_w(moe_inter, hidden_size, base)?, None, ParallelMode::Replicated)?,
-                up_proj: Linear::from_dense(make_w(moe_inter, hidden_size, base + 1)?, None, ParallelMode::Replicated)?,
-                down_proj: Linear::from_dense(make_w(hidden_size, moe_inter, base + 2)?, None, ParallelMode::Replicated)?,
+                gate_proj: Linear::from_dense(make_col(moe_inter, hidden_size, base)?, None, ParallelMode::ColumnParallel)?,
+                up_proj: Linear::from_dense(make_col(moe_inter, hidden_size, base + 1)?, None, ParallelMode::ColumnParallel)?,
+                down_proj: Linear::from_dense(make_row(hidden_size, moe_inter, base + 2)?, None, ParallelMode::Replicated)?,
             });
         }
 
         let shared_expert = match shared_inter {
             Some(si) if si > 0 => Some((
                 ExpertMlp {
-                    gate_proj: Linear::from_dense(make_w(si, hidden_size, 9001)?, None, ParallelMode::Replicated)?,
-                    up_proj: Linear::from_dense(make_w(si, hidden_size, 9002)?, None, ParallelMode::Replicated)?,
-                    down_proj: Linear::from_dense(make_w(hidden_size, si, 9003)?, None, ParallelMode::Replicated)?,
+                    gate_proj: Linear::from_dense(make_col(si, hidden_size, 9001)?, None, ParallelMode::ColumnParallel)?,
+                    up_proj: Linear::from_dense(make_col(si, hidden_size, 9002)?, None, ParallelMode::ColumnParallel)?,
+                    down_proj: Linear::from_dense(make_row(hidden_size, si, 9003)?, None, ParallelMode::Replicated)?,
                 },
                 Some(Linear::from_dense(make_w(1, hidden_size, 9004)?, None, ParallelMode::Replicated)?),
             )),
@@ -109,6 +134,7 @@ impl SparseMoE {
             routed_scaling_factor,
             swiglu_limit,
             hidden_act,
+            tp_sharded: tp_size > 1,
         })
     }
 
@@ -158,9 +184,21 @@ impl SparseMoE {
         };
 
         // Load per-expert weights (or slice fused 3D packed tensors experts.gate_up_proj & experts.down_proj)
+        let tp_size = tp_size.max(1);
         let packed_gu_key = format!("{moe_p}.experts.gate_up_proj");
         let packed_dn_key = format!("{moe_p}.experts.down_proj");
         let mut experts = Vec::with_capacity(num_experts);
+        let load_down_sharded = |name: &str, full_cols: usize| -> Result<Linear> {
+            if tp_size <= 1 {
+                load_linear(source, name, false, ParallelMode::Replicated, tp_rank, tp_size, backend)
+            } else {
+                let mut lin = load_linear(source, name, false, ParallelMode::RowParallel, tp_rank, tp_size, backend)?;
+                // Avoid per-expert AllReduce inside the loop; single AllReduce runs at end of SparseMoE::forward.
+                let _ = full_cols;
+                lin.parallel = ParallelMode::Replicated;
+                Ok(lin)
+            }
+        };
         if source.contains(&packed_gu_key) && source.contains(&packed_dn_key) {
             let gu_full = source.load_tensor(&packed_gu_key, backend)?;
             let dn_full = source.load_tensor(&packed_dn_key, backend)?;
@@ -169,29 +207,38 @@ impl SparseMoE {
             let dn_bytes = backend.copy_to_host(&dn_full)?;
             let es = dt.size_bytes();
             let half_gu = moe_inter * hidden_size * es;
+            let inter_local = moe_inter / tp_size;
+            let shard_gu_bytes = inter_local * hidden_size * es;
+            let r_off_bytes = tp_rank * shard_gu_bytes;
             let expert_dn_bytes = hidden_size * moe_inter * es;
+            let c0 = tp_rank * inter_local;
             for e in 0..num_experts {
-                let g_off = e * 2 * half_gu;
-                let u_off = g_off + half_gu;
-                let d_off = e * expert_dn_bytes;
+                let g_off = e * 2 * half_gu + r_off_bytes;
+                let u_off = e * 2 * half_gu + half_gu + r_off_bytes;
                 let g_w = backend.from_host_bytes(
-                    &gu_bytes[g_off..g_off + half_gu],
-                    Shape::new(&[moe_inter, hidden_size])?,
+                    &gu_bytes[g_off..g_off + shard_gu_bytes],
+                    Shape::new(&[inter_local, hidden_size])?,
                     dt,
                 )?;
                 let u_w = backend.from_host_bytes(
-                    &gu_bytes[u_off..u_off + half_gu],
-                    Shape::new(&[moe_inter, hidden_size])?,
+                    &gu_bytes[u_off..u_off + shard_gu_bytes],
+                    Shape::new(&[inter_local, hidden_size])?,
                     dt,
                 )?;
+                let d_base = e * expert_dn_bytes;
+                let mut d_sub = Vec::with_capacity(hidden_size * inter_local * es);
+                for row in 0..hidden_size {
+                    let row_off = d_base + (row * moe_inter + c0) * es;
+                    d_sub.extend_from_slice(&dn_bytes[row_off..row_off + inter_local * es]);
+                }
                 let d_w = backend.from_host_bytes(
-                    &dn_bytes[d_off..d_off + expert_dn_bytes],
-                    Shape::new(&[hidden_size, moe_inter])?,
+                    &d_sub,
+                    Shape::new(&[hidden_size, inter_local])?,
                     dt,
                 )?;
                 experts.push(ExpertMlp {
-                    gate_proj: Linear::from_dense(g_w, None, ParallelMode::Replicated)?,
-                    up_proj: Linear::from_dense(u_w, None, ParallelMode::Replicated)?,
+                    gate_proj: Linear::from_dense(g_w, None, ParallelMode::ColumnParallel)?,
+                    up_proj: Linear::from_dense(u_w, None, ParallelMode::ColumnParallel)?,
                     down_proj: Linear::from_dense(d_w, None, ParallelMode::Replicated)?,
                 });
             }
@@ -210,7 +257,7 @@ impl SparseMoE {
                 experts.push(ExpertMlp {
                     gate_proj: load_linear(source, &g_name, false, ParallelMode::ColumnParallel, tp_rank, tp_size, backend)?,
                     up_proj: load_linear(source, &u_name, false, ParallelMode::ColumnParallel, tp_rank, tp_size, backend)?,
-                    down_proj: load_linear(source, &d_name, false, ParallelMode::RowParallel, tp_rank, tp_size, backend)?,
+                    down_proj: load_down_sharded(&d_name, moe_inter)?,
                 });
             }
         }
@@ -236,7 +283,7 @@ impl SparseMoE {
                 ExpertMlp {
                     gate_proj: load_linear(source, &format!("{sp}.gate_proj"), false, ParallelMode::ColumnParallel, tp_rank, tp_size, backend)?,
                     up_proj: load_linear(source, &format!("{sp}.up_proj"), false, ParallelMode::ColumnParallel, tp_rank, tp_size, backend)?,
-                    down_proj: load_linear(source, &format!("{sp}.down_proj"), false, ParallelMode::RowParallel, tp_rank, tp_size, backend)?,
+                    down_proj: load_down_sharded(&format!("{sp}.down_proj"), shared_inter.unwrap_or(moe_inter))?,
                 },
                 gate_lin,
             ))
@@ -255,6 +302,7 @@ impl SparseMoE {
             routed_scaling_factor,
             swiglu_limit,
             hidden_act,
+            tp_sharded: tp_size > 1,
         })
     }
 
@@ -412,7 +460,11 @@ impl SparseMoE {
             write_f32_elem(&mut out_bytes, i, dt, v);
         }
         let res = b.from_host_bytes(&out_bytes, Shape::new(&[t, h])?, dt)?;
-        b.copy_tensor(&res, out)
+        b.copy_tensor(&res, out)?;
+        if self.tp_sharded && comm.world_size() > 1 {
+            comm.all_reduce_sum(b, out)?;
+        }
+        Ok(())
     }
 
     pub fn size_bytes(&self) -> usize {

@@ -8,6 +8,7 @@ use rinfer_formats::WeightSource;
 use rinfer_kv::{KvBlockPool, DEFAULT_BLOCK_SIZE};
 use rinfer_metal::MetalBackend;
 use rinfer_models::{DecoderTransformer, ForwardBatch, ModelConfig, TextModel};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
@@ -78,12 +79,16 @@ pub trait ModelExecutor: Send {
     }
 
     fn embed_tokens_f32(&self, token_ids: &[u32]) -> Result<Vec<f32>>;
+    fn swap_out_seq(&mut self, seq_id: u64, blocks: &[u32]) -> Result<()>;
+    fn swap_in_seq(&mut self, seq_id: u64, blocks: &[u32]) -> Result<()>;
+    fn free_seq_state(&mut self, seq_id: u64);
 }
 
 pub struct SingleDeviceExecutor {
     pub model: DecoderTransformer,
     pub backend: Arc<dyn ComputeBackend>,
     pub kv_pool: KvBlockPool,
+    swapped_blocks: HashMap<u64, Vec<(Vec<u8>, Vec<u8>)>>,
 }
 
 impl SingleDeviceExecutor {
@@ -120,11 +125,20 @@ impl SingleDeviceExecutor {
             DEFAULT_BLOCK_SIZE,
             kv_dtype,
         )?;
-        Ok(Self {
+        Ok(Self::from_parts(model, backend, kv_pool))
+    }
+
+    pub fn from_parts(
+        model: DecoderTransformer,
+        backend: Arc<dyn ComputeBackend>,
+        kv_pool: KvBlockPool,
+    ) -> Self {
+        Self {
             model,
             backend,
             kv_pool,
-        })
+            swapped_blocks: HashMap::new(),
+        }
     }
 }
 
@@ -152,23 +166,248 @@ impl ModelExecutor for SingleDeviceExecutor {
     fn embed_tokens_f32(&self, token_ids: &[u32]) -> Result<Vec<f32>> {
         self.model.embed_tokens_f32(token_ids)
     }
+    fn swap_out_seq(&mut self, seq_id: u64, blocks: &[u32]) -> Result<()> {
+        let extracted = self.kv_pool.extract_blocks(self.backend.as_ref(), blocks)?;
+        self.swapped_blocks.insert(seq_id, extracted);
+        Ok(())
+    }
+    fn swap_in_seq(&mut self, seq_id: u64, blocks: &[u32]) -> Result<()> {
+        let layer_bytes = self.swapped_blocks.remove(&seq_id).ok_or_else(|| {
+            RinferError::InvalidArgument(format!("missing swapped KV bytes for seq_id {seq_id}"))
+        })?;
+        self.kv_pool
+            .restore_blocks(self.backend.as_ref(), blocks, &layer_bytes)
+    }
+    fn free_seq_state(&mut self, seq_id: u64) {
+        self.kv_pool.hybrid_states.remove_seq(seq_id);
+        self.swapped_blocks.remove(&seq_id);
+    }
+}
+
+enum WorkerResp {
+    Logits(Option<Vec<f32>>),
+    Greedy(Option<Vec<u32>>),
+    Ack,
 }
 
 enum WorkerCmd {
     Forward(ForwardBatch),
+    ForwardGreedy(ForwardBatch),
     EmbedTokens(Vec<u32>, Sender<Result<Vec<f32>>>),
+    SwapOut { seq_id: u64, blocks: Vec<u32> },
+    SwapIn { seq_id: u64, blocks: Vec<u32> },
+    FreeSeqState(u64),
+    QueryHybridStateCount(Sender<usize>),
     Shutdown,
 }
 
+/// Splits a multi-sequence `ForwardBatch` into `<= num_microbatches` disjoint micro-batches
+/// for Pipeline Parallelism (`PP > 1`), returning `(microbatches, out_slot_per_microbatch_logit)`
+/// where `out_map[mb_out_idx]` gives the original index in `batch.last_token_indices`.
+pub fn split_batch_into_microbatches(
+    batch: &ForwardBatch,
+    num_microbatches: usize,
+) -> (Vec<ForwardBatch>, Vec<Vec<usize>>) {
+    let p_seqs = batch.prefill_seq_lens.len();
+    let d_seqs = batch.num_decode_seqs;
+    let total_seqs = p_seqs + d_seqs;
+    if num_microbatches <= 1 || total_seqs <= 1 {
+        return (
+            vec![batch.clone()],
+            vec![(0..batch.last_token_indices.len()).collect()],
+        );
+    }
+
+    let k = num_microbatches.min(total_seqs);
+    let mut mb_prefills: Vec<Vec<usize>> = vec![Vec::new(); k];
+    let mut mb_decodes: Vec<Vec<usize>> = vec![Vec::new(); k];
+    for s in 0..total_seqs {
+        let m = s % k;
+        if s < p_seqs {
+            mb_prefills[m].push(s);
+        } else {
+            mb_decodes[m].push(s - p_seqs);
+        }
+    }
+
+    let emb_stride = batch
+        .input_embeds_f32
+        .as_ref()
+        .and_then(|e| {
+            if batch.total_tokens > 0 && e.len() % batch.total_tokens == 0 {
+                Some(e.len() / batch.total_tokens)
+            } else {
+                None
+            }
+        });
+    let pos3d_len = batch.total_tokens;
+
+    let mut mbs = Vec::with_capacity(k);
+    let mut out_maps = Vec::with_capacity(k);
+
+    for m in 0..k {
+        let mut input_ids = Vec::new();
+        let mut positions = Vec::new();
+        let mut slot_mapping = Vec::new();
+        let mut embeds_f32 = emb_stride.map(|_| Vec::new());
+        let mut pos_3d_t = Vec::new();
+        let mut pos_3d_h = Vec::new();
+        let mut pos_3d_w = Vec::new();
+
+        let mut prefill_seq_ids = Vec::new();
+        let mut prefill_query_start_loc = vec![0i32];
+        let mut prefill_seq_lens = Vec::new();
+        let mut prefill_bt_rows: Vec<Vec<i32>> = Vec::new();
+        let mut prefill_max_blocks = 0usize;
+
+        let mut last_token_indices = Vec::new();
+        let mut out_map = Vec::new();
+
+        // Prefill units first
+        for &pi in &mb_prefills[m] {
+            let s0 = batch.prefill_query_start_loc[pi] as usize;
+            let s1 = batch.prefill_query_start_loc[pi + 1] as usize;
+            if let Some(&sid) = batch.prefill_seq_ids.get(pi) {
+                prefill_seq_ids.push(sid);
+            }
+            for ti in s0..s1 {
+                input_ids.push(batch.input_ids[ti]);
+                positions.push(batch.positions[ti]);
+                slot_mapping.push(batch.slot_mapping[ti]);
+                if let (Some(ref mut dst), Some(src), Some(st)) =
+                    (&mut embeds_f32, &batch.input_embeds_f32, emb_stride)
+                {
+                    dst.extend_from_slice(&src[ti * st..(ti + 1) * st]);
+                }
+                if let Some(p3d) = &batch.positions_3d {
+                    pos_3d_t.push(p3d[ti]);
+                    pos_3d_h.push(p3d[pos3d_len + ti]);
+                    pos_3d_w.push(p3d[2 * pos3d_len + ti]);
+                }
+            }
+            let num_p = input_ids.len();
+            prefill_query_start_loc.push(num_p as i32);
+            prefill_seq_lens.push(batch.prefill_seq_lens[pi]);
+            if batch.prefill_max_blocks > 0 {
+                let row_start = pi * batch.prefill_max_blocks;
+                let row_end = (row_start + batch.prefill_max_blocks).min(batch.prefill_block_tables.len());
+                let row = batch.prefill_block_tables[row_start..row_end].to_vec();
+                prefill_max_blocks = prefill_max_blocks.max(row.len());
+                prefill_bt_rows.push(row);
+            }
+            if s1 > s0 {
+                let orig_last = s1 - 1;
+                if let Some(orig_out_i) = batch.last_token_indices.iter().position(|&idx| idx == orig_last) {
+                    last_token_indices.push(num_p - 1);
+                    out_map.push(orig_out_i);
+                }
+            }
+        }
+        let num_prefill_tokens = input_ids.len();
+        if num_prefill_tokens == 0 {
+            prefill_query_start_loc.clear();
+        }
+        let mut prefill_block_tables = Vec::with_capacity(prefill_bt_rows.len() * prefill_max_blocks);
+        for mut row in prefill_bt_rows {
+            row.resize(prefill_max_blocks, 0);
+            prefill_block_tables.extend_from_slice(&row);
+        }
+
+        // Decode units
+        let mut decode_seq_ids = Vec::new();
+        let mut decode_context_lens = Vec::new();
+        let mut decode_bt_rows: Vec<Vec<i32>> = Vec::new();
+        let mut decode_max_blocks = 0usize;
+        for &di in &mb_decodes[m] {
+            let ti = batch.num_prefill_tokens + di;
+            let new_ti = input_ids.len();
+            input_ids.push(batch.input_ids[ti]);
+            positions.push(batch.positions[ti]);
+            slot_mapping.push(batch.slot_mapping[ti]);
+            if let (Some(ref mut dst), Some(src), Some(st)) =
+                (&mut embeds_f32, &batch.input_embeds_f32, emb_stride)
+            {
+                dst.extend_from_slice(&src[ti * st..(ti + 1) * st]);
+            }
+            if let Some(p3d) = &batch.positions_3d {
+                pos_3d_t.push(p3d[ti]);
+                pos_3d_h.push(p3d[pos3d_len + ti]);
+                pos_3d_w.push(p3d[2 * pos3d_len + ti]);
+            }
+            if let Some(&sid) = batch.decode_seq_ids.get(di) {
+                decode_seq_ids.push(sid);
+            }
+            decode_context_lens.push(batch.decode_context_lens[di]);
+            if batch.decode_max_blocks > 0 {
+                let row_start = di * batch.decode_max_blocks;
+                let row_end = (row_start + batch.decode_max_blocks).min(batch.decode_block_tables.len());
+                let row = batch.decode_block_tables[row_start..row_end].to_vec();
+                decode_max_blocks = decode_max_blocks.max(row.len());
+                decode_bt_rows.push(row);
+            }
+            if let Some(orig_out_i) = batch.last_token_indices.iter().position(|&idx| idx == ti) {
+                last_token_indices.push(new_ti);
+                out_map.push(orig_out_i);
+            }
+        }
+        let mut decode_block_tables = Vec::with_capacity(decode_bt_rows.len() * decode_max_blocks);
+        for mut row in decode_bt_rows {
+            row.resize(decode_max_blocks, 0);
+            decode_block_tables.extend_from_slice(&row);
+        }
+
+        let total_tokens = input_ids.len();
+        let positions_3d = if batch.positions_3d.is_some() {
+            let mut combined = Vec::with_capacity(3 * total_tokens);
+            combined.extend_from_slice(&pos_3d_t);
+            combined.extend_from_slice(&pos_3d_h);
+            combined.extend_from_slice(&pos_3d_w);
+            Some(combined)
+        } else {
+            None
+        };
+
+        mbs.push(ForwardBatch {
+            total_tokens,
+            input_ids,
+            input_embeds_f32: embeds_f32,
+            positions,
+            positions_3d,
+            slot_mapping,
+            num_prefill_tokens,
+            prefill_seq_ids,
+            prefill_query_start_loc,
+            prefill_seq_lens,
+            prefill_block_tables,
+            prefill_max_blocks,
+            num_decode_seqs: mb_decodes[m].len(),
+            decode_seq_ids,
+            decode_context_lens,
+            decode_block_tables,
+            decode_max_blocks,
+            last_token_indices,
+            cow_copies: if m == 0 {
+                batch.cow_copies.clone()
+            } else {
+                Vec::new()
+            },
+        });
+        out_maps.push(out_map);
+    }
+
+    (mbs, out_maps)
+}
+
 /// SPMD Multi-GPU Executor running `tp_size * pp_size` worker threads in lockstep
-/// over 2D `(tp_comm, pp_comm)` collective groups.
+/// over 2D `(tp_comm, pp_comm)` collective groups, with PP micro-batching and synchronized KV swaps.
 pub struct MultiDeviceExecutor {
     config: ModelConfig,
     primary_backend: Arc<dyn ComputeBackend>,
     /// Mirror KV pool reference metadata on coordinator (rank 0 uses primary_backend).
     dummy_kv_pool: KvBlockPool,
+    pp_size: usize,
     cmd_txs: Vec<Sender<WorkerCmd>>,
-    res_rxs: Vec<Receiver<Result<Option<Vec<f32>>>>>,
+    res_rxs: Vec<Receiver<Result<WorkerResp>>>,
     handles: Vec<JoinHandle<()>>,
 }
 
@@ -185,6 +424,7 @@ impl MultiDeviceExecutor {
         }
         let config = workers[0].0.config().clone();
         let primary_backend = Arc::clone(&workers[0].1);
+        let pp_size = workers[0].0.pp_comm.world_size().max(1);
         let dummy_kv_pool = KvBlockPool::allocate(
             primary_backend.as_ref(),
             1,
@@ -195,33 +435,72 @@ impl MultiDeviceExecutor {
             DType::U8,
         )?;
 
+        let chan_cap = (pp_size * 4).max(8);
         let mut cmd_txs = Vec::with_capacity(workers.len());
         let mut res_rxs = Vec::with_capacity(workers.len());
         let mut handles = Vec::with_capacity(workers.len());
 
         for (rank_idx, (model, backend, mut kv_pool)) in workers.into_iter().enumerate() {
-            let (cmd_tx, cmd_rx) = bounded::<WorkerCmd>(4);
-            let (res_tx, res_rx) = bounded::<Result<Option<Vec<f32>>>>(4);
+            let (cmd_tx, cmd_rx) = bounded::<WorkerCmd>(chan_cap);
+            let (res_tx, res_rx) = bounded::<Result<WorkerResp>>(chan_cap);
             let is_last_stage_tp0 =
                 model.pp_comm.rank() + 1 == model.pp_comm.world_size() && model.tp_comm.rank() == 0;
             let handle = std::thread::Builder::new()
                 .name(format!("rinfer-worker-{rank_idx}"))
                 .spawn(move || {
+                    let mut swapped_blocks: HashMap<u64, Vec<(Vec<u8>, Vec<u8>)>> = HashMap::new();
                     while let Ok(cmd) = cmd_rx.recv() {
                         match cmd {
                             WorkerCmd::Forward(batch) => {
                                 let res = model.forward(&batch, &mut kv_pool).and_then(|t| {
                                     if is_last_stage_tp0 {
                                         let bytes = backend.copy_to_host(&t)?;
-                                        Ok(Some(bytemuck::cast_slice(&bytes).to_vec()))
+                                        Ok(WorkerResp::Logits(Some(
+                                            bytemuck::cast_slice(&bytes).to_vec(),
+                                        )))
                                     } else {
-                                        Ok(None)
+                                        Ok(WorkerResp::Logits(None))
+                                    }
+                                });
+                                let _ = res_tx.send(res);
+                            }
+                            WorkerCmd::ForwardGreedy(batch) => {
+                                let res = model.forward_greedy(&batch, &mut kv_pool).map(|ids| {
+                                    if is_last_stage_tp0 {
+                                        WorkerResp::Greedy(Some(ids))
+                                    } else {
+                                        WorkerResp::Greedy(None)
                                     }
                                 });
                                 let _ = res_tx.send(res);
                             }
                             WorkerCmd::EmbedTokens(ids, reply) => {
                                 let _ = reply.send(model.embed_tokens_f32(&ids));
+                            }
+                            WorkerCmd::SwapOut { seq_id, blocks } => {
+                                let res = kv_pool.extract_blocks(backend.as_ref(), &blocks).map(|b| {
+                                    swapped_blocks.insert(seq_id, b);
+                                    WorkerResp::Ack
+                                });
+                                let _ = res_tx.send(res);
+                            }
+                            WorkerCmd::SwapIn { seq_id, blocks } => {
+                                let res = match swapped_blocks.remove(&seq_id) {
+                                    Some(layer_bytes) => kv_pool
+                                        .restore_blocks(backend.as_ref(), &blocks, &layer_bytes)
+                                        .map(|_| WorkerResp::Ack),
+                                    None => Err(RinferError::InvalidArgument(format!(
+                                        "worker {rank_idx} missing swapped KV bytes for seq_id {seq_id}"
+                                    ))),
+                                };
+                                let _ = res_tx.send(res);
+                            }
+                            WorkerCmd::FreeSeqState(seq_id) => {
+                                kv_pool.hybrid_states.remove_seq(seq_id);
+                                swapped_blocks.remove(&seq_id);
+                            }
+                            WorkerCmd::QueryHybridStateCount(reply) => {
+                                let _ = reply.send(kv_pool.hybrid_states.len());
                             }
                             WorkerCmd::Shutdown => break,
                         }
@@ -237,10 +516,22 @@ impl MultiDeviceExecutor {
             config,
             primary_backend,
             dummy_kv_pool,
+            pp_size,
             cmd_txs,
             res_rxs,
             handles,
         })
+    }
+
+    pub fn worker_hybrid_state_counts(&self) -> Result<Vec<usize>> {
+        let mut counts = Vec::with_capacity(self.cmd_txs.len());
+        for tx in &self.cmd_txs {
+            let (q_tx, q_rx) = bounded(1);
+            tx.send(WorkerCmd::QueryHybridStateCount(q_tx))
+                .map_err(|e| RinferError::CommError(e.to_string()))?;
+            counts.push(q_rx.recv().map_err(|e| RinferError::CommError(e.to_string()))?);
+        }
+        Ok(counts)
     }
 
     pub fn load_from_source(
@@ -343,25 +634,104 @@ impl ModelExecutor for MultiDeviceExecutor {
         &mut self.dummy_kv_pool
     }
     fn forward_batch(&mut self, batch: &ForwardBatch) -> Result<Vec<f32>> {
-        for tx in &self.cmd_txs {
-            tx.send(WorkerCmd::Forward(batch.clone()))
-                .map_err(|e| RinferError::CommError(e.to_string()))?;
-        }
-        let mut final_logits = None;
-        for rx in &self.res_rxs {
-            let r = rx.recv().map_err(|e| RinferError::CommError(e.to_string()))??;
-            if let Some(v) = r {
-                final_logits = Some(v);
+        let (mbs, out_maps) = split_batch_into_microbatches(batch, self.pp_size);
+        // Pipelined dispatch: push all micro-batches across workers back-to-back
+        for mb in &mbs {
+            for tx in &self.cmd_txs {
+                tx.send(WorkerCmd::Forward(mb.clone()))
+                    .map_err(|e| RinferError::CommError(e.to_string()))?;
             }
         }
-        final_logits.ok_or_else(|| RinferError::CommError("no rank returned logits".into()))
+        let vocab = self.config.vocab_size;
+        let total_outs = batch.last_token_indices.len();
+        let mut combined = vec![0.0f32; total_outs * vocab];
+        for (m_idx, out_map) in out_maps.iter().enumerate() {
+            let mut mb_logits = None;
+            for rx in &self.res_rxs {
+                let r = rx.recv().map_err(|e| RinferError::CommError(e.to_string()))??;
+                if let WorkerResp::Logits(Some(v)) = r {
+                    mb_logits = Some(v);
+                }
+            }
+            let v = mb_logits.ok_or_else(|| {
+                RinferError::CommError(format!("micro-batch {m_idx}: no rank returned logits"))
+            })?;
+            for (local_i, &orig_i) in out_map.iter().enumerate() {
+                combined[orig_i * vocab..(orig_i + 1) * vocab]
+                    .copy_from_slice(&v[local_i * vocab..(local_i + 1) * vocab]);
+            }
+        }
+        Ok(combined)
     }
+
+    fn forward_batch_greedy(&mut self, batch: &ForwardBatch) -> Result<Vec<u32>> {
+        let (mbs, out_maps) = split_batch_into_microbatches(batch, self.pp_size);
+        for mb in &mbs {
+            for tx in &self.cmd_txs {
+                tx.send(WorkerCmd::ForwardGreedy(mb.clone()))
+                    .map_err(|e| RinferError::CommError(e.to_string()))?;
+            }
+        }
+        let total_outs = batch.last_token_indices.len();
+        let mut combined = vec![0u32; total_outs];
+        for (m_idx, out_map) in out_maps.iter().enumerate() {
+            let mut mb_ids = None;
+            for rx in &self.res_rxs {
+                let r = rx.recv().map_err(|e| RinferError::CommError(e.to_string()))??;
+                if let WorkerResp::Greedy(Some(ids)) = r {
+                    mb_ids = Some(ids);
+                }
+            }
+            let ids = mb_ids.ok_or_else(|| {
+                RinferError::CommError(format!("micro-batch {m_idx}: no rank returned greedy ids"))
+            })?;
+            for (local_i, &orig_i) in out_map.iter().enumerate() {
+                combined[orig_i] = ids[local_i];
+            }
+        }
+        Ok(combined)
+    }
+
     fn embed_tokens_f32(&self, token_ids: &[u32]) -> Result<Vec<f32>> {
         let (tx, rx) = bounded(1);
         self.cmd_txs[0]
             .send(WorkerCmd::EmbedTokens(token_ids.to_vec(), tx))
             .map_err(|e| RinferError::CommError(e.to_string()))?;
         rx.recv().map_err(|e| RinferError::CommError(e.to_string()))?
+    }
+
+    fn swap_out_seq(&mut self, seq_id: u64, blocks: &[u32]) -> Result<()> {
+        for tx in &self.cmd_txs {
+            tx.send(WorkerCmd::SwapOut {
+                seq_id,
+                blocks: blocks.to_vec(),
+            })
+            .map_err(|e| RinferError::CommError(e.to_string()))?;
+        }
+        for rx in &self.res_rxs {
+            let _ = rx.recv().map_err(|e| RinferError::CommError(e.to_string()))??;
+        }
+        Ok(())
+    }
+
+    fn swap_in_seq(&mut self, seq_id: u64, blocks: &[u32]) -> Result<()> {
+        for tx in &self.cmd_txs {
+            tx.send(WorkerCmd::SwapIn {
+                seq_id,
+                blocks: blocks.to_vec(),
+            })
+            .map_err(|e| RinferError::CommError(e.to_string()))?;
+        }
+        for rx in &self.res_rxs {
+            let _ = rx.recv().map_err(|e| RinferError::CommError(e.to_string()))??;
+        }
+        Ok(())
+    }
+
+    fn free_seq_state(&mut self, seq_id: u64) {
+        for tx in &self.cmd_txs {
+            let _ = tx.send(WorkerCmd::FreeSeqState(seq_id));
+        }
     }
 }
 
@@ -373,7 +743,7 @@ pub fn build_2d_comms(
 ) -> Result<(Vec<Vec<Arc<dyn Communicator>>>, Vec<Vec<Arc<dyn Communicator>>>)> {
     #[cfg(feature = "nccl")]
     {
-        // If all devices are distinct CUDA devices, use NCCL!
+        // If all devices are distinct CUDA devices, extract their exact streams for NCCL!
         let cuda_ords: Option<Vec<usize>> = backends
             .iter()
             .map(|b| match b.device_id() {
@@ -386,7 +756,6 @@ pub fn build_2d_comms(
             unique.sort_unstable();
             unique.dedup();
             if unique.len() == ords.len() && ords.len() > 1 {
-                // Note: for full 2D NCCL we create NCCL comms per TP row and per PP column.
                 let mut tp_comms: Vec<Vec<Arc<dyn Communicator>>> = Vec::with_capacity(pp_size);
                 for pp_r in 0..pp_size {
                     if tp_size == 1 {
@@ -395,7 +764,15 @@ pub fn build_2d_comms(
                         let streams = (0..tp_size)
                             .map(|tp_r| {
                                 let idx = pp_r * tp_size + tp_r;
-                                rinfer_cuda::CudaBackend::new(ords[idx]).map(|cb| cb.stream())
+                                let cb = backends[idx]
+                                    .as_any()
+                                    .downcast_ref::<rinfer_cuda::CudaBackend>()
+                                    .ok_or_else(|| {
+                                        RinferError::CommError(
+                                            "expected CudaBackend for NCCL TP comm".into(),
+                                        )
+                                    })?;
+                                Ok(cb.stream())
                             })
                             .collect::<Result<Vec<_>>>()?;
                         let nccl = rinfer_cuda::nccl::NcclCommunicator::from_streams(streams)?;
@@ -410,7 +787,15 @@ pub fn build_2d_comms(
                         let streams = (0..pp_size)
                             .map(|pp_r| {
                                 let idx = pp_r * tp_size + tp_r;
-                                rinfer_cuda::CudaBackend::new(ords[idx]).map(|cb| cb.stream())
+                                let cb = backends[idx]
+                                    .as_any()
+                                    .downcast_ref::<rinfer_cuda::CudaBackend>()
+                                    .ok_or_else(|| {
+                                        RinferError::CommError(
+                                            "expected CudaBackend for NCCL PP comm".into(),
+                                        )
+                                    })?;
+                                Ok(cb.stream())
                             })
                             .collect::<Result<Vec<_>>>()?;
                         let nccl = rinfer_cuda::nccl::NcclCommunicator::from_streams(streams)?;

@@ -75,11 +75,11 @@ fn build_test_engine() -> InferenceEngine {
     )
     .unwrap();
     let kv_pool = KvBlockPool::allocate(&*cpu, 1, 8, 2, 16, 8, DType::F32).unwrap();
-    let exec = Box::new(SingleDeviceExecutor {
+    let exec = Box::new(SingleDeviceExecutor::from_parts(
         model,
-        backend: Arc::clone(&cpu),
+        Arc::clone(&cpu),
         kv_pool,
-    });
+    ));
     let diff = Arc::new(DiffusionEngine::new_synthetic_flux(cpu, DType::F32).unwrap());
 
     InferenceEngine::start_with_executor(

@@ -214,11 +214,11 @@ async fn test_vlm_embedding_merge_mrope_and_apc_mm_hash() {
     )
     .unwrap();
     let kv_pool = KvBlockPool::allocate(&*cpu, 2, 16, 2, 16, 16, DType::F32).unwrap();
-    let exec = Box::new(SingleDeviceExecutor {
+    let exec = Box::new(SingleDeviceExecutor::from_parts(
         model,
-        backend: cpu.clone(),
+        cpu.clone(),
         kv_pool,
-    });
+    ));
 
     let vis_cfg = QwenVlVisionConfig {
         depth: 1,

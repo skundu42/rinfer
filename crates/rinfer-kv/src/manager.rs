@@ -1,6 +1,6 @@
 use crate::block_pool::KvBlockPool;
 use crate::prefix_cache::{hash_kv_block, BlockHash, PhysicalBlockAllocator};
-use rinfer_core::{ComputeBackend, DType, Result, RinferError, Shape};
+use rinfer_core::{ComputeBackend, Result, RinferError};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
@@ -294,6 +294,63 @@ impl KvCacheManager {
         self.sequences.get(&seq_id)
     }
 
+    /// Frees blocks and returns the physical block IDs for host swap-out across workers.
+    pub fn begin_swap_out_meta(&mut self, seq_id: u64) -> Result<Vec<u32>> {
+        let st = self
+            .sequences
+            .remove(&seq_id)
+            .ok_or_else(|| RinferError::InvalidArgument(format!("unknown seq_id {seq_id}")))?;
+        let active_blks: Vec<u32> = st
+            .block_table
+            .iter()
+            .copied()
+            .filter(|&b| b != u32::MAX)
+            .collect();
+        for &blk in &active_blks {
+            self.allocator.free_block(blk);
+        }
+        self.swapped.insert(
+            seq_id,
+            SwappedSequence {
+                num_blocks: active_blks.len(),
+                context_len: st.context_len,
+                last_full_hash: st.last_full_hash,
+                layer_blocks: Vec::new(),
+            },
+        );
+        Ok(active_blks)
+    }
+
+    /// Checks capacity for a swapped sequence, allocates new physical blocks, and returns them.
+    pub fn begin_swap_in_meta(&mut self, seq_id: u64) -> Result<Option<Vec<u32>>> {
+        let Some(sw) = self.swapped.get(&seq_id) else {
+            return Err(RinferError::InvalidArgument(format!(
+                "seq_id {seq_id} not swapped"
+            )));
+        };
+        if self.allocator.num_available_blocks() < sw.num_blocks {
+            return Ok(None);
+        }
+        let sw = self.swapped.remove(&seq_id).unwrap();
+        let mut new_table = Vec::with_capacity(sw.num_blocks);
+        for _ in 0..sw.num_blocks {
+            let blk = self.allocator.alloc_block().ok_or_else(|| {
+                RinferError::OutOfMemory("swap_in failed despite availability check".into())
+            })?;
+            new_table.push(blk);
+        }
+        self.sequences.insert(
+            seq_id,
+            SequenceKvState {
+                block_table: new_table.clone(),
+                context_len: sw.context_len,
+                cached_prefix_len: sw.context_len,
+                last_full_hash: sw.last_full_hash,
+            },
+        );
+        Ok(Some(new_table))
+    }
+
     /// Preempts `seq_id` by copying its active KV blocks to host CPU buffers and releasing GPU blocks.
     pub fn swap_out_sequence(
         &mut self,
@@ -305,36 +362,20 @@ impl KvCacheManager {
             .sequences
             .remove(&seq_id)
             .ok_or_else(|| RinferError::InvalidArgument(format!("unknown seq_id {seq_id}")))?;
-        backend.end_step_and_sync()?;
-
         let active_blks: Vec<u32> = st
             .block_table
             .iter()
             .copied()
             .filter(|&b| b != u32::MAX)
             .collect();
-        let elems_per_block = pool.num_kv_heads * pool.block_size * pool.head_dim;
-        let bytes_per_block = elems_per_block * pool.dtype.size_bytes();
-
-        let mut layer_blocks = Vec::with_capacity(pool.num_layers);
-        for l in 0..pool.num_layers {
-            let mut k_host = Vec::with_capacity(active_blks.len() * bytes_per_block);
-            let mut v_host = Vec::with_capacity(active_blks.len() * bytes_per_block);
-            for &blk in &active_blks {
-                let k_slice = pool.k_caches[l].slice_outer(blk as usize, blk as usize + 1)?;
-                let v_slice = pool.v_caches[l].slice_outer(blk as usize, blk as usize + 1)?;
-                k_host.extend_from_slice(&backend.copy_to_host(&k_slice)?);
-                v_host.extend_from_slice(&backend.copy_to_host(&v_slice)?);
-            }
-            layer_blocks.push((k_host, v_host));
-        }
-        for blk in active_blks {
+        let layer_blocks = pool.extract_blocks(backend, &active_blks)?;
+        for &blk in &active_blks {
             self.allocator.free_block(blk);
         }
         self.swapped.insert(
             seq_id,
             SwappedSequence {
-                num_blocks: st.block_table.len(),
+                num_blocks: active_blks.len(),
                 context_len: st.context_len,
                 last_full_hash: st.last_full_hash,
                 layer_blocks,
@@ -366,25 +407,7 @@ impl KvCacheManager {
             })?;
             new_table.push(blk);
         }
-
-        let elems_per_block = pool.num_kv_heads * pool.block_size * pool.head_dim;
-        let bytes_per_block = elems_per_block * pool.dtype.size_bytes();
-        let blk_shape = Shape::new(&[1, pool.num_kv_heads, pool.block_size, pool.head_dim])?;
-
-        for (l, (k_host, v_host)) in sw.layer_blocks.iter().enumerate() {
-            for (idx, &blk) in new_table.iter().enumerate() {
-                let off = idx * bytes_per_block;
-                let k_t =
-                    backend.from_host_bytes(&k_host[off..off + bytes_per_block], blk_shape, pool.dtype)?;
-                let v_t =
-                    backend.from_host_bytes(&v_host[off..off + bytes_per_block], blk_shape, pool.dtype)?;
-                let mut k_dst = pool.k_caches[l].slice_outer(blk as usize, blk as usize + 1)?;
-                let mut v_dst = pool.v_caches[l].slice_outer(blk as usize, blk as usize + 1)?;
-                backend.copy_tensor(&k_t, &mut k_dst)?;
-                backend.copy_tensor(&v_t, &mut v_dst)?;
-            }
-        }
-
+        pool.restore_blocks(backend, &new_table, &sw.layer_blocks)?;
         self.sequences.insert(
             seq_id,
             SequenceKvState {
@@ -394,7 +417,6 @@ impl KvCacheManager {
                 last_full_hash: sw.last_full_hash,
             },
         );
-        let _ = DType::F32;
         Ok(true)
     }
 }

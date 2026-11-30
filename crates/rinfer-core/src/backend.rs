@@ -67,6 +67,7 @@ impl Default for Conv2dParams {
 
 /// Core hardware abstraction implemented by CPU, Metal, and CUDA backends.
 pub trait ComputeBackend: Send + Sync {
+    fn as_any(&self) -> &dyn std::any::Any;
     fn device_id(&self) -> DeviceId;
     fn name(&self) -> &'static str;
     fn total_memory_bytes(&self) -> usize;

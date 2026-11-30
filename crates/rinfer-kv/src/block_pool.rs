@@ -189,4 +189,77 @@ impl KvBlockPool {
             })
             .sum()
     }
+
+    /// Extracts physical KV blocks `(k_host_bytes, v_host_bytes)` per `KvLayerSpec::Standard` layer.
+    pub fn extract_blocks(
+        &self,
+        backend: &dyn ComputeBackend,
+        blocks: &[u32],
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        backend.end_step_and_sync()?;
+        let mut out = Vec::with_capacity(self.num_layers);
+        for (l, spec) in self.layer_specs.iter().enumerate() {
+            match *spec {
+                KvLayerSpec::Standard {
+                    num_kv_heads,
+                    head_dim,
+                } => {
+                    let bytes_per_block =
+                        num_kv_heads * self.block_size * head_dim * self.dtype.size_bytes();
+                    let mut k_host = Vec::with_capacity(blocks.len() * bytes_per_block);
+                    let mut v_host = Vec::with_capacity(blocks.len() * bytes_per_block);
+                    for &blk in blocks {
+                        let k_slice = self.k_caches[l].slice_outer(blk as usize, blk as usize + 1)?;
+                        let v_slice = self.v_caches[l].slice_outer(blk as usize, blk as usize + 1)?;
+                        k_host.extend_from_slice(&backend.copy_to_host(&k_slice)?);
+                        v_host.extend_from_slice(&backend.copy_to_host(&v_slice)?);
+                    }
+                    out.push((k_host, v_host));
+                }
+                KvLayerSpec::SharedFrom(_) | KvLayerSpec::None => {
+                    out.push((Vec::new(), Vec::new()));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Restores host KV block bytes back onto physical blocks per `KvLayerSpec::Standard` layer.
+    pub fn restore_blocks(
+        &mut self,
+        backend: &dyn ComputeBackend,
+        blocks: &[u32],
+        layer_bytes: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<()> {
+        for (l, (k_host, v_host)) in layer_bytes.iter().enumerate() {
+            let KvLayerSpec::Standard {
+                num_kv_heads,
+                head_dim,
+            } = self.layer_specs[l]
+            else {
+                continue;
+            };
+            let bytes_per_block =
+                num_kv_heads * self.block_size * head_dim * self.dtype.size_bytes();
+            let blk_shape = Shape::new(&[1, num_kv_heads, self.block_size, head_dim])?;
+            for (idx, &blk) in blocks.iter().enumerate() {
+                let off = idx * bytes_per_block;
+                let k_t = backend.from_host_bytes(
+                    &k_host[off..off + bytes_per_block],
+                    blk_shape,
+                    self.dtype,
+                )?;
+                let v_t = backend.from_host_bytes(
+                    &v_host[off..off + bytes_per_block],
+                    blk_shape,
+                    self.dtype,
+                )?;
+                let mut k_dst = self.k_caches[l].slice_outer(blk as usize, blk as usize + 1)?;
+                let mut v_dst = self.v_caches[l].slice_outer(blk as usize, blk as usize + 1)?;
+                backend.copy_tensor(&k_t, &mut k_dst)?;
+                backend.copy_tensor(&v_t, &mut v_dst)?;
+            }
+        }
+        Ok(())
+    }
 }

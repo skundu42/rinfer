@@ -40,11 +40,13 @@ impl MultiHeadLatentAttn {
         v_head_dim: usize,
         rope_cfg: RopeConfig,
         rms_eps: f32,
+        tp_rank: usize,
+        tp_size: usize,
         backend: &dyn ComputeBackend,
         dt: DType,
         seed: u64,
     ) -> Result<Self> {
-        let make_w = |rows: usize, cols: usize, salt: u64| -> Result<Tensor> {
+        let make_full = |rows: usize, cols: usize, salt: u64| -> Vec<f32> {
             let n = rows * cols;
             let mut vals = Vec::with_capacity(n);
             let mut st = seed
@@ -57,7 +59,10 @@ impl MultiHeadLatentAttn {
                 let u = (((st >> 33) as f32) / (u32::MAX as f32)) * 2.0 - 1.0;
                 vals.push(u * sc * 0.4);
             }
-            let f = backend.from_host_bytes(bytemuck::cast_slice(&vals), Shape::new(&[rows, cols])?, DType::F32)?;
+            vals
+        };
+        let to_tensor = |vals: &[f32], rows: usize, cols: usize| -> Result<Tensor> {
+            let f = backend.from_host_bytes(bytemuck::cast_slice(vals), Shape::new(&[rows, cols])?, DType::F32)?;
             if dt == DType::F32 {
                 Ok(f)
             } else {
@@ -65,6 +70,27 @@ impl MultiHeadLatentAttn {
                 backend.cast_dtype(&f, &mut o)?;
                 Ok(o)
             }
+        };
+        let make_w = |rows: usize, cols: usize, salt: u64| -> Result<Tensor> {
+            to_tensor(&make_full(rows, cols, salt), rows, cols)
+        };
+        let tp_size = tp_size.max(1);
+        let full_heads = local_heads * tp_size;
+        let make_col = |full_rows: usize, cols: usize, salt: u64| -> Result<Tensor> {
+            let vals = make_full(full_rows, cols, salt);
+            let shard = full_rows / tp_size;
+            let r0 = tp_rank * shard;
+            to_tensor(&vals[r0 * cols..(r0 + shard) * cols], shard, cols)
+        };
+        let make_row = |rows: usize, full_cols: usize, salt: u64| -> Result<Tensor> {
+            let vals = make_full(rows, full_cols, salt);
+            let shard = full_cols / tp_size;
+            let c0 = tp_rank * shard;
+            let mut sub = Vec::with_capacity(rows * shard);
+            for r in 0..rows {
+                sub.extend_from_slice(&vals[r * full_cols + c0..r * full_cols + c0 + shard]);
+            }
+            to_tensor(&sub, rows, shard)
         };
         let ones = |n: usize| -> Result<Tensor> {
             let f = backend.from_host_bytes(bytemuck::cast_slice(&vec![1.0f32; n]), Shape::new(&[n])?, DType::F32)?;
@@ -81,11 +107,11 @@ impl MultiHeadLatentAttn {
                 None,
                 Some(Linear::from_dense(make_w(qr, hidden_size, 1)?, None, ParallelMode::Replicated)?),
                 Some(ones(qr)?),
-                Some(Linear::from_dense(make_w(local_heads * qk_hd, qr, 2)?, None, ParallelMode::Replicated)?),
+                Some(Linear::from_dense(make_col(full_heads * qk_hd, qr, 2)?, None, ParallelMode::ColumnParallel)?),
             )
         } else {
             (
-                Some(Linear::from_dense(make_w(local_heads * qk_hd, hidden_size, 3)?, None, ParallelMode::Replicated)?),
+                Some(Linear::from_dense(make_col(full_heads * qk_hd, hidden_size, 3)?, None, ParallelMode::ColumnParallel)?),
                 None,
                 None,
                 None,
@@ -114,14 +140,14 @@ impl MultiHeadLatentAttn {
             )?,
             kv_a_layernorm: ones(kv_lora_rank)?,
             kv_b_proj: Linear::from_dense(
-                make_w(local_heads * (qk_nope_head_dim + v_head_dim), kv_lora_rank, 5)?,
+                make_col(full_heads * (qk_nope_head_dim + v_head_dim), kv_lora_rank, 5)?,
                 None,
-                ParallelMode::Replicated,
+                ParallelMode::ColumnParallel,
             )?,
             o_proj: Linear::from_dense(
-                make_w(hidden_size, local_heads * v_head_dim, 6)?,
+                make_row(hidden_size, full_heads * v_head_dim, 6)?,
                 None,
-                ParallelMode::Replicated,
+                ParallelMode::RowParallel,
             )?,
             rms_eps,
         })
