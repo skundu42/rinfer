@@ -27,8 +27,13 @@ struct StepScratchpad {
     ids_buf: Tensor,
     pos_buf: Tensor,
     slot_buf: Tensor,
+    prefill_q_starts_buf: Tensor,
+    prefill_seq_lens_buf: Tensor,
+    prefill_bt_buf: Tensor,
     decode_ctx_lens_buf: Tensor,
     decode_bt_buf: Tensor,
+    select_idx_buf: Tensor,
+    argmax_ids_buf: Tensor,
     norm_buf: Tensor,
     qkv_buf: Tensor,
     q_buf: Tensor,
@@ -75,8 +80,13 @@ impl StepScratchpad {
             ids_buf: b.alloc(Shape::new(&[cap_t])?, DType::U32)?,
             pos_buf: b.alloc(Shape::new(&[cap_t])?, DType::I32)?,
             slot_buf: b.alloc(Shape::new(&[cap_t])?, DType::I32)?,
+            prefill_q_starts_buf: b.alloc(Shape::new(&[cap_t + 1])?, DType::I32)?,
+            prefill_seq_lens_buf: b.alloc(Shape::new(&[cap_t])?, DType::I32)?,
+            prefill_bt_buf: b.alloc(Shape::new(&[cap_t * mb])?, DType::I32)?,
             decode_ctx_lens_buf: b.alloc(Shape::new(&[cap_t])?, DType::I32)?,
             decode_bt_buf: b.alloc(Shape::new(&[cap_t * mb])?, DType::I32)?,
+            select_idx_buf: b.alloc(Shape::new(&[cap_t])?, DType::U32)?,
+            argmax_ids_buf: b.alloc(Shape::new(&[cap_t])?, DType::U32)?,
             norm_buf: b.alloc(Shape::new(&[cap_t, h])?, dt)?,
             qkv_buf: b.alloc(Shape::new(&[cap_t, qd + 2 * kvd])?, dt)?,
             q_buf: b.alloc(Shape::new(&[cap_t, qd])?, dt)?,
@@ -1147,9 +1157,10 @@ impl StandardGqaLayer {
         let kv_dim = self.local_kv_heads * hd;
         let p_toks = batch.num_prefill_tokens;
 
-        let mut q_buf = q_scratch.view_reshape(&[t * q_scratch.shape.dim(1)?])?.slice_outer(0, t * q_dim)?.view_reshape(&[t, q_dim])?;
-        let mut k_buf = k_scratch.view_reshape(&[t * k_scratch.shape.dim(1)?])?.slice_outer(0, t * kv_dim)?.view_reshape(&[t, kv_dim])?;
-        let mut v_buf = v_scratch.view_reshape(&[t * v_scratch.shape.dim(1)?])?.slice_outer(0, t * kv_dim)?.view_reshape(&[t, kv_dim])?;
+        let has_lora = batch.lora_ids.is_some() && !lora_reg.is_empty();
+        let mut q_buf;
+        let mut k_buf;
+        let mut v_buf;
         let attn_out = attn_scratch.view_reshape(&[t * attn_scratch.shape.dim(1)?])?.slice_outer(0, t * q_dim)?.view_reshape(&[t, q_dim])?;
 
         match &self.qkv {
@@ -1160,19 +1171,43 @@ impl StandardGqaLayer {
                     .slice_outer(0, t * total_qkv)?
                     .view_reshape(&[t, total_qkv])?;
                 lin.forward(b, tp_comm, norm_buf, &mut qkv_buf)?;
-                b.split_qkv(&qkv_buf, q_dim, kv_dim, kv_dim, &mut q_buf, &mut k_buf, &mut v_buf)?;
+                let elem_b = dt.size_bytes();
+                let zero_copy_views = t == 1
+                    && !has_lora
+                    && ((q_dim * elem_b) & 15) == 0
+                    && ((kv_dim * elem_b) & 15) == 0;
+                if zero_copy_views {
+                    let qkv_1d = qkv_buf.view_reshape(&[total_qkv])?;
+                    q_buf = qkv_1d.slice_outer(0, q_dim)?.view_reshape(&[1, q_dim])?;
+                    k_buf = qkv_1d.slice_outer(q_dim, q_dim + kv_dim)?.view_reshape(&[1, kv_dim])?;
+                    v_buf = qkv_1d.slice_outer(q_dim + kv_dim, total_qkv)?.view_reshape(&[1, kv_dim])?;
+                } else {
+                    q_buf = q_scratch.view_reshape(&[t * q_scratch.shape.dim(1)?])?.slice_outer(0, t * q_dim)?.view_reshape(&[t, q_dim])?;
+                    k_buf = k_scratch.view_reshape(&[t * k_scratch.shape.dim(1)?])?.slice_outer(0, t * kv_dim)?.view_reshape(&[t, kv_dim])?;
+                    v_buf = v_scratch.view_reshape(&[t * v_scratch.shape.dim(1)?])?.slice_outer(0, t * kv_dim)?.view_reshape(&[t, kv_dim])?;
+                    b.split_qkv(&qkv_buf, q_dim, kv_dim, kv_dim, &mut q_buf, &mut k_buf, &mut v_buf)?;
+                }
             }
             QkvProj::Unfused { q, k, v } => {
+                q_buf = q_scratch.view_reshape(&[t * q_scratch.shape.dim(1)?])?.slice_outer(0, t * q_dim)?.view_reshape(&[t, q_dim])?;
+                k_buf = k_scratch.view_reshape(&[t * k_scratch.shape.dim(1)?])?.slice_outer(0, t * kv_dim)?.view_reshape(&[t, kv_dim])?;
+                v_buf = v_scratch.view_reshape(&[t * v_scratch.shape.dim(1)?])?.slice_outer(0, t * kv_dim)?.view_reshape(&[t, kv_dim])?;
                 q.forward(b, tp_comm, norm_buf, &mut q_buf)?;
                 k.forward(b, tp_comm, norm_buf, &mut k_buf)?;
                 v.forward(b, tp_comm, norm_buf, &mut v_buf)?;
             }
             QkvProj::KEqV { q, k } => {
+                q_buf = q_scratch.view_reshape(&[t * q_scratch.shape.dim(1)?])?.slice_outer(0, t * q_dim)?.view_reshape(&[t, q_dim])?;
+                k_buf = k_scratch.view_reshape(&[t * k_scratch.shape.dim(1)?])?.slice_outer(0, t * kv_dim)?.view_reshape(&[t, kv_dim])?;
+                v_buf = v_scratch.view_reshape(&[t * v_scratch.shape.dim(1)?])?.slice_outer(0, t * kv_dim)?.view_reshape(&[t, kv_dim])?;
                 q.forward(b, tp_comm, norm_buf, &mut q_buf)?;
                 k.forward(b, tp_comm, norm_buf, &mut k_buf)?;
                 b.copy_tensor(&k_buf, &mut v_buf)?;
             }
             QkvProj::QOnlySharedKv(q) => {
+                q_buf = q_scratch.view_reshape(&[t * q_scratch.shape.dim(1)?])?.slice_outer(0, t * q_dim)?.view_reshape(&[t, q_dim])?;
+                k_buf = k_scratch.view_reshape(&[t * k_scratch.shape.dim(1)?])?.slice_outer(0, t * kv_dim)?.view_reshape(&[t, kv_dim])?;
+                v_buf = v_scratch.view_reshape(&[t * v_scratch.shape.dim(1)?])?.slice_outer(0, t * kv_dim)?.view_reshape(&[t, kv_dim])?;
                 q.forward(b, tp_comm, norm_buf, &mut q_buf)?;
             }
         }
@@ -1625,6 +1660,7 @@ impl DecoderTransformer {
         let p_toks = batch.num_prefill_tokens;
         let d_seqs = batch.num_decode_seqs;
         let d_max_blocks = batch.decode_max_blocks.max(1);
+        let req_blocks = d_max_blocks.max(batch.prefill_max_blocks).max(1);
         let inter_local = (self.config.intermediate_size / self.tp_comm.world_size()).max(1);
 
         let mut scratch_guard = self.scratch.lock().map_err(|_| {
@@ -1633,7 +1669,7 @@ impl DecoderTransformer {
         let need_realloc = match scratch_guard.as_ref() {
             Some(s) => !s.matches(
                 t,
-                d_max_blocks,
+                req_blocks,
                 h,
                 self.max_q_dim,
                 self.max_kv_dim,
@@ -1648,7 +1684,7 @@ impl DecoderTransformer {
                 b.clear_captured_graphs();
             }
             let cap_t = t.max(16);
-            let mb_cap = d_max_blocks.max(16);
+            let mb_cap = req_blocks.max(16);
             *scratch_guard = Some(StepScratchpad::new(
                 b,
                 cap_t,
@@ -1686,23 +1722,18 @@ impl DecoderTransformer {
 
         let prefill_meta = if p_toks > 0 {
             let num_p_seqs = batch.prefill_seq_lens.len();
-            Some((
-                b.from_host_bytes(
-                    bytemuck::cast_slice(&batch.prefill_query_start_loc),
-                    Shape::new(&[num_p_seqs + 1])?,
-                    DType::I32,
-                )?,
-                b.from_host_bytes(
-                    bytemuck::cast_slice(&batch.prefill_seq_lens),
-                    Shape::new(&[num_p_seqs])?,
-                    DType::I32,
-                )?,
-                b.from_host_bytes(
-                    bytemuck::cast_slice(&batch.prefill_block_tables),
-                    Shape::new(&[num_p_seqs, batch.prefill_max_blocks.max(1)])?,
-                    DType::I32,
-                )?,
-            ))
+            let p_mb = batch.prefill_max_blocks.max(1);
+            let mut qs_t = sp.prefill_q_starts_buf.slice_outer(0, num_p_seqs + 1)?;
+            b.write_host_bytes(&mut qs_t, bytemuck::cast_slice(&batch.prefill_query_start_loc))?;
+            let mut sl_t = sp.prefill_seq_lens_buf.slice_outer(0, num_p_seqs)?;
+            b.write_host_bytes(&mut sl_t, bytemuck::cast_slice(&batch.prefill_seq_lens))?;
+            let bt_needed = num_p_seqs * p_mb;
+            let mut p_bt_flat = sp.prefill_bt_buf.slice_outer(0, bt_needed)?;
+            if !batch.prefill_block_tables.is_empty() {
+                b.write_host_bytes(&mut p_bt_flat, bytemuck::cast_slice(&batch.prefill_block_tables))?;
+            }
+            let p_bt_2d = p_bt_flat.view_reshape(&[num_p_seqs, p_mb])?;
+            Some((qs_t, sl_t, p_bt_2d))
         } else {
             None
         };
@@ -1780,15 +1811,27 @@ impl DecoderTransformer {
         let mut up_tmp = sp.up_tmp.slice_outer(0, t)?;
         let mut mlp_act = sp.mlp_act.slice_outer(0, t)?;
 
+        let mut pending_residual = false;
         for (local_l, layer) in self.layers.iter().enumerate() {
             let global_l = self.start_layer + local_l;
-            b.rmsnorm(
-                &hidden,
-                &layer.input_layernorm,
-                self.config.rms_norm_eps,
-                self.config.rms_norm_offset,
-                &mut norm_buf,
-            )?;
+            if pending_residual {
+                b.add_rmsnorm(
+                    &mut hidden,
+                    &proj_out,
+                    &layer.input_layernorm,
+                    self.config.rms_norm_eps,
+                    self.config.rms_norm_offset,
+                    &mut norm_buf,
+                )?;
+            } else {
+                b.rmsnorm(
+                    &hidden,
+                    &layer.input_layernorm,
+                    self.config.rms_norm_eps,
+                    self.config.rms_norm_offset,
+                    &mut norm_buf,
+                )?;
+            }
 
             match &layer.token_mixer {
                 TokenMixer::StandardGqa(gqa) => gqa.forward(
@@ -1949,7 +1992,12 @@ impl DecoderTransformer {
                 }
             }
 
-            if let Some(post_ffn) = &layer.post_feedforward_layernorm {
+            let has_post = layer.post_feedforward_layernorm.is_some();
+            let has_scale = layer
+                .layer_scalar
+                .is_some_and(|ls| (ls - 1.0).abs() > 1e-6);
+            if has_post {
+                let post_ffn = layer.post_feedforward_layernorm.as_ref().unwrap();
                 let tmp = proj_out.clone();
                 b.rmsnorm(
                     &tmp,
@@ -1959,15 +2007,23 @@ impl DecoderTransformer {
                     &mut proj_out,
                 )?;
             }
-            b.add_inplace(&mut hidden, &proj_out)?;
-            if let Some(ls) = layer.layer_scalar {
-                if (ls - 1.0).abs() > 1e-6 {
-                    b.scale_inplace(&mut hidden, ls)?;
+            if has_post || has_scale {
+                b.add_inplace(&mut hidden, &proj_out)?;
+                if let Some(ls) = layer.layer_scalar {
+                    if (ls - 1.0).abs() > 1e-6 {
+                        b.scale_inplace(&mut hidden, ls)?;
+                    }
                 }
+                pending_residual = false;
+            } else {
+                pending_residual = true;
             }
         }
 
         if self.pp_comm.rank() + 1 < self.pp_comm.world_size() {
+            if pending_residual {
+                b.add_inplace(&mut hidden, &proj_out)?;
+            }
             self.pp_comm.send(b, &hidden, self.pp_comm.rank() + 1)?;
             b.end_step_and_sync()?;
             return Ok((None, None));
@@ -1975,6 +2031,9 @@ impl DecoderTransformer {
 
         let norm = self.final_norm.as_ref().unwrap();
         if mode == ForwardOutMode::AllHiddenF32 {
+            if pending_residual {
+                b.add_inplace(&mut hidden, &proj_out)?;
+            }
             let mut normed_all = b.alloc(Shape::new(&[t, h])?, dt)?;
             b.rmsnorm(
                 &hidden,
@@ -1997,33 +2056,52 @@ impl DecoderTransformer {
 
         let num_out = batch.last_token_indices.len();
         if num_out == 0 {
+            if pending_residual {
+                b.add_inplace(&mut hidden, &proj_out)?;
+            }
             b.end_step_and_sync()?;
             return Ok((None, None));
         }
 
-        let selected_hidden =
-            if num_out == t && batch.last_token_indices.iter().enumerate().all(|(i, &idx)| i == idx) {
-                hidden
-            } else {
-                let idx_u32: Vec<u32> = batch.last_token_indices.iter().map(|&i| i as u32).collect();
-                let idx_t = b.from_host_bytes(
-                    bytemuck::cast_slice(&idx_u32),
-                    Shape::new(&[num_out])?,
-                    DType::U32,
-                )?;
-                let mut sel = b.alloc(Shape::new(&[num_out, h])?, dt)?;
-                b.select_rows(&hidden, &idx_t, &mut sel)?;
-                sel
-            };
-
+        let is_identity_all = num_out == t
+            && batch.last_token_indices.iter().enumerate().all(|(i, &idx)| i == idx);
         let mut normed_last = sp.final_norm_buf.slice_outer(0, num_out)?;
-        b.rmsnorm(
-            &selected_hidden,
-            norm,
-            self.config.rms_norm_eps,
-            self.config.rms_norm_offset,
-            &mut normed_last,
-        )?;
+        if is_identity_all {
+            if pending_residual {
+                b.add_rmsnorm(
+                    &mut hidden,
+                    &proj_out,
+                    norm,
+                    self.config.rms_norm_eps,
+                    self.config.rms_norm_offset,
+                    &mut normed_last,
+                )?;
+            } else {
+                b.rmsnorm(
+                    &hidden,
+                    norm,
+                    self.config.rms_norm_eps,
+                    self.config.rms_norm_offset,
+                    &mut normed_last,
+                )?;
+            }
+        } else {
+            if pending_residual {
+                b.add_inplace(&mut hidden, &proj_out)?;
+            }
+            let idx_u32: Vec<u32> = batch.last_token_indices.iter().map(|&i| i as u32).collect();
+            let mut idx_t = sp.select_idx_buf.slice_outer(0, num_out)?;
+            b.write_host_bytes(&mut idx_t, bytemuck::cast_slice(&idx_u32))?;
+            let mut sel = sp.norm_buf.slice_outer(0, num_out)?;
+            b.select_rows(&hidden, &idx_t, &mut sel)?;
+            b.rmsnorm(
+                &sel,
+                norm,
+                self.config.rms_norm_eps,
+                self.config.rms_norm_offset,
+                &mut normed_last,
+            )?;
+        }
 
         if mode == ForwardOutMode::ScoreF32 {
             let Some(score_head) = &self.score_head else {
@@ -2087,7 +2165,15 @@ impl DecoderTransformer {
         };
         let b = self.backend.as_ref();
         let num_out = logits_dt.shape.dim(0)?;
-        let mut out_ids = b.alloc(Shape::new(&[num_out])?, DType::U32)?;
+        let mut out_ids = {
+            let guard = self.scratch.lock().map_err(|_| {
+                RinferError::BackendError("transformer scratchpad mutex poisoned".into())
+            })?;
+            match guard.as_ref() {
+                Some(sp) if sp.cap_t >= num_out => sp.argmax_ids_buf.slice_outer(0, num_out)?,
+                _ => b.alloc(Shape::new(&[num_out])?, DType::U32)?,
+            }
+        };
         b.argmax_rows(&logits_dt, &mut out_ids)?;
         b.end_step_and_sync()?;
         let bytes = b.copy_to_host(&out_ids)?;

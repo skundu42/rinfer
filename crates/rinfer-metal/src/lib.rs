@@ -572,8 +572,8 @@ mod backend_impl {
             };
             self.ctx.dispatch(
                 "embedding_gather_kernel",
-                mtl_size(hidden.div_ceil(16), num_tokens.div_ceil(16), 1),
-                mtl_size(16, 16, 1),
+                mtl_size(hidden.div_ceil(256), num_tokens, 1),
+                mtl_size(256, 1, 1),
                 |enc| unsafe {
                     let _ = set_tensor(enc, table, 0);
                     let _ = set_tensor(enc, token_ids, 1);
@@ -602,6 +602,60 @@ mod backend_impl {
                 out_dtype: dtype_code(out.dtype)?,
             };
             if m == 1 {
+                let same_16bit = a.dtype == b_t.dtype && b_t.dtype == out.dtype && (k & 7) == 0;
+                if same_16bit && a.dtype == DType::BF16 {
+                    if n <= 2048 {
+                        return self.ctx.dispatch(
+                            "gemv_bf16_m1_smalln",
+                            mtl_size(n.div_ceil(4), 1, 1),
+                            mtl_size(32, 2, 1),
+                            |enc| unsafe {
+                                let _ = set_tensor(enc, a, 0);
+                                let _ = set_tensor(enc, b_t, 1);
+                                let _ = set_tensor(enc, out, 2);
+                                set_bytes(enc, &p, 3);
+                            },
+                        );
+                    } else {
+                        return self.ctx.dispatch(
+                            "gemv_bf16_m1_largen",
+                            mtl_size(n.div_ceil(8), 1, 1),
+                            mtl_size(32, 2, 1),
+                            |enc| unsafe {
+                                let _ = set_tensor(enc, a, 0);
+                                let _ = set_tensor(enc, b_t, 1);
+                                let _ = set_tensor(enc, out, 2);
+                                set_bytes(enc, &p, 3);
+                            },
+                        );
+                    }
+                } else if same_16bit && a.dtype == DType::F16 {
+                    if n <= 2048 {
+                        return self.ctx.dispatch(
+                            "gemv_f16_m1_smalln",
+                            mtl_size(n.div_ceil(4), 1, 1),
+                            mtl_size(32, 2, 1),
+                            |enc| unsafe {
+                                let _ = set_tensor(enc, a, 0);
+                                let _ = set_tensor(enc, b_t, 1);
+                                let _ = set_tensor(enc, out, 2);
+                                set_bytes(enc, &p, 3);
+                            },
+                        );
+                    } else {
+                        return self.ctx.dispatch(
+                            "gemv_f16_m1_largen",
+                            mtl_size(n.div_ceil(8), 1, 1),
+                            mtl_size(32, 2, 1),
+                            |enc| unsafe {
+                                let _ = set_tensor(enc, a, 0);
+                                let _ = set_tensor(enc, b_t, 1);
+                                let _ = set_tensor(enc, out, 2);
+                                set_bytes(enc, &p, 3);
+                            },
+                        );
+                    }
+                }
                 self.ctx.dispatch(
                     "gemv_generic",
                     mtl_size(n.div_ceil(16), 1, 1),
@@ -650,6 +704,60 @@ mod backend_impl {
                     },
                 )
             } else {
+                let fast_16bit = a.dtype == b_t.dtype && b_t.dtype == out.dtype && (k & 3) == 0;
+                if fast_16bit && a.dtype == DType::BF16 {
+                    if m <= 48 {
+                        return self.ctx.dispatch(
+                            "gemm_bf16_32x64",
+                            mtl_size(n.div_ceil(64), m.div_ceil(32), 1),
+                            mtl_size(128, 1, 1),
+                            |enc| unsafe {
+                                let _ = set_tensor(enc, a, 0);
+                                let _ = set_tensor(enc, b_t, 1);
+                                let _ = set_tensor(enc, out, 2);
+                                set_bytes(enc, &p, 3);
+                            },
+                        );
+                    } else {
+                        return self.ctx.dispatch(
+                            "gemm_bf16_64x64",
+                            mtl_size(n.div_ceil(64), m.div_ceil(64), 1),
+                            mtl_size(128, 1, 1),
+                            |enc| unsafe {
+                                let _ = set_tensor(enc, a, 0);
+                                let _ = set_tensor(enc, b_t, 1);
+                                let _ = set_tensor(enc, out, 2);
+                                set_bytes(enc, &p, 3);
+                            },
+                        );
+                    }
+                } else if fast_16bit && a.dtype == DType::F16 {
+                    if m <= 48 {
+                        return self.ctx.dispatch(
+                            "gemm_f16_32x64",
+                            mtl_size(n.div_ceil(64), m.div_ceil(32), 1),
+                            mtl_size(128, 1, 1),
+                            |enc| unsafe {
+                                let _ = set_tensor(enc, a, 0);
+                                let _ = set_tensor(enc, b_t, 1);
+                                let _ = set_tensor(enc, out, 2);
+                                set_bytes(enc, &p, 3);
+                            },
+                        );
+                    } else {
+                        return self.ctx.dispatch(
+                            "gemm_f16_64x64",
+                            mtl_size(n.div_ceil(64), m.div_ceil(64), 1),
+                            mtl_size(128, 1, 1),
+                            |enc| unsafe {
+                                let _ = set_tensor(enc, a, 0);
+                                let _ = set_tensor(enc, b_t, 1);
+                                let _ = set_tensor(enc, out, 2);
+                                set_bytes(enc, &p, 3);
+                            },
+                        );
+                    }
+                }
                 let kernel = match (a.dtype, b_t.dtype) {
                     (DType::F32, DType::F32) => "gemm_f32_f32",
                     (DType::F16, DType::F16) => "gemm_f16_f16",
@@ -1093,7 +1201,7 @@ mod backend_impl {
             let rank = gate_up.shape.rank();
             let inter = out.shape.dim(rank - 1)?;
             let rows = out.numel() / inter;
-            if rows == 0 {
+            if rows == 0 || inter == 0 {
                 return Ok(());
             }
             let p = ActMulParams {
@@ -1102,10 +1210,18 @@ mod backend_impl {
                 in_dtype: dtype_code(gate_up.dtype)?,
                 out_dtype: dtype_code(out.dtype)?,
             };
+            let work_items = if gate_up.dtype == out.dtype
+                && (gate_up.dtype == DType::BF16 || gate_up.dtype == DType::F16)
+                && (inter & 3) == 0
+            {
+                rows * (inter >> 2)
+            } else {
+                rows * inter
+            };
             self.ctx.dispatch(
-                "silu_mul_kernel",
-                mtl_size(inter.div_ceil(16), rows.div_ceil(16), 1),
-                mtl_size(16, 16, 1),
+                "silu_mul_1d_kernel",
+                mtl_size(work_items.div_ceil(256), 1, 1),
+                mtl_size(256, 1, 1),
                 |enc| unsafe {
                     let _ = set_tensor(enc, gate_up, 0);
                     let _ = set_tensor(enc, out, 1);
@@ -1118,7 +1234,7 @@ mod backend_impl {
             let rank = gate_up.shape.rank();
             let inter = out.shape.dim(rank - 1)?;
             let rows = out.numel() / inter;
-            if rows == 0 {
+            if rows == 0 || inter == 0 {
                 return Ok(());
             }
             let p = ActMulParams {
@@ -1127,10 +1243,18 @@ mod backend_impl {
                 in_dtype: dtype_code(gate_up.dtype)?,
                 out_dtype: dtype_code(out.dtype)?,
             };
+            let work_items = if gate_up.dtype == out.dtype
+                && (gate_up.dtype == DType::BF16 || gate_up.dtype == DType::F16)
+                && (inter & 3) == 0
+            {
+                rows * (inter >> 2)
+            } else {
+                rows * inter
+            };
             self.ctx.dispatch(
-                "gelu_mul_kernel",
-                mtl_size(inter.div_ceil(16), rows.div_ceil(16), 1),
-                mtl_size(16, 16, 1),
+                "gelu_mul_1d_kernel",
+                mtl_size(work_items.div_ceil(256), 1, 1),
+                mtl_size(256, 1, 1),
                 |enc| unsafe {
                     let _ = set_tensor(enc, gate_up, 0);
                     let _ = set_tensor(enc, out, 1);
@@ -1356,6 +1480,43 @@ mod backend_impl {
             if out_ids.numel() != rows || out_ids.dtype != DType::U32 {
                 return Err(RinferError::ShapeMismatch("argmax_rows mismatch".into()));
             }
+            if cols >= 4096 {
+                let num_parts = 64usize;
+                let part_vals = self.alloc(Shape::from_dims(&[rows, num_parts]), DType::F32)?;
+                let part_ids = self.alloc(Shape::from_dims(&[rows, num_parts]), DType::U32)?;
+                let p_part = ArgmaxRowsParams {
+                    rows: rows as u32,
+                    cols: cols as u32,
+                    logits_dtype: dtype_code(logits.dtype)?,
+                };
+                self.ctx.dispatch(
+                    "argmax_rows_part_kernel",
+                    mtl_size(num_parts, rows, 1),
+                    mtl_size(256, 1, 1),
+                    |enc| unsafe {
+                        let _ = set_tensor(enc, logits, 0);
+                        let _ = set_tensor(enc, &part_vals, 1);
+                        let _ = set_tensor(enc, &part_ids, 2);
+                        set_bytes(enc, &p_part, 3);
+                    },
+                )?;
+                let p_red = ArgmaxRowsParams {
+                    rows: rows as u32,
+                    cols: num_parts as u32,
+                    logits_dtype: 0,
+                };
+                return self.ctx.dispatch(
+                    "argmax_rows_reduce_kernel",
+                    mtl_size(rows, 1, 1),
+                    mtl_size(64, 1, 1),
+                    |enc| unsafe {
+                        let _ = set_tensor(enc, &part_vals, 0);
+                        let _ = set_tensor(enc, &part_ids, 1);
+                        let _ = set_tensor(enc, out_ids, 2);
+                        set_bytes(enc, &p_red, 3);
+                    },
+                );
+            }
             let p = ArgmaxRowsParams {
                 rows: rows as u32,
                 cols: cols as u32,
@@ -1444,8 +1605,50 @@ mod backend_impl {
             // Read CPU-written context_lens directly from StorageModeShared without breaking command batching.
             let ctx_lens_slice = read_shared_i32_slice(context_lens)?;
             let max_ctx = ctx_lens_slice.iter().copied().max().unwrap_or(0).max(0) as usize;
-            let partition_size = if num_seqs <= 4 { 128usize } else { 256usize };
             let (ks, vs) = kv_scale.unwrap_or((1.0, 1.0));
+
+            let fast_4sg = max_ctx <= 512
+                && max_ctx >= 16
+                && num_seqs <= 8
+                && (k_cache.dtype == DType::BF16 || k_cache.dtype == DType::F16)
+                && head_dim <= 128
+                && (head_dim & 3) == 0;
+            if fast_4sg {
+                let p = PagedAttnParams {
+                    num_seqs: num_seqs as u32,
+                    num_q_heads: num_q_heads as u32,
+                    num_kv_heads: num_kv_heads as u32,
+                    head_dim: head_dim as u32,
+                    block_size: block_size as u32,
+                    max_num_blocks: max_num_blocks as u32,
+                    sliding_window: sliding_window.unwrap_or(0) as u32,
+                    scale,
+                    logit_softcap: logit_softcap.unwrap_or(0.0),
+                    k_scale: ks,
+                    v_scale: vs,
+                    q_dtype: dtype_code(q.dtype)?,
+                    kv_dtype: dtype_code(k_cache.dtype)?,
+                    out_dtype: dtype_code(out.dtype)?,
+                    partition_size: max_ctx as u32,
+                    max_num_partitions: 1,
+                };
+                return self.ctx.dispatch(
+                    "paged_attention_v1_4sg",
+                    mtl_size(num_q_heads, num_seqs, 1),
+                    mtl_size(128, 1, 1),
+                    |enc| unsafe {
+                        let _ = set_tensor(enc, q, 0);
+                        let _ = set_tensor(enc, k_cache, 1);
+                        let _ = set_tensor(enc, v_cache, 2);
+                        let _ = set_tensor(enc, block_tables, 3);
+                        let _ = set_tensor(enc, context_lens, 4);
+                        let _ = set_tensor(enc, out, 5);
+                        set_bytes(enc, &p, 6);
+                    },
+                );
+            }
+
+            let partition_size = if num_seqs <= 4 { 128usize } else { 256usize };
 
             if max_ctx <= partition_size {
                 let p = PagedAttnParams {

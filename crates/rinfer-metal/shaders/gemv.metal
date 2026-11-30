@@ -288,3 +288,164 @@ kernel void gemv_batched_16(
 ) {
     gemv_batched_impl<16>(A, B, C, p, tgid, tid);
 }
+
+// Specialized branch-free M == 1 GEMV for N <= 2048: 2 rows/simdgroup, 2 simdgroups/TG (4 rows/TG).
+// Grid: (ceil(N / 4), 1, 1), Threadgroup: (32, 2, 1). Requires (K & 7) == 0.
+template<typename ElemT, typename Vec4T>
+inline void gemv_m1_smalln_impl(
+    device const ElemT* A,
+    device const ElemT* B,
+    device ElemT* C,
+    constant GemvParams& p,
+    uint2 tgid,
+    uint2 tid
+) {
+    uint n0 = tgid.x * 4u + tid.y * 2u;
+    if (n0 >= p.N) return;
+    uint lane = tid.x;
+    uint k4 = p.K >> 2;
+    device const Vec4T* a4 = reinterpret_cast<device const Vec4T*>(A);
+    device const Vec4T* b0 = reinterpret_cast<device const Vec4T*>(B + n0 * p.K);
+
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+
+    if (n0 + 1u < p.N) {
+        device const Vec4T* b1 = reinterpret_cast<device const Vec4T*>(B + (n0 + 1u) * p.K);
+        for (uint i = lane * 2u; i < k4; i += 64u) {
+            float4 va0 = float4(a4[i]);
+            float4 va1 = float4(a4[i + 1u]);
+            sum0 += dot(va0, float4(b0[i])) + dot(va1, float4(b0[i + 1u]));
+            sum1 += dot(va0, float4(b1[i])) + dot(va1, float4(b1[i + 1u]));
+        }
+        sum0 = simd_sum(sum0);
+        sum1 = simd_sum(sum1);
+        if (lane == 0u) {
+            C[n0] = ElemT(sum0);
+            C[n0 + 1u] = ElemT(sum1);
+        }
+    } else {
+        for (uint i = lane * 2u; i < k4; i += 64u) {
+            float4 va0 = float4(a4[i]);
+            float4 va1 = float4(a4[i + 1u]);
+            sum0 += dot(va0, float4(b0[i])) + dot(va1, float4(b0[i + 1u]));
+        }
+        sum0 = simd_sum(sum0);
+        if (lane == 0u) {
+            C[n0] = ElemT(sum0);
+        }
+    }
+}
+
+// Specialized branch-free M == 1 GEMV for N > 2048: 4 rows/simdgroup, 2 simdgroups/TG (8 rows/TG).
+// Grid: (ceil(N / 8), 1, 1), Threadgroup: (32, 2, 1). Requires (K & 7) == 0.
+template<typename ElemT, typename Vec4T>
+inline void gemv_m1_largen_impl(
+    device const ElemT* A,
+    device const ElemT* B,
+    device ElemT* C,
+    constant GemvParams& p,
+    uint2 tgid,
+    uint2 tid
+) {
+    uint n0 = tgid.x * 8u + tid.y * 4u;
+    if (n0 >= p.N) return;
+    uint lane = tid.x;
+    uint k4 = p.K >> 2;
+    device const Vec4T* a4 = reinterpret_cast<device const Vec4T*>(A);
+
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+    float sum2 = 0.0f;
+    float sum3 = 0.0f;
+
+    if (n0 + 3u < p.N) {
+        device const Vec4T* b0 = reinterpret_cast<device const Vec4T*>(B + n0 * p.K);
+        device const Vec4T* b1 = reinterpret_cast<device const Vec4T*>(B + (n0 + 1u) * p.K);
+        device const Vec4T* b2 = reinterpret_cast<device const Vec4T*>(B + (n0 + 2u) * p.K);
+        device const Vec4T* b3 = reinterpret_cast<device const Vec4T*>(B + (n0 + 3u) * p.K);
+        for (uint i = lane * 2u; i < k4; i += 64u) {
+            float4 va0 = float4(a4[i]);
+            float4 va1 = float4(a4[i + 1u]);
+            sum0 += dot(va0, float4(b0[i])) + dot(va1, float4(b0[i + 1u]));
+            sum1 += dot(va0, float4(b1[i])) + dot(va1, float4(b1[i + 1u]));
+            sum2 += dot(va0, float4(b2[i])) + dot(va1, float4(b2[i + 1u]));
+            sum3 += dot(va0, float4(b3[i])) + dot(va1, float4(b3[i + 1u]));
+        }
+        sum0 = simd_sum(sum0);
+        sum1 = simd_sum(sum1);
+        sum2 = simd_sum(sum2);
+        sum3 = simd_sum(sum3);
+        if (lane == 0u) {
+            C[n0] = ElemT(sum0);
+            C[n0 + 1u] = ElemT(sum1);
+            C[n0 + 2u] = ElemT(sum2);
+            C[n0 + 3u] = ElemT(sum3);
+        }
+    } else {
+        device const Vec4T* b0 = reinterpret_cast<device const Vec4T*>(B + n0 * p.K);
+        bool has1 = (n0 + 1u < p.N);
+        bool has2 = (n0 + 2u < p.N);
+        device const Vec4T* b1 = has1 ? reinterpret_cast<device const Vec4T*>(B + (n0 + 1u) * p.K) : b0;
+        device const Vec4T* b2 = has2 ? reinterpret_cast<device const Vec4T*>(B + (n0 + 2u) * p.K) : b0;
+        for (uint i = lane * 2u; i < k4; i += 64u) {
+            float4 va0 = float4(a4[i]);
+            float4 va1 = float4(a4[i + 1u]);
+            sum0 += dot(va0, float4(b0[i])) + dot(va1, float4(b0[i + 1u]));
+            if (has1) sum1 += dot(va0, float4(b1[i])) + dot(va1, float4(b1[i + 1u]));
+            if (has2) sum2 += dot(va0, float4(b2[i])) + dot(va1, float4(b2[i + 1u]));
+        }
+        sum0 = simd_sum(sum0);
+        sum1 = simd_sum(sum1);
+        sum2 = simd_sum(sum2);
+        if (lane == 0u) {
+            C[n0] = ElemT(sum0);
+            if (has1) C[n0 + 1u] = ElemT(sum1);
+            if (has2) C[n0 + 2u] = ElemT(sum2);
+        }
+    }
+}
+
+kernel void gemv_bf16_m1_smalln(
+    device const bfloat* A [[buffer(0)]],
+    device const bfloat* B [[buffer(1)]],
+    device bfloat* C [[buffer(2)]],
+    constant GemvParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    gemv_m1_smalln_impl<bfloat, bfloat4>(A, B, C, p, tgid, tid);
+}
+
+kernel void gemv_bf16_m1_largen(
+    device const bfloat* A [[buffer(0)]],
+    device const bfloat* B [[buffer(1)]],
+    device bfloat* C [[buffer(2)]],
+    constant GemvParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    gemv_m1_largen_impl<bfloat, bfloat4>(A, B, C, p, tgid, tid);
+}
+
+kernel void gemv_f16_m1_smalln(
+    device const half* A [[buffer(0)]],
+    device const half* B [[buffer(1)]],
+    device half* C [[buffer(2)]],
+    constant GemvParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    gemv_m1_smalln_impl<half, half4>(A, B, C, p, tgid, tid);
+}
+
+kernel void gemv_f16_m1_largen(
+    device const half* A [[buffer(0)]],
+    device const half* B [[buffer(1)]],
+    device half* C [[buffer(2)]],
+    constant GemvParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    gemv_m1_largen_impl<half, half4>(A, B, C, p, tgid, tid);
+}

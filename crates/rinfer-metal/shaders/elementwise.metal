@@ -476,6 +476,96 @@ kernel void gelu_mul_kernel(
     store_elem(Out, r * p.inter + i, p.out_dtype, gelu_tanh_f(g) * u);
 }
 
+// Vectorized 1D SiLU(gate) * up kernel: eliminates idle threads on rows == 1.
+kernel void silu_mul_1d_kernel(
+    device const uchar* In [[buffer(0)]],
+    device uchar* Out [[buffer(1)]],
+    constant ActMulParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (p.in_dtype == DTYPE_BF16 && p.out_dtype == DTYPE_BF16 && (p.inter & 3u) == 0u) {
+        uint inter4 = p.inter >> 2;
+        uint total4 = p.rows * inter4;
+        if (gid >= total4) return;
+        uint r = gid / inter4;
+        uint i4 = gid - r * inter4;
+        uint in_base4 = r * (inter4 * 2u);
+        device const bfloat4* in4 = reinterpret_cast<device const bfloat4*>(In);
+        float4 g = float4(in4[in_base4 + i4]);
+        float4 u = float4(in4[in_base4 + inter4 + i4]);
+        float4 s = (g / (1.0f + exp(-g))) * u;
+        reinterpret_cast<device bfloat4*>(Out)[gid] = bfloat4(s);
+        return;
+    }
+    if (p.in_dtype == DTYPE_F16 && p.out_dtype == DTYPE_F16 && (p.inter & 3u) == 0u) {
+        uint inter4 = p.inter >> 2;
+        uint total4 = p.rows * inter4;
+        if (gid >= total4) return;
+        uint r = gid / inter4;
+        uint i4 = gid - r * inter4;
+        uint in_base4 = r * (inter4 * 2u);
+        device const half4* in4 = reinterpret_cast<device const half4*>(In);
+        float4 g = float4(in4[in_base4 + i4]);
+        float4 u = float4(in4[in_base4 + inter4 + i4]);
+        float4 s = (g / (1.0f + exp(-g))) * u;
+        reinterpret_cast<device half4*>(Out)[gid] = half4(s);
+        return;
+    }
+    uint total = p.rows * p.inter;
+    if (gid >= total) return;
+    uint r = gid / p.inter;
+    uint i = gid - r * p.inter;
+    uint base = r * (p.inter * 2u);
+    float g = load_elem(In, base + i, p.in_dtype);
+    float u = load_elem(In, base + p.inter + i, p.in_dtype);
+    store_elem(Out, gid, p.out_dtype, (g / (1.0f + exp(-g))) * u);
+}
+
+// Vectorized 1D GELU_tanh(gate) * up kernel.
+kernel void gelu_mul_1d_kernel(
+    device const uchar* In [[buffer(0)]],
+    device uchar* Out [[buffer(1)]],
+    constant ActMulParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (p.in_dtype == DTYPE_BF16 && p.out_dtype == DTYPE_BF16 && (p.inter & 3u) == 0u) {
+        uint inter4 = p.inter >> 2;
+        uint total4 = p.rows * inter4;
+        if (gid >= total4) return;
+        uint r = gid / inter4;
+        uint i4 = gid - r * inter4;
+        uint in_base4 = r * (inter4 * 2u);
+        device const bfloat4* in4 = reinterpret_cast<device const bfloat4*>(In);
+        float4 g = float4(in4[in_base4 + i4]);
+        float4 u = float4(in4[in_base4 + inter4 + i4]);
+        float4 o = float4(gelu_tanh_f(g.x), gelu_tanh_f(g.y), gelu_tanh_f(g.z), gelu_tanh_f(g.w)) * u;
+        reinterpret_cast<device bfloat4*>(Out)[gid] = bfloat4(o);
+        return;
+    }
+    if (p.in_dtype == DTYPE_F16 && p.out_dtype == DTYPE_F16 && (p.inter & 3u) == 0u) {
+        uint inter4 = p.inter >> 2;
+        uint total4 = p.rows * inter4;
+        if (gid >= total4) return;
+        uint r = gid / inter4;
+        uint i4 = gid - r * inter4;
+        uint in_base4 = r * (inter4 * 2u);
+        device const half4* in4 = reinterpret_cast<device const half4*>(In);
+        float4 g = float4(in4[in_base4 + i4]);
+        float4 u = float4(in4[in_base4 + inter4 + i4]);
+        float4 o = float4(gelu_tanh_f(g.x), gelu_tanh_f(g.y), gelu_tanh_f(g.z), gelu_tanh_f(g.w)) * u;
+        reinterpret_cast<device half4*>(Out)[gid] = half4(o);
+        return;
+    }
+    uint total = p.rows * p.inter;
+    if (gid >= total) return;
+    uint r = gid / p.inter;
+    uint i = gid - r * p.inter;
+    uint base = r * (p.inter * 2u);
+    float g = load_elem(In, base + i, p.in_dtype);
+    float u = load_elem(In, base + p.inter + i, p.in_dtype);
+    store_elem(Out, gid, p.out_dtype, gelu_tanh_f(g) * u);
+}
+
 struct EmbedParams {
     uint num_tokens;
     uint hidden;
@@ -859,6 +949,128 @@ kernel void argmax_rows_kernel(
         if (tid == 0u) {
             OutIds[tgid] = gi;
         }
+    }
+}
+
+// Two-stage vectorized multi-TG argmax for large vocabularies (e.g. 151,936 logits).
+// Grid: (num_parts, rows, 1), Threadgroup: (256, 1, 1), where num_parts = 64.
+kernel void argmax_rows_part_kernel(
+    device const uchar* Logits [[buffer(0)]],
+    device float* PartVals [[buffer(1)]],
+    device uint* PartIds [[buffer(2)]],
+    constant ArgmaxRowsParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 ngroups [[threadgroups_per_grid]]
+) {
+    uint part = tgid.x;
+    uint row = tgid.y;
+    uint num_parts = ngroups.x;
+    if (row >= p.rows || part >= num_parts) return;
+
+    uint cols_per_part = (p.cols + num_parts - 1u) / num_parts;
+    // Align chunk boundaries to 4 elements for vectorized loads
+    cols_per_part = (cols_per_part + 3u) & ~3u;
+    uint c_start = min(part * cols_per_part, p.cols);
+    uint c_end = min(c_start + cols_per_part, p.cols);
+
+    float best_v = -INFINITY;
+    uint best_i = 0xffffffffu;
+    uint base = row * p.cols;
+
+    if (p.logits_dtype == DTYPE_BF16 && (base & 3u) == 0u) {
+        uint c_vec_end = c_start + ((c_end - c_start) & ~3u);
+        device const bfloat4* lp4 = reinterpret_cast<device const bfloat4*>(Logits + base * 2u);
+        for (uint c = c_start + tid * 4u; c < c_vec_end; c += 1024u) {
+            float4 v4 = float4(lp4[c >> 2]);
+            if (v4.x > best_v) { best_v = v4.x; best_i = c; }
+            if (v4.y > best_v) { best_v = v4.y; best_i = c + 1u; }
+            if (v4.z > best_v) { best_v = v4.z; best_i = c + 2u; }
+            if (v4.w > best_v) { best_v = v4.w; best_i = c + 3u; }
+        }
+        for (uint c = c_vec_end + tid; c < c_end; c += 256u) {
+            float v = float(reinterpret_cast<device const bfloat*>(Logits)[base + c]);
+            if (v > best_v) { best_v = v; best_i = c; }
+        }
+    } else if (p.logits_dtype == DTYPE_F16 && (base & 3u) == 0u) {
+        uint c_vec_end = c_start + ((c_end - c_start) & ~3u);
+        device const half4* lp4 = reinterpret_cast<device const half4*>(Logits + base * 2u);
+        for (uint c = c_start + tid * 4u; c < c_vec_end; c += 1024u) {
+            float4 v4 = float4(lp4[c >> 2]);
+            if (v4.x > best_v) { best_v = v4.x; best_i = c; }
+            if (v4.y > best_v) { best_v = v4.y; best_i = c + 1u; }
+            if (v4.z > best_v) { best_v = v4.z; best_i = c + 2u; }
+            if (v4.w > best_v) { best_v = v4.w; best_i = c + 3u; }
+        }
+        for (uint c = c_vec_end + tid; c < c_end; c += 256u) {
+            float v = float(reinterpret_cast<device const half*>(Logits)[base + c]);
+            if (v > best_v) { best_v = v; best_i = c; }
+        }
+    } else {
+        for (uint c = c_start + tid; c < c_end; c += 256u) {
+            float v = load_elem(Logits, base + c, p.logits_dtype);
+            if (v > best_v) { best_v = v; best_i = c; }
+        }
+    }
+
+    threadgroup float s_val[8];
+    threadgroup uint s_idx[8];
+    float max_v = simd_max(best_v);
+    uint cand_i = (best_v == max_v) ? best_i : 0xffffffffu;
+    uint win_i = simd_min(cand_i);
+    if ((tid & 31u) == 0u) {
+        s_val[tid >> 5] = max_v;
+        s_idx[tid >> 5] = win_i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 32u) {
+        float v = (tid < 8u) ? s_val[tid] : -INFINITY;
+        uint ix = (tid < 8u) ? s_idx[tid] : 0xffffffffu;
+        float gm = simd_max(v);
+        uint gi = simd_min((v == gm) ? ix : 0xffffffffu);
+        if (tid == 0u) {
+            uint dst = row * num_parts + part;
+            PartVals[dst] = gm;
+            PartIds[dst] = gi;
+        }
+    }
+}
+
+// Reduce partial maxima across num_parts = 64 partitions.
+// Grid: (rows, 1, 1), Threadgroup: (64, 1, 1). Param p.cols passes num_parts.
+kernel void argmax_rows_reduce_kernel(
+    device const float* PartVals [[buffer(0)]],
+    device const uint* PartIds [[buffer(1)]],
+    device uint* OutIds [[buffer(2)]],
+    constant ArgmaxRowsParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint row = tgid;
+    if (row >= p.rows) return;
+    uint num_parts = p.cols;
+    uint base = row * num_parts;
+
+    float v = (tid < num_parts) ? PartVals[base + tid] : -INFINITY;
+    uint ix = (tid < num_parts) ? PartIds[base + tid] : 0xffffffffu;
+
+    threadgroup float s_val[2];
+    threadgroup uint s_idx[2];
+    float mv = simd_max(v);
+    uint wi = simd_min((v == mv) ? ix : 0xffffffffu);
+    if ((tid & 31u) == 0u) {
+        s_val[tid >> 5] = mv;
+        s_idx[tid >> 5] = wi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        float gm = max(s_val[0], s_val[1]);
+        uint gi = 0xffffffffu;
+        if (s_val[0] == gm) gi = min(gi, s_idx[0]);
+        if (s_val[1] == gm) gi = min(gi, s_idx[1]);
+        OutIds[row] = (gi == 0xffffffffu) ? 0u : gi;
     }
 }
 

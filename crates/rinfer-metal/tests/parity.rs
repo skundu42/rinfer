@@ -45,10 +45,12 @@ mod metal_parity {
         for dt in [DType::F32, DType::F16, DType::BF16] {
             for (m, k, n) in [
                 (1usize, 64usize, 32usize),
+                (1, 64, 4096),
                 (4, 64, 32),
                 (8, 64, 48),
                 (17, 64, 48),
-                (64, 64, 64),
+                (32, 64, 128),
+                (64, 64, 128),
             ] {
                 let a_data: Vec<f32> = (0..m * k).map(|i| ((i % 13) as f32 - 6.0) * 0.1).collect();
                 let b_data: Vec<f32> = (0..n * k).map(|i| ((i % 11) as f32 - 5.0) * 0.1).collect();
@@ -725,5 +727,55 @@ mod metal_parity {
         mtl.zero_fill(&mut m_mm).unwrap();
         mtl.scatter_add_weighted(&m_src, &m_idx, &m_wt, &mut m_mm).unwrap();
         assert!(max_abs_diff(&cpu, &mtl, &c_mm, &m_mm) < 1e-2);
+
+        // 4. Two-stage large-vocab argmax_rows parity + 4-simdgroup BF16/F16 decode attention parity
+        for dt in [DType::BF16, DType::F16] {
+            let mut logits_vals = vec![-2.0f32; 8192];
+            logits_vals[5437] = 6.5f32;
+            let c_lg = upload_f32_as(&cpu, &logits_vals, &[1, 8192], dt);
+            let m_lg = upload_f32_as(&mtl, &logits_vals, &[1, 8192], dt);
+            let mut c_out = cpu.alloc_zeros(Shape::from_dims(&[1]), DType::U32).unwrap();
+            let mut m_out = mtl.alloc_zeros(Shape::from_dims(&[1]), DType::U32).unwrap();
+            cpu.argmax_rows(&c_lg, &mut c_out).unwrap();
+            mtl.argmax_rows(&m_lg, &mut m_out).unwrap();
+            let cb = cpu.copy_to_host(&c_out).unwrap();
+            let mb = mtl.copy_to_host(&m_out).unwrap();
+            assert_eq!(cb, mb, "large argmax parity failed for {dt}");
+            assert_eq!(bytemuck::cast_slice::<u8, u32>(&mb)[0], 5437);
+
+            // 4-sg decode attention parity (ctx=64, 16 Q / 8 KV heads, hd=128)
+            let (ctx, bsz, hq, hkv, hd) = (64usize, 16usize, 16usize, 8usize, 128usize);
+            let nblk = ctx.div_ceil(bsz);
+            let kv_data: Vec<f32> = (0..ctx * hkv * hd).map(|i| ((i % 23) as f32 - 11.0) * 0.04).collect();
+            let qv_data: Vec<f32> = (0..hq * hd).map(|i| ((i % 17) as f32 - 8.0) * 0.06).collect();
+            let slots: Vec<i32> = (0..ctx as i32).collect();
+            let bt: Vec<i32> = (0..nblk as i32).collect();
+
+            let mut ck = cpu.alloc_zeros(Shape::from_dims(&[nblk, hkv, bsz, hd]), dt).unwrap();
+            let mut cv = cpu.alloc_zeros(Shape::from_dims(&[nblk, hkv, bsz, hd]), dt).unwrap();
+            let c_k = upload_f32_as(&cpu, &kv_data, &[ctx, hkv, hd], dt);
+            let c_v = upload_f32_as(&cpu, &kv_data, &[ctx, hkv, hd], dt);
+            let c_sl = cpu.from_host_bytes(bytemuck::cast_slice(&slots), Shape::from_dims(&[ctx]), DType::I32).unwrap();
+            cpu.reshape_and_cache(&c_k, &c_v, &mut ck, &mut cv, &c_sl, None).unwrap();
+            let c_q = upload_f32_as(&cpu, &qv_data, &[1, hq, hd], dt);
+            let c_bt = cpu.from_host_bytes(bytemuck::cast_slice(&bt), Shape::from_dims(&[1, nblk]), DType::I32).unwrap();
+            let c_cl = cpu.from_host_bytes(bytemuck::cast_slice(&[ctx as i32]), Shape::from_dims(&[1]), DType::I32).unwrap();
+            let mut c_ao = cpu.alloc_zeros(Shape::from_dims(&[1, hq, hd]), dt).unwrap();
+            cpu.paged_attention_decode(&c_q, &ck, &cv, &c_bt, &c_cl, 1.0 / (hd as f32).sqrt(), None, None, None, &mut c_ao).unwrap();
+
+            let mut mk = mtl.alloc_zeros(Shape::from_dims(&[nblk, hkv, bsz, hd]), dt).unwrap();
+            let mut mv = mtl.alloc_zeros(Shape::from_dims(&[nblk, hkv, bsz, hd]), dt).unwrap();
+            let m_k = upload_f32_as(&mtl, &kv_data, &[ctx, hkv, hd], dt);
+            let m_v = upload_f32_as(&mtl, &kv_data, &[ctx, hkv, hd], dt);
+            let m_sl = mtl.from_host_bytes(bytemuck::cast_slice(&slots), Shape::from_dims(&[ctx]), DType::I32).unwrap();
+            mtl.reshape_and_cache(&m_k, &m_v, &mut mk, &mut mv, &m_sl, None).unwrap();
+            let m_q = upload_f32_as(&mtl, &qv_data, &[1, hq, hd], dt);
+            let m_bt = mtl.from_host_bytes(bytemuck::cast_slice(&bt), Shape::from_dims(&[1, nblk]), DType::I32).unwrap();
+            let m_cl = mtl.from_host_bytes(bytemuck::cast_slice(&[ctx as i32]), Shape::from_dims(&[1]), DType::I32).unwrap();
+            let mut m_ao = mtl.alloc_zeros(Shape::from_dims(&[1, hq, hd]), dt).unwrap();
+            mtl.paged_attention_decode(&m_q, &mk, &mv, &m_bt, &m_cl, 1.0 / (hd as f32).sqrt(), None, None, None, &mut m_ao).unwrap();
+
+            assert!(max_abs_diff(&cpu, &mtl, &c_ao, &m_ao) < 0.02, "4-sg decode attn diff failed for {dt}");
+        }
     }
 }

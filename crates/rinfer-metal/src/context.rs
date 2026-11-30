@@ -117,6 +117,7 @@ mod macos {
         pub queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
         pub library: Retained<ProtocolObject<dyn MTLLibrary>>,
         pub pool: Arc<BufferPool<MetalRawAlloc>>,
+        fast_pipelines: HashMap<&'static str, Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
         pipelines: Mutex<HashMap<&'static str, Retained<ProtocolObject<dyn MTLComputePipelineState>>>>,
         step: Mutex<StepState>,
     }
@@ -160,12 +161,13 @@ mod macos {
             let max_ws = device.recommendedMaxWorkingSetSize() as usize;
             let pool_budget = (max_ws / 8).clamp(256 * 1024 * 1024, 2 * 1024 * 1024 * 1024);
 
-            let ctx = Self {
+            let mut ctx = Self {
                 device_id: DeviceId::Metal(index),
                 device,
                 queue,
                 library,
                 pool: Arc::new(BufferPool::new(pool_budget)),
+                fast_pipelines: HashMap::new(),
                 pipelines: Mutex::new(HashMap::new()),
                 step: Mutex::new(StepState {
                     depth: 0,
@@ -177,35 +179,70 @@ mod macos {
             Ok(ctx)
         }
 
-        fn prewarm_core_pipelines(&self) {
+        fn build_pipeline(
+            device: &ProtocolObject<dyn MTLDevice>,
+            library: &ProtocolObject<dyn MTLLibrary>,
+            name: &'static str,
+        ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>> {
+            let ns_name = NSString::from_str(name);
+            let func = library.newFunctionWithName(&ns_name).ok_or_else(|| {
+                RinferError::BackendError(format!("Metal kernel function '{name}' not found"))
+            })?;
+            device
+                .newComputePipelineStateWithFunction_error(&func)
+                .map_err(|e| {
+                    RinferError::BackendError(format!(
+                        "failed to build pipeline state for '{name}': {e:?}"
+                    ))
+                })
+        }
+
+        fn prewarm_core_pipelines(&mut self) {
             const CORE_KERNELS: &[&str] = &[
                 "embedding_gather_kernel",
                 "rmsnorm_kernel",
                 "add_rmsnorm_kernel",
                 "gemv_generic",
+                "gemv_bf16_m1_smalln",
+                "gemv_bf16_m1_largen",
+                "gemv_f16_m1_smalln",
+                "gemv_f16_m1_largen",
                 "gemv_batched_4",
                 "gemv_batched_8",
+                "gemv_batched_16",
                 "gemm_bf16_bf16",
+                "gemm_bf16_64x64",
+                "gemm_bf16_32x64",
                 "gemm_f16_f16",
+                "gemm_f16_64x64",
+                "gemm_f16_32x64",
                 "gemm_f32_f32",
                 "split_qkv_kernel",
                 "concat_last_dim_kernel",
                 "select_rows_kernel",
                 "argmax_rows_kernel",
+                "argmax_rows_part_kernel",
+                "argmax_rows_reduce_kernel",
                 "copy_bytes_kernel",
                 "qk_norm_rope_kernel",
                 "reshape_and_cache",
                 "paged_attention_v1",
+                "paged_attention_v1_4sg",
                 "paged_attention_v2",
                 "paged_attention_v2_reduce",
+                "paged_attention_prefill_flash",
                 "paged_attention_prefill",
                 "silu_mul_kernel",
+                "silu_mul_1d_kernel",
                 "gelu_mul_kernel",
+                "gelu_mul_1d_kernel",
                 "add_inplace_kernel",
                 "cast_dtype_kernel",
             ];
             for &name in CORE_KERNELS {
-                let _ = self.pipeline(name);
+                if let Ok(pso) = Self::build_pipeline(&self.device, &self.library, name) {
+                    self.fast_pipelines.insert(name, pso);
+                }
             }
         }
 
@@ -213,21 +250,13 @@ mod macos {
             &self,
             name: &'static str,
         ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>> {
+            if let Some(p) = self.fast_pipelines.get(name) {
+                return Ok(p.clone());
+            }
             if let Some(p) = self.pipelines.lock().get(name) {
                 return Ok(p.clone());
             }
-            let ns_name = NSString::from_str(name);
-            let func = self.library.newFunctionWithName(&ns_name).ok_or_else(|| {
-                RinferError::BackendError(format!("Metal kernel function '{name}' not found"))
-            })?;
-            let pso = self
-                .device
-                .newComputePipelineStateWithFunction_error(&func)
-                .map_err(|e| {
-                    RinferError::BackendError(format!(
-                        "failed to build pipeline state for '{name}': {e:?}"
-                    ))
-                })?;
+            let pso = Self::build_pipeline(&self.device, &self.library, name)?;
             self.pipelines.lock().insert(name, pso.clone());
             Ok(pso)
         }
@@ -293,7 +322,15 @@ mod macos {
         where
             F: FnOnce(&ProtocolObject<dyn MTLComputeCommandEncoder>),
         {
-            let pso = self.pipeline(kernel_name)?;
+            let fast = self.fast_pipelines.get(kernel_name);
+            let slow;
+            let pso: &ProtocolObject<dyn MTLComputePipelineState> = match fast {
+                Some(p) => &**p,
+                None => {
+                    slow = self.pipeline(kernel_name)?;
+                    &*slow
+                }
+            };
             let mut st = self.step.lock();
             let in_step = st.depth > 0;
             if in_step {
@@ -309,7 +346,7 @@ mod macos {
                     })?);
                 }
                 let enc = st.encoder.as_ref().unwrap();
-                enc.setComputePipelineState(&pso);
+                enc.setComputePipelineState(pso);
                 bind(enc);
                 enc.dispatchThreadgroups_threadsPerThreadgroup(grid_groups, tg_size);
                 Ok(())
@@ -321,7 +358,7 @@ mod macos {
                 let enc = cb.computeCommandEncoder().ok_or_else(|| {
                     RinferError::BackendError("failed to create MTLComputeCommandEncoder".into())
                 })?;
-                enc.setComputePipelineState(&pso);
+                enc.setComputePipelineState(pso);
                 bind(&enc);
                 enc.dispatchThreadgroups_threadsPerThreadgroup(grid_groups, tg_size);
                 enc.endEncoding();
