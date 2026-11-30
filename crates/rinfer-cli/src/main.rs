@@ -8,7 +8,8 @@ use rinfer_engine::{
 use rinfer_formats::{resolve_model_path, ResolvedModel, WeightSource};
 use rinfer_kv::{KvBlockPool, KvLayerSpec};
 use rinfer_models::{
-    classify_model, supported_families, DiffusionPipeline, ImageGenRequest, ModelConfig,
+    classify_model, supported_families, ArchitectureFamily, DiffusionPipeline, ImageGenRequest,
+    ModelConfig,
 };
 use rinfer_server::serve_http;
 use std::io::{self, BufRead, Write};
@@ -286,7 +287,7 @@ async fn real_main() -> Result<()> {
                 .await?;
             } else {
                 // Interactive multi-turn REPL leveraging Automatic Prefix Caching across turns!
-                eprintln!("Interactive chat ready. Type /exit to quit.");
+                eprintln!("Interactive chat ready. Commands: /image <path>, /exit");
                 let mut history: Vec<ChatMessage> = Vec::new();
                 if let Some(sys) = &system {
                     history.push(ChatMessage {
@@ -295,6 +296,8 @@ async fn real_main() -> Result<()> {
                     });
                 }
                 let stdin = io::stdin();
+                let mut pending_imgs: Vec<Vec<u8>> = imgs;
+                let placeholder = image_placeholder(Some(mcfg));
                 loop {
                     print!("\n> ");
                     io::stdout().flush()?;
@@ -309,16 +312,37 @@ async fn real_main() -> Result<()> {
                     if line == "/exit" || line == "/quit" {
                         break;
                     }
+                    if let Some(img_path) = line.strip_prefix("/image ").map(|s| s.trim()) {
+                        match std::fs::read(img_path) {
+                            Ok(bytes) => {
+                                pending_imgs.push(bytes);
+                                eprintln!(
+                                    "[attached '{img_path}' ({} image(s) queued for next turn)]",
+                                    pending_imgs.len()
+                                );
+                            }
+                            Err(e) => eprintln!("failed to read '{img_path}': {e}"),
+                        }
+                        continue;
+                    }
+                    let mut content = line.to_string();
+                    if !pending_imgs.is_empty() && !has_image_placeholder(&content) {
+                        let prefix: String = std::iter::repeat_n(placeholder, pending_imgs.len())
+                            .collect::<Vec<_>>()
+                            .join("");
+                        content = format!("{prefix}{content}");
+                    }
                     history.push(ChatMessage {
                         role: "user".into(),
-                        content: line.to_string(),
+                        content,
                     });
+                    let turn_imgs = std::mem::take(&mut pending_imgs);
                     let mut rx = engine.handle.submit(GenerateRequest {
                         prompt: PromptInput::Chat {
                             messages: history.clone(),
                             enable_thinking: if no_think { Some(false) } else { None },
                         },
-                        images: Vec::new(),
+                        images: turn_imgs,
                         sampling: sampling.clone(),
                     })?;
                     let mut reply = String::new();
@@ -531,6 +555,23 @@ async fn real_main() -> Result<()> {
     }
 }
 
+fn image_placeholder(cfg: Option<&ModelConfig>) -> &'static str {
+    let Some(c) = cfg else {
+        return "<image>";
+    };
+    match classify_model(&c.model_type, &c.architectures) {
+        ArchitectureFamily::Qwen2
+        | ArchitectureFamily::Qwen3
+        | ArchitectureFamily::Qwen3Next => "<|vision_start|><|image_pad|><|vision_end|>",
+        ArchitectureFamily::Gemma3 | ArchitectureFamily::Gemma4 => "<start_of_image>",
+        _ => "<image>",
+    }
+}
+
+fn has_image_placeholder(s: &str) -> bool {
+    s.contains("<|image_pad|>") || s.contains("<start_of_image>") || s.contains("<image>")
+}
+
 async fn run_one_turn(
     handle: &EngineHandle,
     system: Option<&str>,
@@ -539,6 +580,14 @@ async fn run_one_turn(
     sampling: SamplingParams,
     enable_thinking: Option<bool>,
 ) -> Result<()> {
+    let mut user_prompt = prompt.to_string();
+    if !images.is_empty() && !has_image_placeholder(&user_prompt) {
+        let ph = image_placeholder(handle.model_config.as_ref());
+        let prefix: String = std::iter::repeat_n(ph, images.len())
+            .collect::<Vec<_>>()
+            .join("");
+        user_prompt = format!("{prefix}{user_prompt}");
+    }
     let mut messages = Vec::new();
     if let Some(sys) = system {
         messages.push(ChatMessage {
@@ -548,7 +597,7 @@ async fn run_one_turn(
     }
     messages.push(ChatMessage {
         role: "user".into(),
-        content: prompt.into(),
+        content: user_prompt,
     });
     let mut rx = handle.submit(GenerateRequest {
         prompt: PromptInput::Chat {

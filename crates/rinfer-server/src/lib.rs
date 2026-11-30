@@ -10,7 +10,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use futures::stream;
 use openai::*;
 use rinfer_engine::{ChatMessage, EngineHandle, GenerateRequest, PromptInput, SamplingParams};
-use rinfer_models::ImageGenRequest;
+use rinfer_models::{classify_model, ArchitectureFamily, ImageGenRequest, ModelConfig};
 use rinfer_vision::decode_image_source;
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -87,10 +87,24 @@ async fn list_models(State(st): State<AppState>) -> impl IntoResponse {
     })
 }
 
+fn image_placeholder_for_model(cfg: Option<&ModelConfig>) -> &'static str {
+    let Some(c) = cfg else {
+        return "<image>";
+    };
+    match classify_model(&c.model_type, &c.architectures) {
+        ArchitectureFamily::Qwen2
+        | ArchitectureFamily::Qwen3
+        | ArchitectureFamily::Qwen3Next => "<|vision_start|><|image_pad|><|vision_end|>",
+        ArchitectureFamily::Gemma3 | ArchitectureFamily::Gemma4 => "<start_of_image>",
+        _ => "<image>",
+    }
+}
+
 async fn chat_completions(
     State(st): State<AppState>,
     Json(req): Json<ChatCompletionRequest>,
 ) -> Response {
+    let placeholder = image_placeholder_for_model(st.engine.model_config.as_ref());
     let mut chat_msgs = Vec::with_capacity(req.messages.len());
     let mut images = Vec::new();
     for m in req.messages {
@@ -108,7 +122,7 @@ async fn chat_completions(
                             match decode_image_source(&image_url.url) {
                                 Ok(bytes) => {
                                     images.push(bytes);
-                                    text_acc.push_str("<|vision_start|><|image_pad|><|vision_end|>");
+                                    text_acc.push_str(placeholder);
                                 }
                                 Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
                             }

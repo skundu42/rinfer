@@ -21,6 +21,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+image.workspace = true
 rinfer-cpu.workspace = true
 rinfer-diffusion.workspace = true
 rinfer-formats.workspace = true

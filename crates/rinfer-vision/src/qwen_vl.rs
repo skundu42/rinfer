@@ -1,10 +1,12 @@
 use crate::preprocess::{preprocess_image_patches, PreprocessedImage};
 use rinfer_core::{
-    ComputeBackend, DType, Result, RinferError, RopeConfig, RopeScaling, RopeStyle, Shape, Tensor,
+    read_f32_elem, write_f32_elem, ComputeBackend, DType, Result, RinferError, RopeConfig,
+    RopeScaling, RopeStyle, Shape, Tensor,
 };
 use rinfer_formats::WeightSource;
 use rinfer_models::EncodedVision;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct QwenVlVisionConfig {
@@ -57,6 +59,7 @@ pub struct QwenVlVisionEncoder {
     pub cfg: QwenVlVisionConfig,
     patch_embed_w: Tensor, // [hidden, patch_dim]
     patch_embed_b: Option<Tensor>,
+    pos_embed: Option<Tensor>, // optional [grid*grid, hidden] (Qwen3-VL / Qwen3.5)
     blocks: Vec<VitBlock>,
     merger_norm_w: Tensor,
     merger_norm_b: Option<Tensor>,
@@ -84,6 +87,11 @@ impl QwenVlVisionEncoder {
         let patch_embed_w = raw_pe.view_reshape(&[cfg.hidden_size, patch_dim])?;
         let patch_embed_b = if source.contains(&format!("{vp}.patch_embed.proj.bias")) {
             Some(source.load_tensor(&format!("{vp}.patch_embed.proj.bias"), backend)?)
+        } else {
+            None
+        };
+        let pos_embed = if source.contains(&format!("{vp}.pos_embed.weight")) {
+            Some(source.load_tensor(&format!("{vp}.pos_embed.weight"), backend)?)
         } else {
             None
         };
@@ -161,6 +169,7 @@ impl QwenVlVisionEncoder {
             cfg,
             patch_embed_w,
             patch_embed_b,
+            pos_embed,
             blocks,
             merger_norm_w,
             merger_norm_b,
@@ -211,6 +220,7 @@ impl QwenVlVisionEncoder {
         Ok(Self {
             patch_embed_w: fill(&[cfg.hidden_size, patch_dim], 0.02)?,
             patch_embed_b: None,
+            pos_embed: None,
             blocks,
             merger_norm_w: fill(&[cfg.hidden_size], 1.0)?,
             merger_norm_b: None,
@@ -235,6 +245,100 @@ impl QwenVlVisionEncoder {
             self.cfg.in_chans * self.cfg.temporal_patch_size * self.cfg.patch_size * self.cfg.patch_size;
         let h = self.cfg.hidden_size;
         let hd = h / self.cfg.num_heads;
+        let merge = self.cfg.spatial_merge_size.max(1);
+
+        // Compute optional bilinear-interpolated absolute 2D positional embedding on host
+        let pos_emb_tensor = if let Some(pe) = &self.pos_embed {
+            let pe_rows = pe.shape.dim(0)?;
+            let src_side = (pe_rows as f64).sqrt().round() as usize;
+            if src_side > 0 && src_side * src_side == pe_rows {
+                let raw = backend.copy_to_host(pe)?;
+                let mut pe_f32 = vec![0.0f32; pe_rows * h];
+                for i in 0..pe_rows * h {
+                    pe_f32[i] = read_f32_elem(&raw, i, pe.dtype);
+                }
+                let mut resized = vec![0.0f32; num_patches * h];
+                let mh_blocks = (gh / merge).max(1);
+                let mw_blocks = (gw / merge).max(1);
+                let mut p_idx = 0usize;
+                for _t in 0..gt {
+                    for bh in 0..mh_blocks {
+                        for bw in 0..mw_blocks {
+                            for mh in 0..merge {
+                                for mw in 0..merge {
+                                    let py = bh * merge + mh;
+                                    let px = bw * merge + mw;
+                                    let fy = if gh > 1 {
+                                        (py as f32) * ((src_side - 1) as f32) / ((gh - 1) as f32)
+                                    } else {
+                                        0.0
+                                    };
+                                    let fx = if gw > 1 {
+                                        (px as f32) * ((src_side - 1) as f32) / ((gw - 1) as f32)
+                                    } else {
+                                        0.0
+                                    };
+                                    let y0 = (fy.floor() as usize).min(src_side - 1);
+                                    let x0 = (fx.floor() as usize).min(src_side - 1);
+                                    let y1 = (y0 + 1).min(src_side - 1);
+                                    let x1 = (x0 + 1).min(src_side - 1);
+                                    let wy = fy - y0 as f32;
+                                    let wx = fx - x0 as f32;
+                                    for c in 0..h {
+                                        let v00 = pe_f32[(y0 * src_side + x0) * h + c];
+                                        let v01 = pe_f32[(y0 * src_side + x1) * h + c];
+                                        let v10 = pe_f32[(y1 * src_side + x0) * h + c];
+                                        let v11 = pe_f32[(y1 * src_side + x1) * h + c];
+                                        let top = v00 * (1.0 - wx) + v01 * wx;
+                                        let bot = v10 * (1.0 - wx) + v11 * wx;
+                                        resized[p_idx * h + c] = top * (1.0 - wy) + bot * wy;
+                                    }
+                                    p_idx += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut out_bytes = vec![0u8; num_patches * h * dt.size_bytes()];
+                for (i, &v) in resized.iter().enumerate() {
+                    write_f32_elem(&mut out_bytes, i, dt, v);
+                }
+                Some(backend.from_host_bytes(
+                    &out_bytes,
+                    Shape::new(&[num_patches, h])?,
+                    dt,
+                )?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // 2D Vision RoPE positions [3, num_patches]: row0=0, row1=y, row2=x
+        let pos_2d_i32 = build_2d_vision_positions(prep.grid_thw, merge);
+        // Optional Spatial Window Attention partition for non-fullatt blocks
+        let win_p = if self.cfg.window_size > 0 && self.cfg.patch_size > 0 {
+            (self.cfg.window_size / self.cfg.patch_size).max(merge)
+        } else {
+            0
+        };
+        let win_plan = if !self.cfg.fullatt_block_indexes.is_empty() && win_p > 0 && (gh > win_p || gw > win_p) {
+            let (gather_idx, inv_idx, ranges) = build_window_partition(prep.grid_thw, merge, win_p);
+            let gather_t = backend.from_host_bytes(
+                bytemuck::cast_slice(&gather_idx),
+                Shape::new(&[num_patches])?,
+                DType::U32,
+            )?;
+            let inv_t = backend.from_host_bytes(
+                bytemuck::cast_slice(&inv_idx),
+                Shape::new(&[num_patches])?,
+                DType::U32,
+            )?;
+            Some((gather_t, inv_t, ranges))
+        } else {
+            None
+        };
 
         backend.begin_step()?;
         let px_f32 = backend.from_host_bytes(
@@ -250,27 +354,40 @@ impl QwenVlVisionEncoder {
         if let Some(b) = &self.patch_embed_b {
             backend.add_bias_inplace(&mut hidden, b)?;
         }
+        if let Some(pe) = &pos_emb_tensor {
+            backend.add_inplace(&mut hidden, pe)?;
+        }
 
-        // Build 1D patch position sequence for 2D-like rotary encoding
-        let pos_ids: Vec<i32> = (0..num_patches as i32).collect();
-        let pos_t = backend.from_host_bytes(
-            bytemuck::cast_slice(&pos_ids),
-            Shape::new(&[num_patches])?,
+        let pos_2d_t = backend.from_host_bytes(
+            bytemuck::cast_slice(&pos_2d_i32),
+            Shape::new(&[3, num_patches])?,
             DType::I32,
         )?;
-        let rope = RopeConfig {
+        let rot_dim = (hd / 4) * 4;
+        let rope_2d = RopeConfig {
             theta: 10000.0,
-            rotary_dim: hd / 2,
+            rotary_dim: rot_dim,
             style: RopeStyle::NeoX,
-            scaling: RopeScaling::None,
+            scaling: RopeScaling::MRope {
+                sections: [0, rot_dim / 4, rot_dim / 4],
+                interleaved: false,
+            },
         };
         let scale = 1.0f32 / (hd as f32).sqrt();
 
         let mut norm = backend.alloc(Shape::new(&[num_patches, h])?, dt)?;
         let mut qkv = backend.alloc(Shape::new(&[num_patches, 3 * h])?, dt)?;
+        let mut q2 = backend.alloc(Shape::new(&[num_patches, h])?, dt)?;
+        let mut k2 = backend.alloc(Shape::new(&[num_patches, h])?, dt)?;
+        let mut v2 = backend.alloc(Shape::new(&[num_patches, h])?, dt)?;
+        let mut q_win = backend.alloc(Shape::new(&[num_patches, h])?, dt)?;
+        let mut k_win = backend.alloc(Shape::new(&[num_patches, h])?, dt)?;
+        let mut v_win = backend.alloc(Shape::new(&[num_patches, h])?, dt)?;
+        let ao_win = backend.alloc(Shape::new(&[num_patches, h])?, dt)?;
+        let mut ao2 = backend.alloc(Shape::new(&[num_patches, h])?, dt)?;
         let mut attn_proj = backend.alloc(Shape::new(&[num_patches, h])?, dt)?;
 
-        for blk in &self.blocks {
+        for (blk_idx, blk) in self.blocks.iter().enumerate() {
             if blk.norm1_b.is_some() {
                 backend.layer_norm(
                     &hidden,
@@ -287,33 +404,42 @@ impl QwenVlVisionEncoder {
                 backend.add_bias_inplace(&mut qkv, qb)?;
             }
 
-            // Split Q, K, V from [N, 3H]
-            backend.end_step_and_sync()?;
-            let raw = backend.copy_to_host(&qkv)?;
-            let row_b = 3 * h * dt.size_bytes();
-            let hb = h * dt.size_bytes();
-            let mut qb = Vec::with_capacity(num_patches * hb);
-            let mut kb = Vec::with_capacity(num_patches * hb);
-            let mut vb = Vec::with_capacity(num_patches * hb);
-            for i in 0..num_patches {
-                let r = &raw[i * row_b..(i + 1) * row_b];
-                qb.extend_from_slice(&r[0..hb]);
-                kb.extend_from_slice(&r[hb..2 * hb]);
-                vb.extend_from_slice(&r[2 * hb..]);
+            // Pure on-device QKV split (zero host round-trips per block)
+            backend.split_qkv(&qkv, h, h, h, &mut q2, &mut k2, &mut v2)?;
+            {
+                let mut q3 = q2.view_reshape(&[num_patches, self.cfg.num_heads, hd])?;
+                let mut k3 = k2.view_reshape(&[num_patches, self.cfg.num_heads, hd])?;
+                if rot_dim >= 4 {
+                    backend.mrope(&mut q3, &mut k3, None, None, &pos_2d_t, &rope_2d, 1e-6)?;
+                }
             }
-            let mut q = backend.from_host_bytes(&qb, Shape::new(&[num_patches, self.cfg.num_heads, hd])?, dt)?;
-            let mut k = backend.from_host_bytes(&kb, Shape::new(&[num_patches, self.cfg.num_heads, hd])?, dt)?;
-            let v = backend.from_host_bytes(&vb, Shape::new(&[num_patches, self.cfg.num_heads, hd])?, dt)?;
-            backend.begin_step()?;
 
-            backend.qk_norm_rope(&mut q, &mut k, None, None, &pos_t, &rope, 1e-6)?;
+            let is_full_block = self.cfg.fullatt_block_indexes.is_empty()
+                || self.cfg.fullatt_block_indexes.contains(&blk_idx);
+            if let (false, Some((gather_t, inv_t, ranges))) = (is_full_block, &win_plan) {
+                backend.select_rows(&q2, gather_t, &mut q_win)?;
+                backend.select_rows(&k2, gather_t, &mut k_win)?;
+                backend.select_rows(&v2, gather_t, &mut v_win)?;
+                for &(w0, w1) in ranges {
+                    let wlen = w1 - w0;
+                    if wlen == 0 {
+                        continue;
+                    }
+                    let qw4 = q_win.slice_outer(w0, w1)?.view_reshape(&[1, wlen, self.cfg.num_heads, hd])?;
+                    let kw4 = k_win.slice_outer(w0, w1)?.view_reshape(&[1, wlen, self.cfg.num_heads, hd])?;
+                    let vw4 = v_win.slice_outer(w0, w1)?.view_reshape(&[1, wlen, self.cfg.num_heads, hd])?;
+                    let mut ow4 = ao_win.slice_outer(w0, w1)?.view_reshape(&[1, wlen, self.cfg.num_heads, hd])?;
+                    backend.full_attention(&qw4, &kw4, &vw4, scale, false, &mut ow4)?;
+                }
+                backend.select_rows(&ao_win, inv_t, &mut ao2)?;
+            } else {
+                let q4 = q2.view_reshape(&[1, num_patches, self.cfg.num_heads, hd])?;
+                let k4 = k2.view_reshape(&[1, num_patches, self.cfg.num_heads, hd])?;
+                let v4 = v2.view_reshape(&[1, num_patches, self.cfg.num_heads, hd])?;
+                let mut ao4 = ao2.view_reshape(&[1, num_patches, self.cfg.num_heads, hd])?;
+                backend.full_attention(&q4, &k4, &v4, scale, false, &mut ao4)?;
+            }
 
-            let q4 = q.view_reshape(&[1, num_patches, self.cfg.num_heads, hd])?;
-            let k4 = k.view_reshape(&[1, num_patches, self.cfg.num_heads, hd])?;
-            let v4 = v.view_reshape(&[1, num_patches, self.cfg.num_heads, hd])?;
-            let mut ao4 = backend.alloc(Shape::new(&[1, num_patches, self.cfg.num_heads, hd])?, dt)?;
-            backend.full_attention(&q4, &k4, &v4, scale, false, &mut ao4)?;
-            let ao2 = ao4.view_reshape(&[num_patches, h])?;
             backend.matmul(&ao2, &blk.proj_w, &mut attn_proj)?;
             if let Some(pb) = &blk.proj_b {
                 backend.add_bias_inplace(&mut attn_proj, pb)?;
@@ -482,6 +608,79 @@ pub fn build_mrope_positions(
     out.extend_from_slice(&ph);
     out.extend_from_slice(&pw);
     out
+}
+
+/// Emits `[3, num_patches]` `(0, row_y, col_x)` 2D Vision RoPE positions matching
+/// `preprocess_image_patches` spatial-merge-grouped patch order.
+pub fn build_2d_vision_positions(grid_thw: [usize; 3], spatial_merge_size: usize) -> Vec<i32> {
+    let [gt, gh, gw] = grid_thw;
+    let merge = spatial_merge_size.max(1);
+    let mh_blocks = (gh / merge).max(1);
+    let mw_blocks = (gw / merge).max(1);
+    let num_patches = gt * gh * gw;
+    let mut pt = Vec::with_capacity(num_patches);
+    let mut ph = Vec::with_capacity(num_patches);
+    let mut pw = Vec::with_capacity(num_patches);
+    for _t in 0..gt {
+        for bh in 0..mh_blocks {
+            for bw in 0..mw_blocks {
+                for mh in 0..merge {
+                    for mw in 0..merge {
+                        pt.push(0i32);
+                        ph.push((bh * merge + mh) as i32);
+                        pw.push((bw * merge + mw) as i32);
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(3 * num_patches);
+    out.extend_from_slice(&pt);
+    out.extend_from_slice(&ph);
+    out.extend_from_slice(&pw);
+    out
+}
+
+/// Computes gather/inverse permutation indices and `[start..end)` ranges for spatial window attention.
+fn build_window_partition(
+    grid_thw: [usize; 3],
+    spatial_merge_size: usize,
+    win_patches: usize,
+) -> (Vec<u32>, Vec<u32>, Vec<(usize, usize)>) {
+    let [gt, gh, gw] = grid_thw;
+    let merge = spatial_merge_size.max(1);
+    let mh_blocks = (gh / merge).max(1);
+    let mw_blocks = (gw / merge).max(1);
+    let num_patches = gt * gh * gw;
+    let mut groups: BTreeMap<(usize, usize, usize), Vec<u32>> = BTreeMap::new();
+    let mut idx = 0u32;
+    for t in 0..gt {
+        for bh in 0..mh_blocks {
+            for bw in 0..mw_blocks {
+                for mh in 0..merge {
+                    for mw in 0..merge {
+                        let y = bh * merge + mh;
+                        let x = bw * merge + mw;
+                        let key = (t, y / win_patches, x / win_patches);
+                        groups.entry(key).or_default().push(idx);
+                        idx += 1;
+                    }
+                }
+            }
+        }
+    }
+    let mut gather = Vec::with_capacity(num_patches);
+    let mut inv = vec![0u32; num_patches];
+    let mut ranges = Vec::with_capacity(groups.len());
+    for (_, g) in groups {
+        let start = gather.len();
+        for &orig_idx in &g {
+            inv[orig_idx as usize] = gather.len() as u32;
+            gather.push(orig_idx);
+        }
+        ranges.push((start, gather.len()));
+    }
+    (gather, inv, ranges)
 }
 
 #[allow(dead_code)]

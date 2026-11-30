@@ -1453,6 +1453,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "futures",
+ "image",
  "rinfer-core",
  "rinfer-cpu",
  "rinfer-diffusion",

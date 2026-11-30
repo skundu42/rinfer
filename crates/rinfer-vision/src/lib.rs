@@ -6,7 +6,9 @@ pub use preprocess::{
     decode_image_source, hash_image_bytes, preprocess_image_patches, smart_resize,
     PreprocessedImage,
 };
-pub use qwen_vl::{build_mrope_positions, QwenVlVisionConfig, QwenVlVisionEncoder};
+pub use qwen_vl::{
+    build_2d_vision_positions, build_mrope_positions, QwenVlVisionConfig, QwenVlVisionEncoder,
+};
 pub use siglip::{SiglipConfig, SiglipVisionEncoder};
 
 use rinfer_core::{ComputeBackend, DType, Result, RinferError};

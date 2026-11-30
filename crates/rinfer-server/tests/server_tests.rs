@@ -220,3 +220,245 @@ fn test_reasoning_and_tool_call_parsers() {
     assert_eq!(tc_acc.len(), 1);
     assert_eq!(tc_acc[0].function.name, "ping");
 }
+
+fn write_test_safetensors_f32(path: &std::path::Path, tensors: &[(String, Vec<usize>, Vec<f32>)]) {
+    let mut header = serde_json::Map::new();
+    let mut raw = Vec::<u8>::new();
+    for (name, shape, data) in tensors {
+        let start = raw.len();
+        for &v in data {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        let end = raw.len();
+        header.insert(
+            name.clone(),
+            serde_json::json!({
+                "dtype": "F32",
+                "shape": shape,
+                "data_offsets": [start, end]
+            }),
+        );
+    }
+    let mut hb = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+    while hb.len() % 8 != 0 {
+        hb.push(b' ');
+    }
+    let mut out = Vec::with_capacity(8 + hb.len() + raw.len());
+    out.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+    out.extend_from_slice(&hb);
+    out.extend_from_slice(&raw);
+    std::fs::write(path, out).unwrap();
+}
+
+#[tokio::test]
+async fn test_vlm_full_checkpoint_openai_server_and_apc() {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+    use image::{ImageBuffer, Rgb};
+    use rinfer_core::DeviceId;
+
+    let tmp = std::env::temp_dir().join(format!("rinfer_vlm_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. config.json (Qwen2.5-VL small 1-layer model + 1-block ViT)
+    let cfg = serde_json::json!({
+        "model_type": "qwen2_5_vl",
+        "architectures": ["Qwen2_5_VLForConditionalGeneration"],
+        "vocab_size": 32,
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 8,
+        "rms_norm_eps": 1e-6,
+        "tie_word_embeddings": false,
+        "torch_dtype": "float32",
+        "bos_token_id": 1,
+        "eos_token_id": 2,
+        "image_token_id": 10,
+        "vision_start_token_id": 8,
+        "vision_end_token_id": 9,
+        "rope_scaling": { "type": "mrope", "mrope_section": [2, 1, 1] },
+        "vision_config": {
+            "depth": 1,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_heads": 4,
+            "out_hidden_size": 32,
+            "in_chans": 3,
+            "patch_size": 14,
+            "temporal_patch_size": 2,
+            "spatial_merge_size": 2,
+            "fullatt_block_indexes": [0],
+            "window_size": 28
+        }
+    });
+    std::fs::write(tmp.join("config.json"), cfg.to_string()).unwrap();
+
+    // 2. tokenizer.json + tokenizer_config.json
+    let tok_json = serde_json::json!({
+        "version": "1.0",
+        "added_tokens": [
+            { "id": 8, "content": "<|vision_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+            { "id": 9, "content": "<|vision_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+            { "id": 10, "content": "<|image_pad|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true }
+        ],
+        "model": {
+            "type": "WordLevel",
+            "vocab": {
+                "<unk>": 0, "<s>": 1, "</s>": 2,
+                "describe": 3, "this": 4, "image": 5, "now": 6, "please": 7,
+                "<|vision_start|>": 8, "<|vision_end|>": 9, "<|image_pad|>": 10
+            },
+            "unk_token": "<unk>"
+        },
+        "pre_tokenizer": { "type": "Whitespace" }
+    });
+    std::fs::write(tmp.join("tokenizer.json"), tok_json.to_string()).unwrap();
+    std::fs::write(
+        tmp.join("tokenizer_config.json"),
+        serde_json::json!({
+            "chat_template": "{% for m in messages %}{{ m.content }}{% endfor %}"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 3. model.safetensors (text LM + visual encoder weights)
+    let h = 32usize;
+    let inter = 64usize;
+    let kv_dim = 2 * 8;
+    let patch_dim = 3 * 2 * 14 * 14;
+    let merge_dim = h * 4;
+    let mut ts = vec![
+        ("model.embed_tokens.weight".into(), vec![32, h], vec![0.03; 32 * h]),
+        ("model.norm.weight".into(), vec![h], vec![1.0; h]),
+        ("lm_head.weight".into(), vec![32, h], vec![0.02; 32 * h]),
+        // Text layer 0
+        ("model.layers.0.input_layernorm.weight".into(), vec![h], vec![1.0; h]),
+        ("model.layers.0.self_attn.q_proj.weight".into(), vec![h, h], vec![0.02; h * h]),
+        ("model.layers.0.self_attn.k_proj.weight".into(), vec![kv_dim, h], vec![0.02; kv_dim * h]),
+        ("model.layers.0.self_attn.v_proj.weight".into(), vec![kv_dim, h], vec![0.02; kv_dim * h]),
+        ("model.layers.0.self_attn.o_proj.weight".into(), vec![h, h], vec![0.02; h * h]),
+        ("model.layers.0.post_attention_layernorm.weight".into(), vec![h], vec![1.0; h]),
+        ("model.layers.0.mlp.gate_proj.weight".into(), vec![inter, h], vec![0.02; inter * h]),
+        ("model.layers.0.mlp.up_proj.weight".into(), vec![inter, h], vec![0.02; inter * h]),
+        ("model.layers.0.mlp.down_proj.weight".into(), vec![h, inter], vec![0.02; h * inter]),
+        // Vision encoder (visual.*)
+        ("visual.patch_embed.proj.weight".into(), vec![h, patch_dim], vec![0.01; h * patch_dim]),
+        ("visual.blocks.0.norm1.weight".into(), vec![h], vec![1.0; h]),
+        ("visual.blocks.0.attn.qkv.weight".into(), vec![3 * h, h], vec![0.02; 3 * h * h]),
+        ("visual.blocks.0.attn.proj.weight".into(), vec![h, h], vec![0.02; h * h]),
+        ("visual.blocks.0.norm2.weight".into(), vec![h], vec![1.0; h]),
+        ("visual.blocks.0.mlp.gate_proj.weight".into(), vec![inter, h], vec![0.02; inter * h]),
+        ("visual.blocks.0.mlp.up_proj.weight".into(), vec![inter, h], vec![0.02; inter * h]),
+        ("visual.blocks.0.mlp.down_proj.weight".into(), vec![h, inter], vec![0.02; h * inter]),
+        ("visual.merger.ln_q.weight".into(), vec![h], vec![1.0; h]),
+        ("visual.merger.mlp.0.weight".into(), vec![merge_dim, merge_dim], vec![0.02; merge_dim * merge_dim]),
+        ("visual.merger.mlp.2.weight".into(), vec![h, merge_dim], vec![0.02; h * merge_dim]),
+    ];
+    // Differentiate lm_head slightly so it produces token 3 instead of EOS (2)
+    for c in 0..h {
+        ts[2].2[3 * h + c] = 0.25;
+    }
+    write_test_safetensors_f32(&tmp.join("model.safetensors"), &ts);
+
+    let eng = InferenceEngine::load(EngineConfig {
+        model: tmp.to_string_lossy().to_string(),
+        device: DeviceId::Cpu,
+        kv_dtype: DType::F32,
+        max_kv_blocks: Some(32),
+        enable_prefix_cache: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(eng.handle.vision.is_some(), "VisionModel must auto-load from VLM dir");
+
+    let app = build_router(eng.handle.clone());
+    let mk_data_url = |seed_off: u32| -> String {
+        let img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_fn(112, 112, |x, y| {
+            Rgb([
+                ((x + seed_off) * 3) as u8,
+                ((y + seed_off) * 5) as u8,
+                ((x ^ y) + seed_off) as u8,
+            ])
+        });
+        let mut png = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        format!("data:image/png;base64,{}", BASE64.encode(png.into_inner()))
+    };
+    let img_a = mk_data_url(1);
+    let img_b = mk_data_url(99);
+
+    let send_img_req = |app: axum::Router, url: String, stream: bool| {
+        let body = serde_json::json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": url}},
+                    {"type": "text", "text": "describe this image"}
+                ]
+            }],
+            "max_tokens": 3,
+            "temperature": 0.0,
+            "stream": stream
+        });
+        async move {
+            app.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    // Call 1: Image A (cold)
+    let r1 = send_img_req(app.clone(), img_a.clone(), false).await;
+    assert_eq!(r1.status(), StatusCode::OK);
+    let b1 = axum::body::to_bytes(r1.into_body(), 1 << 20).await.unwrap();
+    let v1: serde_json::Value = serde_json::from_slice(&b1).unwrap();
+    assert_eq!(v1["choices"][0]["message"]["role"], "assistant");
+    assert!(v1["usage"]["prompt_tokens"].as_u64().unwrap() >= 18);
+
+    // Call 2: Same Image A (streaming) -> should score an APC prefix cache hit!
+    let r2 = send_img_req(app.clone(), img_a.clone(), true).await;
+    assert_eq!(r2.status(), StatusCode::OK);
+    let b2 = axum::body::to_bytes(r2.into_body(), 1 << 20).await.unwrap();
+    let s2 = String::from_utf8_lossy(&b2);
+    assert!(s2.contains("chat.completion.chunk"));
+    assert!(s2.contains("[DONE]"));
+
+    let m_after_hit = eng.handle.metrics.render_prometheus();
+    let hits_after_a: u64 = m_after_hit
+        .lines()
+        .find_map(|l| l.strip_prefix("rinfer_prefix_cache_hits_total "))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    assert!(
+        hits_after_a >= 1,
+        "expected >=1 APC hit when repeating Image A, got metrics:\n{m_after_hit}"
+    );
+
+    // Call 3: Distinct Image B -> must NOT match Image A's visual block hash!
+    let r3 = send_img_req(app.clone(), img_b, false).await;
+    assert_eq!(r3.status(), StatusCode::OK);
+    let _ = axum::body::to_bytes(r3.into_body(), 1 << 20).await.unwrap();
+    let m_after_b = eng.handle.metrics.render_prometheus();
+    let hits_after_b: u64 = m_after_b
+        .lines()
+        .find_map(|l| l.strip_prefix("rinfer_prefix_cache_hits_total "))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    assert_eq!(
+        hits_after_b, hits_after_a,
+        "distinct Image B must not hit Image A's cached visual prefix blocks"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

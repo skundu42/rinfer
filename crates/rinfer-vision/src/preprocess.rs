@@ -15,7 +15,7 @@ pub struct PreprocessedImage {
     pub mm_hash: u128,
 }
 
-/// Decodes raw image bytes or a `data:image/...;base64,...` URL string into raw bytes.
+/// Decodes raw image bytes, local path, `file://` URL, `http://` URL, or `data:image/...;base64,...` URL.
 pub fn decode_image_source(src: &str) -> Result<Vec<u8>> {
     if let Some(rest) = src.strip_prefix("data:") {
         let (_, b64) = rest
@@ -25,6 +25,18 @@ pub fn decode_image_source(src: &str) -> Result<Vec<u8>> {
             .decode(b64.trim())
             .map_err(|e| RinferError::InvalidArgument(format!("base64 decode: {e}")));
     }
+    if let Some(file_path) = src.strip_prefix("file://") {
+        let p = std::path::Path::new(file_path);
+        if p.exists() {
+            return Ok(std::fs::read(p)?);
+        }
+        return Err(RinferError::InvalidArgument(format!(
+            "file:// image path not found: {file_path}"
+        )));
+    }
+    if let Some(after_scheme) = src.strip_prefix("http://") {
+        return fetch_http_image(after_scheme, src);
+    }
     let p = std::path::Path::new(src);
     if p.exists() {
         return Ok(std::fs::read(p)?);
@@ -32,6 +44,76 @@ pub fn decode_image_source(src: &str) -> Result<Vec<u8>> {
     Err(RinferError::InvalidArgument(format!(
         "image source not found or unsupported URL: {src}"
     )))
+}
+
+fn fetch_http_image(after_scheme: &str, full_url: &str) -> Result<Vec<u8>> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let (host_port, path) = match after_scheme.split_once('/') {
+        Some((hp, p)) => (hp, format!("/{p}")),
+        None => (after_scheme, "/".to_string()),
+    };
+    let addr = if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{host_port}:80")
+    };
+    let mut stream = TcpStream::connect(&addr)
+        .map_err(|e| RinferError::InvalidArgument(format!("http fetch '{full_url}': {e}")))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nAccept: image/*,*/*\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| RinferError::InvalidArgument(format!("http write '{full_url}': {e}")))?;
+
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| RinferError::InvalidArgument(format!("http read '{full_url}': {e}")))?;
+
+    let split_pos = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| RinferError::InvalidArgument(format!("malformed HTTP response for '{full_url}'")))?;
+    let headers = String::from_utf8_lossy(&raw[..split_pos]);
+    let status_line = headers.lines().next().unwrap_or("");
+    if !status_line.contains(" 200 ") && !status_line.ends_with(" 200") {
+        return Err(RinferError::InvalidArgument(format!(
+            "HTTP error fetching '{full_url}': {status_line}"
+        )));
+    }
+    let body = &raw[split_pos + 4..];
+    let is_chunked = headers
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked");
+    if is_chunked {
+        let mut decoded = Vec::new();
+        let mut cursor = 0usize;
+        while cursor < body.len() {
+            let Some(crlf) = body[cursor..].windows(2).position(|w| w == b"\r\n") else {
+                break;
+            };
+            let hex_str = std::str::from_utf8(&body[cursor..cursor + crlf])
+                .unwrap_or("0")
+                .trim();
+            let sz = usize::from_str_radix(hex_str, 16).unwrap_or(0);
+            cursor += crlf + 2;
+            if sz == 0 || cursor + sz > body.len() {
+                break;
+            }
+            decoded.extend_from_slice(&body[cursor..cursor + sz]);
+            cursor += sz + 2;
+        }
+        Ok(decoded)
+    } else {
+        Ok(body.to_vec())
+    }
 }
 
 /// Computes a 128-bit content hash over image bytes for APC prefix caching.
