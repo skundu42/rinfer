@@ -15,3 +15,6 @@ cudarc = { workspace = true, optional = true, features = ["f16"] }
 half.workspace = true
 parking_lot.workspace = true
 rinfer-core.workspace = true
+
+[dev-dependencies]
+rinfer-cpu.workspace = true

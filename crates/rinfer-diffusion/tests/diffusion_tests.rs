@@ -4,9 +4,25 @@ use rinfer_diffusion::{
     DdimScheduler, DiffusionEngine, DpmSolverMultistepScheduler, EulerDiscreteScheduler,
     FlowMatchEulerDiscreteScheduler, SchedulerKind,
 };
+#[cfg(target_os = "macos")]
 use rinfer_metal::MetalBackend;
 use rinfer_models::{DiffusionPipeline, ImageGenRequest};
 use std::sync::Arc;
+
+fn gpu_backend() -> Arc<dyn ComputeBackend> {
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(MetalBackend::new(0).unwrap())
+    }
+    #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+    {
+        Arc::new(rinfer_cuda::CudaBackend::new(0).unwrap())
+    }
+    #[cfg(not(any(target_os = "macos", feature = "cuda")))]
+    {
+        Arc::new(CpuBackend::new())
+    }
+}
 
 #[test]
 fn test_diffusion_schedulers() {
@@ -30,7 +46,7 @@ fn test_diffusion_schedulers() {
 #[test]
 fn test_flux_and_sd_end_to_end_cpu_vs_metal_png() {
     let cpu: Arc<dyn ComputeBackend> = Arc::new(CpuBackend::new());
-    let mtl: Arc<dyn ComputeBackend> = Arc::new(MetalBackend::new(0).unwrap());
+    let mtl: Arc<dyn ComputeBackend> = gpu_backend();
 
     let req = ImageGenRequest {
         prompt: "a futuristic rustacean robot in neon Tokyo".into(),
@@ -278,7 +294,7 @@ fn test_diffusers_flux_dir_and_sequential_offload_parity() {
         &[("shared.weight".into(), vec![128, 32], vec![0.03; 128 * 32])],
     );
 
-    let mtl: Arc<dyn ComputeBackend> = Arc::new(MetalBackend::new(0).unwrap());
+    let mtl: Arc<dyn ComputeBackend> = gpu_backend();
     let req = ImageGenRequest {
         prompt: "flux castle on hill".into(),
         negative_prompt: None,

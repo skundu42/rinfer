@@ -4,12 +4,28 @@ use rinfer_core::{
 use rinfer_cpu::CpuBackend;
 use rinfer_formats::{resolve_model_path, ResolvedModel};
 use rinfer_kv::{KvBlockPool, KvLayerSpec};
+#[cfg(target_os = "macos")]
 use rinfer_metal::MetalBackend;
 use rinfer_models::{
     classify_model, supported_families, ArchitectureFamily, DecoderTransformer, ForwardBatch,
     HiddenAct, LayerKind, ModelConfig, RouterKind, TextModel,
 };
 use std::sync::Arc;
+
+fn gpu_backend() -> Arc<dyn ComputeBackend> {
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(MetalBackend::new(0).unwrap())
+    }
+    #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+    {
+        Arc::new(rinfer_cuda::CudaBackend::new(0).unwrap())
+    }
+    #[cfg(not(any(target_os = "macos", feature = "cuda")))]
+    {
+        Arc::new(CpuBackend::new())
+    }
+}
 
 fn try_load_cached_config(repo: &str) -> Option<ModelConfig> {
     let resolved = resolve_model_path(repo).ok()?;
@@ -33,7 +49,7 @@ fn assert_finite(vals: &[f32], label: &str) {
 
 fn run_cpu_vs_metal_parity(cfg: ModelConfig, label: &str) {
     let cpu: Arc<dyn ComputeBackend> = Arc::new(CpuBackend::new());
-    let mtl: Arc<dyn ComputeBackend> = Arc::new(MetalBackend::new(0).unwrap());
+    let mtl: Arc<dyn ComputeBackend> = gpu_backend();
     let comm = Arc::new(SingleDeviceComm);
 
     let m_cpu = DecoderTransformer::from_synthetic(

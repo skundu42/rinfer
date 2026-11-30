@@ -83,19 +83,20 @@ mod cuda_backend {
         }
 
         fn alloc_zeros(&self, shape: Shape, dtype: DType) -> Result<Tensor> {
-            let mut t = self.alloc(shape, dtype)?;
+            let t = self.alloc(shape, dtype)?;
+            let len = t.size_bytes();
+            if len == 0 {
+                return Ok(t);
+            }
             let cb = t
                 .buffer
                 .downcast_ref::<CudaBuffer>()
                 .ok_or_else(|| RinferError::BackendError("expected CudaBuffer".into()))?;
             let ptr = cb.device_ptr_u64(t.byte_offset);
-            let mut view = unsafe { self.rt.stream.upgrade_device_ptr::<u8>(ptr, t.size_bytes()) };
-            self.rt
-                .stream
-                .memset_zeros(&mut view)
-                .map_err(|e| RinferError::BackendError(format!("cuda memset_zeros: {e:?}")))?;
+            let mut view = unsafe { self.rt.stream.upgrade_device_ptr::<u8>(ptr, len) };
+            let res = self.rt.stream.memset_zeros(&mut view);
             view.leak();
-            let _ = &mut t;
+            res.map_err(|e| RinferError::BackendError(format!("cuda memset_zeros: {e:?}")))?;
             Ok(t)
         }
 
@@ -107,46 +108,46 @@ mod cuda_backend {
                 ));
             }
             let t = self.alloc(shape, dtype)?;
+            if expected == 0 {
+                return Ok(t);
+            }
             let ptr = cuda_ptr(&t)?;
             let mut view = unsafe { self.rt.stream.upgrade_device_ptr::<u8>(ptr, expected) };
-            self.rt
-                .stream
-                .memcpy_htod(bytes, &mut view)
-                .map_err(|e| RinferError::BackendError(format!("cuda memcpy_htod: {e:?}")))?;
+            let res = self.rt.stream.memcpy_htod(bytes, &mut view);
             view.leak();
+            res.map_err(|e| RinferError::BackendError(format!("cuda memcpy_htod: {e:?}")))?;
             Ok(t)
         }
 
         fn copy_to_host(&self, tensor: &Tensor) -> Result<Vec<u8>> {
+            let len = tensor.size_bytes();
+            if len == 0 {
+                return Ok(Vec::new());
+            }
             let ptr = cuda_ptr(tensor)?;
             let view = unsafe {
                 self.rt
                     .stream
-                    .upgrade_device_ptr::<u8>(ptr, tensor.size_bytes())
+                    .upgrade_device_ptr::<u8>(ptr, len)
             };
-            let res = self
-                .rt
-                .stream
-                .clone_dtoh(&view)
-                .map_err(|e| RinferError::BackendError(format!("cuda clone_dtoh: {e:?}")));
+            let res = self.rt.stream.clone_dtoh(&view);
             view.leak();
-            res
+            res.map_err(|e| RinferError::BackendError(format!("cuda clone_dtoh: {e:?}")))
         }
 
         fn copy_tensor(&self, src: &Tensor, dst: &mut Tensor) -> Result<()> {
+            let len = src.size_bytes();
+            if len == 0 {
+                return Ok(());
+            }
             let s_ptr = cuda_ptr(src)?;
             let d_ptr = cuda_ptr(dst)?;
-            let len = src.size_bytes();
             let s_view = unsafe { self.rt.stream.upgrade_device_ptr::<u8>(s_ptr, len) };
             let mut d_view = unsafe { self.rt.stream.upgrade_device_ptr::<u8>(d_ptr, len) };
-            let res = self
-                .rt
-                .stream
-                .memcpy_dtod(&s_view, &mut d_view)
-                .map_err(|e| RinferError::BackendError(format!("cuda memcpy_dtod: {e:?}")));
+            let res = self.rt.stream.memcpy_dtod(&s_view, &mut d_view);
             s_view.leak();
             d_view.leak();
-            res
+            res.map_err(|e| RinferError::BackendError(format!("cuda memcpy_dtod: {e:?}")))
         }
 
         fn embedding_gather(&self, table: &Tensor, token_ids: &Tensor, out: &mut Tensor) -> Result<()> {
@@ -230,7 +231,11 @@ mod cuda_backend {
                 return Ok(());
             }
 
-            // cuBLAS Tensor Core GemmEx for prefill (M > 4)
+            // cuBLAS Tensor Core GemmEx for prefill (M > 8)
+            self.rt
+                .ctx
+                .bind_to_thread()
+                .map_err(|e| RinferError::BackendError(format!("cuda bind_to_thread: {e:?}")))?;
             let dt = match a.dtype {
                 DType::F32 => cublas_sys::cudaDataType_t::CUDA_R_32F,
                 DType::F16 => cublas_sys::cudaDataType_t::CUDA_R_16F,
@@ -275,6 +280,9 @@ mod cuda_backend {
             let k = a.shape.dim(1)? as u32;
             let (n_us, _) = w.dims();
             let n = n_us as u32;
+            if m == 0 || n == 0 || k == 0 {
+                return Ok(());
+            }
             let cfg = LaunchConfig {
                 grid_dim: (n.div_ceil(4), m, 1),
                 block_dim: (32, 4, 1),
@@ -488,7 +496,10 @@ mod cuda_backend {
             out: &mut Tensor,
         ) -> Result<()> {
             let hidden = x.shape.dim(x.shape.rank() - 1)? as u32;
-            let rows = (x.numel() / hidden as usize) as u32;
+            let rows = if hidden == 0 { 0 } else { (x.numel() / hidden as usize) as u32 };
+            if rows == 0 || hidden == 0 {
+                return Ok(());
+            }
             let f = self.rt.func("rmsnorm_kernel")?;
             let (xp, wp, op) = (cuda_ptr(x)?, cuda_ptr(weight)?, cuda_ptr(out)?);
             let (xdt, wdt, odt) = (
@@ -531,7 +542,10 @@ mod cuda_backend {
             norm_out: &mut Tensor,
         ) -> Result<()> {
             let hidden = x.shape.dim(x.shape.rank() - 1)? as u32;
-            let rows = (x.numel() / hidden as usize) as u32;
+            let rows = if hidden == 0 { 0 } else { (x.numel() / hidden as usize) as u32 };
+            if rows == 0 || hidden == 0 {
+                return Ok(());
+            }
             let f = self.rt.func("add_rmsnorm_kernel")?;
             let (xp, rp, wp, op) = (
                 cuda_ptr(x)?,
@@ -586,16 +600,70 @@ mod cuda_backend {
             let hq = q.shape.dim(1)? as u32;
             let d = q.shape.dim(2)? as u32;
             let hk = k.shape.dim(1)? as u32;
+            if t == 0 || d == 0 {
+                return Ok(());
+            }
             let rot = rope.rotary_dim as u32;
             let style = match rope.style {
                 RopeStyle::NeoX => 0u32,
                 RopeStyle::GptJ => 1u32,
+            };
+            let (
+                scaling_kind,
+                factor,
+                low_freq_factor,
+                high_freq_factor,
+                orig_max_pos,
+                beta_fast,
+                beta_slow,
+                attn_factor,
+            ) = match &rope.scaling {
+                rinfer_core::RopeScaling::None | rinfer_core::RopeScaling::MRope { .. } => {
+                    (0u32, 1.0f32, 1.0f32, 4.0f32, 8192.0f32, 32.0f32, 1.0f32, 1.0f32)
+                }
+                rinfer_core::RopeScaling::Linear { factor } => {
+                    (1u32, *factor, 1.0f32, 4.0f32, 8192.0f32, 32.0f32, 1.0f32, 1.0f32)
+                }
+                rinfer_core::RopeScaling::Llama3 {
+                    factor,
+                    low_freq_factor,
+                    high_freq_factor,
+                    original_max_position_embeddings,
+                } => (
+                    2u32,
+                    *factor,
+                    *low_freq_factor,
+                    *high_freq_factor,
+                    *original_max_position_embeddings as f32,
+                    32.0f32,
+                    1.0f32,
+                    1.0f32,
+                ),
+                rinfer_core::RopeScaling::YaRN {
+                    factor,
+                    original_max_position_embeddings,
+                    beta_fast,
+                    beta_slow,
+                    attention_factor,
+                } => (
+                    3u32,
+                    *factor,
+                    1.0f32,
+                    4.0f32,
+                    *original_max_position_embeddings as f32,
+                    *beta_fast,
+                    *beta_slow,
+                    *attention_factor,
+                ),
             };
             let f = self.rt.func("qk_norm_rope_kernel")?;
             let pos_p = cuda_ptr(positions)?;
             let pos_dt = dtype_code(positions.dtype)?;
 
             for (ten, heads, norm) in [(q, hq, q_norm), (k, hk, k_norm)] {
+                if heads == 0 {
+                    continue;
+                }
                 let xp = cuda_ptr(ten)?;
                 let np = match norm {
                     Some(n) => cuda_ptr(n)?,
@@ -627,6 +695,14 @@ mod cuda_backend {
                         .arg(&xdt)
                         .arg(&ndt)
                         .arg(&pos_dt)
+                        .arg(&scaling_kind)
+                        .arg(&factor)
+                        .arg(&low_freq_factor)
+                        .arg(&high_freq_factor)
+                        .arg(&orig_max_pos)
+                        .arg(&beta_fast)
+                        .arg(&beta_slow)
+                        .arg(&attn_factor)
                         .launch(cfg)
                 }
                 .map_err(|e| RinferError::BackendError(format!("cuda qk_norm_rope: {e:?}")))?;
@@ -648,6 +724,9 @@ mod cuda_backend {
             let hq = q.shape.dim(1)? as u32;
             let d = q.shape.dim(2)? as u32;
             let hk = k.shape.dim(1)? as u32;
+            if t == 0 || d == 0 {
+                return Ok(());
+            }
             let rot = rope.rotary_dim as u32;
             let (sec0, sec1, inter) = match rope.scaling {
                 rinfer_core::RopeScaling::MRope {
@@ -700,7 +779,10 @@ mod cuda_backend {
 
         fn silu_mul(&self, gate_up: &Tensor, out: &mut Tensor) -> Result<()> {
             let inter = out.shape.dim(out.shape.rank() - 1)? as u32;
-            let rows = (out.numel() / inter as usize) as u32;
+            let rows = if inter == 0 { 0 } else { (out.numel() / inter as usize) as u32 };
+            if rows == 0 || inter == 0 {
+                return Ok(());
+            }
             let f = self.rt.func("silu_mul_kernel")?;
             let (ip, op) = (cuda_ptr(gate_up)?, cuda_ptr(out)?);
             let (idt, odt) = (dtype_code(gate_up.dtype)?, dtype_code(out.dtype)?);
@@ -727,7 +809,10 @@ mod cuda_backend {
 
         fn gelu_mul(&self, gate_up: &Tensor, out: &mut Tensor) -> Result<()> {
             let inter = out.shape.dim(out.shape.rank() - 1)? as u32;
-            let rows = (out.numel() / inter as usize) as u32;
+            let rows = if inter == 0 { 0 } else { (out.numel() / inter as usize) as u32 };
+            if rows == 0 || inter == 0 {
+                return Ok(());
+            }
             let f = self.rt.func("gelu_mul_kernel")?;
             let (ip, op) = (cuda_ptr(gate_up)?, cuda_ptr(out)?);
             let (idt, odt) = (dtype_code(gate_up.dtype)?, dtype_code(out.dtype)?);
@@ -754,6 +839,9 @@ mod cuda_backend {
 
         fn add_inplace(&self, a: &mut Tensor, b: &Tensor) -> Result<()> {
             let n = a.numel() as u32;
+            if n == 0 {
+                return Ok(());
+            }
             let f = self.rt.func("add_inplace_kernel")?;
             let (ap, bp) = (cuda_ptr(a)?, cuda_ptr(b)?);
             let (adt, bdt) = (dtype_code(a.dtype)?, dtype_code(b.dtype)?);
@@ -776,6 +864,9 @@ mod cuda_backend {
         fn add_bias_inplace(&self, a: &mut Tensor, bias: &Tensor) -> Result<()> {
             let n = a.numel() as u32;
             let cols = a.shape.dim(a.shape.rank() - 1)? as u32;
+            if n == 0 || cols == 0 {
+                return Ok(());
+            }
             let f = self.rt.func("add_bias_inplace_kernel")?;
             let (ap, bp) = (cuda_ptr(a)?, cuda_ptr(bias)?);
             let (adt, bdt) = (dtype_code(a.dtype)?, dtype_code(bias.dtype)?);
@@ -798,6 +889,9 @@ mod cuda_backend {
 
         fn scale_inplace(&self, a: &mut Tensor, scale: f32) -> Result<()> {
             let n = a.numel() as u32;
+            if n == 0 {
+                return Ok(());
+            }
             let f = self.rt.func("scale_inplace_kernel")?;
             let ap = cuda_ptr(a)?;
             let adt = dtype_code(a.dtype)?;
@@ -817,6 +911,9 @@ mod cuda_backend {
 
         fn cast_dtype(&self, src: &Tensor, dst: &mut Tensor) -> Result<()> {
             let n = src.numel() as u32;
+            if n == 0 {
+                return Ok(());
+            }
             let f = self.rt.func("cast_dtype_kernel")?;
             let (sp, dp) = (cuda_ptr(src)?, cuda_ptr(dst)?);
             let (sdt, ddt) = (dtype_code(src.dtype)?, dtype_code(dst.dtype)?);
@@ -988,6 +1085,9 @@ mod cuda_backend {
             let num_tokens = k.shape.dim(0)? as u32;
             let num_kv_heads = k.shape.dim(1)? as u32;
             let head_dim = k.shape.dim(2)? as u32;
+            if num_tokens == 0 || num_kv_heads == 0 || head_dim == 0 {
+                return Ok(());
+            }
             let block_size = k_cache.shape.dim(2)? as u32;
             let (k_inv, v_inv) = match kv_scale {
                 Some((ks, vs)) => (1.0 / ks.max(1e-8), 1.0 / vs.max(1e-8)),
@@ -1046,6 +1146,9 @@ mod cuda_backend {
             let num_seqs = q.shape.dim(0)? as u32;
             let num_q_heads = q.shape.dim(1)? as u32;
             let head_dim = q.shape.dim(2)? as u32;
+            if num_seqs == 0 || num_q_heads == 0 || head_dim == 0 {
+                return Ok(());
+            }
             let num_kv_heads = k_cache.shape.dim(1)? as u32;
             let block_size = k_cache.shape.dim(2)? as u32;
             let max_num_blocks = block_tables.shape.dim(1)? as u32;
@@ -1204,6 +1307,9 @@ mod cuda_backend {
             let total_q = q.shape.dim(0)?;
             let num_q_heads = q.shape.dim(1)? as u32;
             let head_dim = q.shape.dim(2)? as u32;
+            if total_q == 0 || num_q_heads == 0 || head_dim == 0 {
+                return Ok(());
+            }
             let num_kv_heads = k_cache.shape.dim(1)? as u32;
             let block_size = k_cache.shape.dim(2)? as u32;
             let max_num_blocks = block_tables.shape.dim(1)? as u32;
@@ -1340,7 +1446,10 @@ mod cuda_backend {
             out: &mut Tensor,
         ) -> Result<()> {
             let hidden = x.shape.dim(x.shape.rank() - 1)? as u32;
-            let rows = (x.numel() / hidden as usize) as u32;
+            let rows = if hidden == 0 { 0 } else { (x.numel() / hidden as usize) as u32 };
+            if rows == 0 || hidden == 0 {
+                return Ok(());
+            }
             let f = self.rt.func("layer_norm_kernel")?;
             let (xp, op) = (cuda_ptr(x)?, cuda_ptr(out)?);
             let wp = weight.map(cuda_ptr).transpose()?.unwrap_or(0);
@@ -1394,6 +1503,9 @@ mod cuda_backend {
             let c = x.shape.dim(1)? as u32;
             let hw = (x.shape.dim(2)? * x.shape.dim(3)?) as u32;
             let ng = num_groups as u32;
+            if b == 0 || c == 0 || hw == 0 || ng == 0 {
+                return Ok(());
+            }
             let f = self.rt.func("group_norm_kernel")?;
             let (xp, op) = (cuda_ptr(x)?, cuda_ptr(out)?);
             let wp = weight.map(cuda_ptr).transpose()?.unwrap_or(0);
@@ -1438,6 +1550,9 @@ mod cuda_backend {
 
         fn gelu_inplace(&self, x: &mut Tensor, approx_tanh: bool) -> Result<()> {
             let n = x.numel() as u32;
+            if n == 0 {
+                return Ok(());
+            }
             let xp = cuda_ptr(x)?;
             let ap = approx_tanh as u32;
             let dt = dtype_code(x.dtype)?;
@@ -1458,6 +1573,9 @@ mod cuda_backend {
 
         fn silu_inplace(&self, x: &mut Tensor) -> Result<()> {
             let n = x.numel() as u32;
+            if n == 0 {
+                return Ok(());
+            }
             let xp = cuda_ptr(x)?;
             let dt = dtype_code(x.dtype)?;
             let f = self.rt.func("silu_inplace_kernel")?;
@@ -1491,6 +1609,9 @@ mod cuda_backend {
             let kw = weight.shape.dim(3)? as u32;
             let oh = out.shape.dim(2)? as u32;
             let ow = out.shape.dim(3)? as u32;
+            if b == 0 || cout == 0 || oh == 0 || ow == 0 {
+                return Ok(());
+            }
             let f = self.rt.func("conv2d_kernel")?;
             let (ip, wp, op) = (cuda_ptr(input)?, cuda_ptr(weight)?, cuda_ptr(out)?);
             let bp = bias.map(cuda_ptr).transpose()?.unwrap_or(0);
@@ -1551,6 +1672,9 @@ mod cuda_backend {
             let w = input.shape.dim(3)? as u32;
             let oh = out.shape.dim(2)? as u32;
             let ow = out.shape.dim(3)? as u32;
+            if bc == 0 || oh == 0 || ow == 0 {
+                return Ok(());
+            }
             let f = self.rt.func("upsample_nearest_2x_kernel")?;
             let (ip, op) = (cuda_ptr(input)?, cuda_ptr(out)?);
             let (idt, odt) = (dtype_code(input.dtype)?, dtype_code(out.dtype)?);
@@ -1593,6 +1717,9 @@ mod cuda_backend {
             let d = q.shape.dim(3)? as u32;
             let skv = k.shape.dim(1)? as u32;
             let hkv = k.shape.dim(2)? as u32;
+            if b == 0 || sq == 0 || hq == 0 || d == 0 {
+                return Ok(());
+            }
             let causal = is_causal as u32;
             let f = self.rt.func("full_attention")?;
             let (qp, kp, vp, op) = (cuda_ptr(q)?, cuda_ptr(k)?, cuda_ptr(v)?, cuda_ptr(out)?);
@@ -1642,7 +1769,10 @@ mod cuda_backend {
             out: &mut Tensor,
         ) -> Result<()> {
             let hidden = x.shape.dim(x.shape.rank() - 1)? as u32;
-            let rows = (x.numel() / hidden as usize) as u32;
+            let rows = if hidden == 0 { 0 } else { (x.numel() / hidden as usize) as u32 };
+            if rows == 0 || hidden == 0 {
+                return Ok(());
+            }
             let f = self.rt.func("ada_ln_zero_kernel")?;
             let (xp, shp, scp, op) = (
                 cuda_ptr(x)?,

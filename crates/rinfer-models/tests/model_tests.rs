@@ -4,9 +4,25 @@ use rinfer_core::{
 use rinfer_cpu::CpuBackend;
 use rinfer_formats::QuantizationConfig;
 use rinfer_kv::KvBlockPool;
+#[cfg(target_os = "macos")]
 use rinfer_metal::MetalBackend;
 use rinfer_models::{DecoderTransformer, ForwardBatch, HiddenAct, ModelConfig, TextModel};
 use std::sync::Arc;
+
+fn gpu_backend() -> Arc<dyn ComputeBackend> {
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(MetalBackend::new(0).unwrap())
+    }
+    #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+    {
+        Arc::new(rinfer_cuda::CudaBackend::new(0).unwrap())
+    }
+    #[cfg(not(any(target_os = "macos", feature = "cuda")))]
+    {
+        Arc::new(CpuBackend::new())
+    }
+}
 
 fn tiny_qwen3_config() -> ModelConfig {
     ModelConfig {
@@ -49,7 +65,7 @@ fn tiny_qwen3_config() -> ModelConfig {
 fn test_synthetic_qwen3_cpu_vs_metal_parity() {
     let cfg = tiny_qwen3_config();
     let cpu: Arc<dyn ComputeBackend> = Arc::new(CpuBackend::new());
-    let mtl: Arc<dyn ComputeBackend> = Arc::new(MetalBackend::new(0).unwrap());
+    let mtl: Arc<dyn ComputeBackend> = gpu_backend();
     let comm = Arc::new(SingleDeviceComm);
 
     let m_cpu = DecoderTransformer::from_synthetic(

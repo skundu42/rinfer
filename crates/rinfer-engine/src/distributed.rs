@@ -6,6 +6,7 @@ use rinfer_core::{
 use rinfer_cpu::CpuBackend;
 use rinfer_formats::WeightSource;
 use rinfer_kv::{KvBlockPool, DEFAULT_BLOCK_SIZE};
+#[cfg(target_os = "macos")]
 use rinfer_metal::MetalBackend;
 use rinfer_models::{DecoderTransformer, ForwardBatch, ModelConfig, TextModel};
 use std::collections::HashMap;
@@ -32,7 +33,19 @@ impl Default for ParallelConfig {
 pub fn make_backend(device: DeviceId) -> Result<Arc<dyn ComputeBackend>> {
     match device {
         DeviceId::Cpu => Ok(Arc::new(CpuBackend::new())),
-        DeviceId::Metal(id) => Ok(Arc::new(MetalBackend::new(id)?)),
+        DeviceId::Metal(id) => {
+            #[cfg(target_os = "macos")]
+            {
+                Ok(Arc::new(MetalBackend::new(id)?))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = id;
+                Err(RinferError::Unsupported(
+                    "Metal backend is only available on macOS".into(),
+                ))
+            }
+        }
         DeviceId::Cuda(id) => {
             #[cfg(feature = "cuda")]
             {

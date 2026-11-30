@@ -77,10 +77,10 @@ extern "C" __global__ void paged_attention_v1(
     uint32_t ctx_len = raw_ctx > 0 ? (uint32_t)raw_ctx : 0u;
     uint32_t kv_start = (sliding_window > 0u && ctx_len > sliding_window) ? (ctx_len - sliding_window) : 0u;
 
-    float q_reg[8];
-    float acc[8];
+    float q_reg[16];
+    float acc[16];
     uint32_t q_base = (seq * num_q_heads + qh) * head_dim;
-    for (uint32_t i = 0; i < 8u; i++) {
+    for (uint32_t i = 0; i < 16u; i++) {
         uint32_t d = lane + i * 32u;
         q_reg[i] = (d < head_dim) ? load_elem(Q, q_base + d, q_dtype) : 0.0f;
         acc[i] = 0.0f;
@@ -96,7 +96,7 @@ extern "C" __global__ void paged_attention_v1(
         uint32_t kv_base = ((phys_blk * num_kv_heads + kvh) * block_size + blk_off) * head_dim;
 
         float pd = 0.0f;
-        for (uint32_t i = 0; i < 8u; i++) {
+        for (uint32_t i = 0; i < 16u; i++) {
             uint32_t d = lane + i * 32u;
             if (d < head_dim) pd += q_reg[i] * load_elem(k_cache, kv_base + d, kv_dtype);
         }
@@ -108,7 +108,7 @@ extern "C" __global__ void paged_attention_v1(
         float resc = (max_logit > -1e37f) ? expf(max_logit - new_max) : 0.0f;
         float prob = expf(logit - new_max);
         exp_sum = exp_sum * resc + prob;
-        for (uint32_t i = 0; i < 8u; i++) {
+        for (uint32_t i = 0; i < 16u; i++) {
             uint32_t d = lane + i * 32u;
             if (d < head_dim) {
                 acc[i] = acc[i] * resc + prob * (load_elem(v_cache, kv_base + d, kv_dtype) * v_scale);
@@ -118,7 +118,7 @@ extern "C" __global__ void paged_attention_v1(
     }
 
     float inv = (exp_sum > 0.0f) ? (1.0f / exp_sum) : 0.0f;
-    for (uint32_t i = 0; i < 8u; i++) {
+    for (uint32_t i = 0; i < 16u; i++) {
         uint32_t d = lane + i * 32u;
         if (d < head_dim) store_elem(Out, q_base + d, out_dtype, acc[i] * inv);
     }
@@ -174,9 +174,9 @@ extern "C" __global__ void paged_attention_v2(
     uint32_t kvh = qh / gqa;
     uint32_t q_base = (seq * num_q_heads + qh) * head_dim;
 
-    float q_reg[8];
-    float acc[8];
-    for (uint32_t i = 0; i < 8u; i++) {
+    float q_reg[16];
+    float acc[16];
+    for (uint32_t i = 0; i < 16u; i++) {
         uint32_t d = lane + i * 32u;
         q_reg[i] = (d < head_dim) ? load_elem(Q, q_base + d, q_dtype) : 0.0f;
         acc[i] = 0.0f;
@@ -192,7 +192,7 @@ extern "C" __global__ void paged_attention_v2(
         uint32_t kv_base = ((phys_blk * num_kv_heads + kvh) * block_size + blk_off) * head_dim;
 
         float pd = 0.0f;
-        for (uint32_t i = 0; i < 8u; i++) {
+        for (uint32_t i = 0; i < 16u; i++) {
             uint32_t d = lane + i * 32u;
             if (d < head_dim) pd += q_reg[i] * load_elem(k_cache, kv_base + d, kv_dtype);
         }
@@ -204,7 +204,7 @@ extern "C" __global__ void paged_attention_v2(
         float resc = (max_logit > -1e37f) ? expf(max_logit - new_max) : 0.0f;
         float prob = expf(logit - new_max);
         exp_sum = exp_sum * resc + prob;
-        for (uint32_t i = 0; i < 8u; i++) {
+        for (uint32_t i = 0; i < 16u; i++) {
             uint32_t d = lane + i * 32u;
             if (d < head_dim) acc[i] = acc[i] * resc + prob * (load_elem(v_cache, kv_base + d, kv_dtype) * v_scale);
         }
@@ -217,7 +217,7 @@ extern "C" __global__ void paged_attention_v2(
     }
     uint32_t out_base = meta_idx * head_dim;
     float inv = (exp_sum > 0.0f) ? (1.0f / exp_sum) : 0.0f;
-    for (uint32_t i = 0; i < 8u; i++) {
+    for (uint32_t i = 0; i < 16u; i++) {
         uint32_t d = lane + i * 32u;
         if (d < head_dim) tmp_out[out_base + d] = acc[i] * inv;
     }
@@ -257,7 +257,7 @@ extern "C" __global__ void paged_attention_v2_reduce(
     }
 
     uint32_t out_base = (seq * num_q_heads + qh) * head_dim;
-    for (uint32_t i = 0; i < 8u; i++) {
+    for (uint32_t i = 0; i < 16u; i++) {
         uint32_t d = lane + i * 32u;
         if (d < head_dim) {
             float acc = 0.0f;
@@ -310,9 +310,9 @@ extern "C" __global__ void paged_attention_prefill(
     uint32_t kvh = qh / gqa;
     uint32_t q_base = (tok * num_q_heads + qh) * head_dim;
 
-    float q_reg[8];
-    float acc[8];
-    for (uint32_t i = 0; i < 8u; i++) {
+    float q_reg[16];
+    float acc[16];
+    for (uint32_t i = 0; i < 16u; i++) {
         uint32_t d = lane + i * 32u;
         q_reg[i] = (d < head_dim) ? load_elem(Q, q_base + d, q_dtype) : 0.0f;
         acc[i] = 0.0f;
@@ -328,7 +328,7 @@ extern "C" __global__ void paged_attention_prefill(
         uint32_t kv_base = ((phys_blk * num_kv_heads + kvh) * block_size + blk_off) * head_dim;
 
         float pd = 0.0f;
-        for (uint32_t i = 0; i < 8u; i++) {
+        for (uint32_t i = 0; i < 16u; i++) {
             uint32_t d = lane + i * 32u;
             if (d < head_dim) pd += q_reg[i] * load_elem(k_cache, kv_base + d, kv_dtype);
         }
@@ -340,7 +340,7 @@ extern "C" __global__ void paged_attention_prefill(
         float resc = (max_logit > -1e37f) ? expf(max_logit - new_max) : 0.0f;
         float prob = expf(logit - new_max);
         exp_sum = exp_sum * resc + prob;
-        for (uint32_t i = 0; i < 8u; i++) {
+        for (uint32_t i = 0; i < 16u; i++) {
             uint32_t d = lane + i * 32u;
             if (d < head_dim) {
                 acc[i] = acc[i] * resc + prob * (load_elem(v_cache, kv_base + d, kv_dtype) * v_scale);
@@ -350,159 +350,9 @@ extern "C" __global__ void paged_attention_prefill(
     }
 
     float inv = (exp_sum > 0.0f) ? (1.0f / exp_sum) : 0.0f;
-    for (uint32_t i = 0; i < 8u; i++) {
+    for (uint32_t i = 0; i < 16u; i++) {
         uint32_t d = lane + i * 32u;
         if (d < head_dim) store_elem(Out, q_base + d, out_dtype, acc[i] * inv);
-    }
-}
-
-extern "C" __global__ void paged_attention_v2(
-    const uint8_t* Q,
-    const uint8_t* k_cache,
-    const uint8_t* v_cache,
-    const int* block_tables,
-    const int* context_lens,
-    float* tmp_out,
-    float* tmp_max,
-    float* tmp_sum,
-    uint32_t num_seqs,
-    uint32_t num_q_heads,
-    uint32_t num_kv_heads,
-    uint32_t head_dim,
-    uint32_t block_size,
-    uint32_t max_num_blocks,
-    uint32_t sliding_window,
-    float scale,
-    float logit_softcap,
-    float k_scale,
-    float v_scale,
-    int q_dtype,
-    int kv_dtype,
-    uint32_t partition_size,
-    uint32_t max_num_partitions
-) {
-    uint32_t qh = blockIdx.x;
-    uint32_t seq = blockIdx.y;
-    uint32_t part = blockIdx.z;
-    uint32_t lane = threadIdx.x;
-    if (qh >= num_q_heads || seq >= num_seqs || part >= max_num_partitions) return;
-
-    int raw_ctx = context_lens[seq];
-    uint32_t ctx_len = raw_ctx > 0 ? (uint32_t)raw_ctx : 0u;
-    uint32_t kv_start_global = (sliding_window > 0u && ctx_len > sliding_window) ? (ctx_len - sliding_window) : 0u;
-    uint32_t part_start = max(part * partition_size, kv_start_global);
-    uint32_t part_end = min((part + 1u) * partition_size, ctx_len);
-
-    uint32_t meta_idx = (seq * num_q_heads + qh) * max_num_partitions + part;
-    if (part_start >= part_end) {
-        if (lane == 0u) {
-            tmp_max[meta_idx] = -1e38f;
-            tmp_sum[meta_idx] = 0.0f;
-        }
-        return;
-    }
-
-    uint32_t gqa = num_q_heads / num_kv_heads;
-    uint32_t kvh = qh / gqa;
-    uint32_t q_base = (seq * num_q_heads + qh) * head_dim;
-
-    float q_reg[8];
-    float acc[8];
-    for (uint32_t i = 0; i < 8u; i++) {
-        uint32_t d = lane + i * 32u;
-        q_reg[i] = (d < head_dim) ? load_elem(Q, q_base + d, q_dtype) : 0.0f;
-        acc[i] = 0.0f;
-    }
-
-    float max_logit = -1e38f;
-    float exp_sum = 0.0f;
-    const int* seq_bt = block_tables + seq * max_num_blocks;
-
-    for (uint32_t kv_pos = part_start; kv_pos < part_end; kv_pos++) {
-        uint32_t phys_blk = (uint32_t)seq_bt[kv_pos / block_size];
-        uint32_t blk_off = kv_pos % block_size;
-        uint32_t kv_base = ((phys_blk * num_kv_heads + kvh) * block_size + blk_off) * head_dim;
-
-        float pd = 0.0f;
-        for (uint32_t i = 0; i < 8u; i++) {
-            uint32_t d = lane + i * 32u;
-            if (d < head_dim) pd += q_reg[i] * load_elem(k_cache, kv_base + d, kv_dtype);
-        }
-        float dot = warp_broadcast(warp_reduce_sum(pd), 0);
-        float logit = dot * scale * k_scale;
-        if (logit_softcap > 0.0f) logit = logit_softcap * tanhf(logit / logit_softcap);
-
-        float new_max = fmaxf(max_logit, logit);
-        float resc = (max_logit > -1e37f) ? expf(max_logit - new_max) : 0.0f;
-        float prob = expf(logit - new_max);
-        exp_sum = exp_sum * resc + prob;
-        for (uint32_t i = 0; i < 8u; i++) {
-            uint32_t d = lane + i * 32u;
-            if (d < head_dim) acc[i] = acc[i] * resc + prob * (load_elem(v_cache, kv_base + d, kv_dtype) * v_scale);
-        }
-        max_logit = new_max;
-    }
-
-    if (lane == 0u) {
-        tmp_max[meta_idx] = max_logit;
-        tmp_sum[meta_idx] = exp_sum;
-    }
-    uint32_t out_base = meta_idx * head_dim;
-    float inv = (exp_sum > 0.0f) ? (1.0f / exp_sum) : 0.0f;
-    for (uint32_t i = 0; i < 8u; i++) {
-        uint32_t d = lane + i * 32u;
-        if (d < head_dim) tmp_out[out_base + d] = acc[i] * inv;
-    }
-}
-
-extern "C" __global__ void paged_attention_v2_reduce(
-    const float* tmp_out,
-    const float* tmp_max,
-    const float* tmp_sum,
-    const int* context_lens,
-    uint8_t* Out,
-    uint32_t num_seqs,
-    uint32_t num_q_heads,
-    uint32_t head_dim,
-    int out_dtype,
-    uint32_t partition_size,
-    uint32_t max_num_partitions
-) {
-    uint32_t qh = blockIdx.x;
-    uint32_t seq = blockIdx.y;
-    uint32_t lane = threadIdx.x;
-    if (qh >= num_q_heads || seq >= num_seqs) return;
-
-    int raw_ctx = context_lens[seq];
-    uint32_t ctx_len = raw_ctx > 0 ? (uint32_t)raw_ctx : 0u;
-    uint32_t num_parts = min((ctx_len + partition_size - 1u) / partition_size, max_num_partitions);
-
-    uint32_t meta_base = (seq * num_q_heads + qh) * max_num_partitions;
-    float global_max = -1e38f;
-    for (uint32_t pt = 0; pt < num_parts; pt++) {
-        global_max = fmaxf(global_max, tmp_max[meta_base + pt]);
-    }
-    float global_sum = 0.0f;
-    for (uint32_t pt = 0; pt < num_parts; pt++) {
-        float s = tmp_sum[meta_base + pt];
-        if (s > 0.0f) global_sum += s * expf(tmp_max[meta_base + pt] - global_max);
-    }
-
-    uint32_t out_base = (seq * num_q_heads + qh) * head_dim;
-    for (uint32_t i = 0; i < 8u; i++) {
-        uint32_t d = lane + i * 32u;
-        if (d < head_dim) {
-            float acc = 0.0f;
-            for (uint32_t pt = 0; pt < num_parts; pt++) {
-                float s = tmp_sum[meta_base + pt];
-                if (s > 0.0f) {
-                    float w = s * expf(tmp_max[meta_base + pt] - global_max);
-                    acc += w * tmp_out[(meta_base + pt) * head_dim + d];
-                }
-            }
-            float val = (global_sum > 0.0f) ? (acc / global_sum) : 0.0f;
-            store_elem(Out, out_base + d, out_dtype, val);
-        }
     }
 }
 
@@ -535,9 +385,9 @@ extern "C" __global__ void full_attention(
     uint32_t kv_limit = (is_causal != 0u) ? min(qi + 1u, skv) : skv;
     uint32_t q_base = ((bi * sq + qi) * hq + qh) * head_dim;
 
-    float q_reg[8];
-    float acc[8];
-    for (uint32_t i = 0; i < 8u; i++) {
+    float q_reg[16];
+    float acc[16];
+    for (uint32_t i = 0; i < 16u; i++) {
         uint32_t d = lane + i * 32u;
         q_reg[i] = (d < head_dim) ? load_elem(Q, q_base + d, q_dtype) : 0.0f;
         acc[i] = 0.0f;
@@ -548,7 +398,7 @@ extern "C" __global__ void full_attention(
     for (uint32_t kvi = 0; kvi < kv_limit; kvi++) {
         uint32_t k_base = ((bi * skv + kvi) * hkv + kvh) * head_dim;
         float pd = 0.0f;
-        for (uint32_t i = 0; i < 8u; i++) {
+        for (uint32_t i = 0; i < 16u; i++) {
             uint32_t d = lane + i * 32u;
             if (d < head_dim) pd += q_reg[i] * load_elem(K, k_base + d, k_dtype);
         }
@@ -557,7 +407,7 @@ extern "C" __global__ void full_attention(
         float resc = (max_l > -1e37f) ? expf(max_l - nm) : 0.0f;
         float pr = expf(l - nm);
         sum_e = sum_e * resc + pr;
-        for (uint32_t i = 0; i < 8u; i++) {
+        for (uint32_t i = 0; i < 16u; i++) {
             uint32_t d = lane + i * 32u;
             if (d < head_dim) acc[i] = acc[i] * resc + pr * load_elem(V, k_base + d, v_dtype);
         }
@@ -565,7 +415,7 @@ extern "C" __global__ void full_attention(
     }
 
     float inv = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
-    for (uint32_t i = 0; i < 8u; i++) {
+    for (uint32_t i = 0; i < 16u; i++) {
         uint32_t d = lane + i * 32u;
         if (d < head_dim) store_elem(Out, q_base + d, out_dtype, acc[i] * inv);
     }

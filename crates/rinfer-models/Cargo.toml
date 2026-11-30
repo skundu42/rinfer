@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+cuda = ["rinfer-cuda/cuda"]
+
 [dependencies]
 bytemuck.workspace = true
 half.workspace = true
@@ -15,4 +19,5 @@ serde_json.workspace = true
 
 [dev-dependencies]
 rinfer-cpu.workspace = true
+rinfer-cuda.workspace = true
 rinfer-metal.workspace = true

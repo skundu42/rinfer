@@ -1,6 +1,7 @@
 use image::{ImageBuffer, Rgb};
 use rinfer_core::{ComputeBackend, DType};
 use rinfer_cpu::CpuBackend;
+#[cfg(target_os = "macos")]
 use rinfer_metal::MetalBackend;
 use rinfer_models::VisionEncoder;
 use rinfer_vision::{
@@ -9,6 +10,22 @@ use rinfer_vision::{
 };
 use std::io::{Cursor, Read, Write};
 use std::net::TcpListener;
+use std::sync::Arc;
+
+fn gpu_backend() -> Arc<dyn ComputeBackend> {
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(MetalBackend::new(0).unwrap())
+    }
+    #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+    {
+        Arc::new(rinfer_cuda::CudaBackend::new(0).unwrap())
+    }
+    #[cfg(not(any(target_os = "macos", feature = "cuda")))]
+    {
+        Arc::new(CpuBackend::new())
+    }
+}
 
 fn make_test_png(w: u32, h: u32) -> Vec<u8> {
     let img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_fn(w, h, |x, y| {
@@ -25,7 +42,7 @@ fn test_qwen_vl_and_siglip_cpu_vs_metal_parity() {
     assert_eq!(hash_image_bytes(&png), hash_image_bytes(&png));
 
     let cpu = CpuBackend::new();
-    let mtl = MetalBackend::new(0).unwrap();
+    let gpu = gpu_backend();
 
     let vcfg = QwenVlVisionConfig {
         depth: 2,
@@ -46,11 +63,11 @@ fn test_qwen_vl_and_siglip_cpu_vs_metal_parity() {
         QwenVlVisionEncoder::from_synthetic(vcfg.clone(), &cpu, DType::F32).unwrap(),
     );
     let q_mtl = VisionModel::QwenVl(
-        QwenVlVisionEncoder::from_synthetic(vcfg, &mtl, DType::F32).unwrap(),
+        QwenVlVisionEncoder::from_synthetic(vcfg, &*gpu, DType::F32).unwrap(),
     );
 
     let ec = q_cpu.encode_images(&[png.clone()], &cpu).unwrap();
-    let em = q_mtl.encode_images(&[png.clone()], &mtl).unwrap();
+    let em = q_mtl.encode_images(&[png.clone()], &*gpu).unwrap();
     assert_eq!(ec.grid_thw, em.grid_thw);
     assert_eq!(ec.embeddings_f32.len(), em.embeddings_f32.len());
     let max_d = ec
@@ -83,9 +100,9 @@ fn test_qwen_vl_and_siglip_cpu_vs_metal_parity() {
         use_rms_projector: false,
     };
     let s_cpu = SiglipVisionEncoder::from_synthetic(scfg.clone(), &cpu, DType::F32).unwrap();
-    let s_mtl = SiglipVisionEncoder::from_synthetic(scfg, &mtl, DType::F32).unwrap();
+    let s_mtl = SiglipVisionEncoder::from_synthetic(scfg, &*gpu, DType::F32).unwrap();
     let sc = s_cpu.encode_batch_images(&[png.clone()], &cpu).unwrap();
-    let sm = s_mtl.encode_batch_images(&[png.clone()], &mtl).unwrap();
+    let sm = s_mtl.encode_batch_images(&[png.clone()], &*gpu).unwrap();
     let max_sd = sc
         .embeddings_f32
         .iter()
@@ -107,9 +124,9 @@ fn test_qwen_vl_and_siglip_cpu_vs_metal_parity() {
         use_rms_projector: true,
     };
     let g_cpu = SiglipVisionEncoder::from_synthetic(gcfg.clone(), &cpu, DType::F32).unwrap();
-    let g_mtl = SiglipVisionEncoder::from_synthetic(gcfg, &mtl, DType::F32).unwrap();
+    let g_mtl = SiglipVisionEncoder::from_synthetic(gcfg, &*gpu, DType::F32).unwrap();
     let gc = g_cpu.encode_batch_images(&[png.clone()], &cpu).unwrap();
-    let gm = g_mtl.encode_batch_images(&[png], &mtl).unwrap();
+    let gm = g_mtl.encode_batch_images(&[png], &*gpu).unwrap();
     assert_eq!(gc.grid_thw, vec![[1, 2, 2]]);
     let max_gd = gc
         .embeddings_f32

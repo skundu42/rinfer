@@ -40,7 +40,7 @@ base64 = "0.22"
 bytemuck = { version = "1.25", features = ["derive"] }
 clap = { version = "4.5", features = ["derive"] }
 crossbeam-channel = "0.5"
-cudarc = { version = "0.19", default-features = false, features = ["driver", "nvrtc", "cublas", "cublaslt", "dynamic-loading", "cuda-12080"] }
+cudarc = { version = "0.19", default-features = false, features = ["driver", "nvrtc", "cublas", "cublaslt", "dynamic-loading", "cuda-12040"] }
 futures = "0.3"
 half = { version = "2.7", features = ["bytemuck"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }

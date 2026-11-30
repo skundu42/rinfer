@@ -1348,6 +1348,7 @@ dependencies = [
  "half",
  "parking_lot",
  "rinfer-core",
+ "rinfer-cpu",
 ]
 
 [[package]]
@@ -1360,6 +1361,7 @@ dependencies = [
  "rand_chacha",
  "rinfer-core",
  "rinfer-cpu",
+ "rinfer-cuda",
  "rinfer-formats",
  "rinfer-metal",
  "rinfer-models",
@@ -1439,6 +1441,7 @@ dependencies = [
  "half",
  "rinfer-core",
  "rinfer-cpu",
+ "rinfer-cuda",
  "rinfer-formats",
  "rinfer-kv",
  "rinfer-metal",
@@ -1482,6 +1485,7 @@ dependencies = [
  "image",
  "rinfer-core",
  "rinfer-cpu",
+ "rinfer-cuda",
  "rinfer-formats",
  "rinfer-metal",
  "rinfer-models",

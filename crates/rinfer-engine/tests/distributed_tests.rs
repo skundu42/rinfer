@@ -322,3 +322,169 @@ fn test_multi_gpu_tp2_moe_and_mla_exact_parity() {
         assert!(max_d < 5e-3, "{label} TP=2 parity failed: max_d={max_d}");
     }
 }
+
+#[cfg(feature = "nccl")]
+#[test]
+fn test_cuda_nccl_tp2_and_pp2_multi_gpu_parity() {
+    use rinfer_core::DeviceId;
+    use rinfer_engine::distributed::make_backend;
+
+    let b0 = match make_backend(DeviceId::Cuda(0)) {
+        Ok(b) => b,
+        Err(e) => {
+            if std::env::var("RINFER_REQUIRE_MULTI_GPU").as_deref() == Ok("1") {
+                panic!("CUDA device 0 required: {e}");
+            }
+            return;
+        }
+    };
+    let b1 = match make_backend(DeviceId::Cuda(1)) {
+        Ok(b) => b,
+        Err(e) => {
+            if std::env::var("RINFER_REQUIRE_MULTI_GPU").as_deref() == Ok("1") {
+                panic!("CUDA device 1 required for NCCL TP/PP test: {e}");
+            }
+            eprintln!("skipping test_cuda_nccl_tp2_and_pp2_multi_gpu_parity (only 1 GPU): {e}");
+            return;
+        }
+    };
+    let backends = vec![b0, b1];
+
+    // 1. Real 2-GPU NCCL TP=2 parity across Dense Qwen3, SparseMoE, and MLA
+    let mut cfg_dense = base_cfg();
+    cfg_dense.compute_dtype = DType::BF16;
+    let mut cfg_moe = ModelConfig {
+        model_type: "qwen3_moe".into(),
+        num_experts: 4,
+        num_experts_per_tok: 2,
+        moe_intermediate_size: Some(32),
+        shared_expert_intermediate_size: Some(32),
+        num_shared_experts: 1,
+        ..base_cfg()
+    };
+    cfg_moe.compute_dtype = DType::BF16;
+    let mut cfg_mla = ModelConfig {
+        model_type: "deepseek_v3".into(),
+        num_key_value_heads: 4,
+        q_lora_rank: Some(16),
+        kv_lora_rank: Some(16),
+        qk_nope_head_dim: 8,
+        qk_rope_head_dim: 8,
+        v_head_dim: 16,
+        layer_types: vec![LayerKind::MultiHeadLatentAttn; 4],
+        ..base_cfg()
+    };
+    cfg_mla.compute_dtype = DType::BF16;
+
+    let tp_batch = ForwardBatch {
+        total_tokens: 4,
+        input_ids: vec![3, 19, 41, 7],
+        positions: vec![0, 1, 2, 3],
+        slot_mapping: vec![0, 1, 2, 3],
+        num_prefill_tokens: 4,
+        prefill_seq_ids: vec![1],
+        prefill_query_start_loc: vec![0, 4],
+        prefill_seq_lens: vec![4],
+        prefill_block_tables: vec![0],
+        prefill_max_blocks: 1,
+        last_token_indices: vec![3],
+        ..Default::default()
+    };
+
+    for (label, cfg) in [("Dense", &cfg_dense), ("SparseMoE", &cfg_moe), ("MLA", &cfg_mla)] {
+        let mut ref_exec = build_single_exec(cfg, 4, 16, 404);
+        let ref_logits = ref_exec.forward_batch(&tp_batch).unwrap();
+        let ref_greedy = ref_exec.forward_batch_greedy(&tp_batch).unwrap();
+
+        let (tp_comms, pp_comms) = build_2d_comms(&backends, 2, 1).unwrap();
+        let mut workers = Vec::with_capacity(2);
+        for tp_r in 0..2 {
+            let b = Arc::clone(&backends[tp_r]);
+            let m = DecoderTransformer::from_synthetic(
+                cfg.clone(),
+                Arc::clone(&b),
+                Arc::clone(&tp_comms[0][tp_r]),
+                Arc::clone(&pp_comms[tp_r][0]),
+                404,
+            )
+            .unwrap();
+            let specs = m.kv_layer_specs();
+            let kv = KvBlockPool::allocate_per_layer(&*b, &specs, 4, 16, cfg.compute_dtype).unwrap();
+            workers.push((m, b, kv));
+        }
+        let mut nccl_exec = MultiDeviceExecutor::from_models(workers).unwrap();
+        let got_logits = nccl_exec.forward_batch(&tp_batch).unwrap();
+        let got_greedy = nccl_exec.forward_batch_greedy(&tp_batch).unwrap();
+        let max_d = ref_logits
+            .iter()
+            .zip(&got_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_d < 5e-2, "NCCL TP=2 {label} parity failed: max_d={max_d}");
+        assert_eq!(ref_greedy, got_greedy, "NCCL TP=2 {label} greedy mismatch");
+    }
+
+    // 2. Real 2-GPU NCCL PP=2 micro-batched multi-seq prefill + decode parity
+    let warmup = ForwardBatch {
+        total_tokens: 4,
+        input_ids: vec![1, 2, 3, 4],
+        positions: vec![0, 1, 0, 1],
+        slot_mapping: vec![32, 33, 48, 49],
+        num_prefill_tokens: 4,
+        prefill_seq_ids: vec![10, 11],
+        prefill_query_start_loc: vec![0, 2, 4],
+        prefill_seq_lens: vec![2, 2],
+        prefill_block_tables: vec![2, 3],
+        prefill_max_blocks: 1,
+        last_token_indices: vec![1, 3],
+        ..Default::default()
+    };
+    let mixed_batch = ForwardBatch {
+        total_tokens: 8,
+        input_ids: vec![11, 12, 13, 21, 22, 23, 31, 41],
+        positions: vec![0, 1, 2, 0, 1, 2, 2, 2],
+        slot_mapping: vec![0, 1, 2, 16, 17, 18, 34, 50],
+        num_prefill_tokens: 6,
+        prefill_seq_ids: vec![20, 21],
+        prefill_query_start_loc: vec![0, 3, 6],
+        prefill_seq_lens: vec![3, 3],
+        prefill_block_tables: vec![0, 1],
+        prefill_max_blocks: 1,
+        num_decode_seqs: 2,
+        decode_seq_ids: vec![10, 11],
+        decode_context_lens: vec![3, 3],
+        decode_block_tables: vec![2, 3],
+        decode_max_blocks: 1,
+        last_token_indices: vec![2, 5, 6, 7],
+        ..Default::default()
+    };
+    let mut ref_pp = build_single_exec(&cfg_dense, 8, 16, 123);
+    let _ = ref_pp.forward_batch(&warmup).unwrap();
+    let ref_pp_logits = ref_pp.forward_batch(&mixed_batch).unwrap();
+
+    let (tp_comms, pp_comms) = build_2d_comms(&backends, 1, 2).unwrap();
+    let mut workers = Vec::with_capacity(2);
+    for pp_r in 0..2 {
+        let b = Arc::clone(&backends[pp_r]);
+        let m = DecoderTransformer::from_synthetic(
+            cfg_dense.clone(),
+            Arc::clone(&b),
+            Arc::clone(&tp_comms[pp_r][0]),
+            Arc::clone(&pp_comms[0][pp_r]),
+            123,
+        )
+        .unwrap();
+        let specs = m.kv_layer_specs();
+        let kv = KvBlockPool::allocate_per_layer(&*b, &specs, 8, 16, cfg_dense.compute_dtype).unwrap();
+        workers.push((m, b, kv));
+    }
+    let mut nccl_pp = MultiDeviceExecutor::from_models(workers).unwrap();
+    let _ = nccl_pp.forward_batch(&warmup).unwrap();
+    let got_pp_logits = nccl_pp.forward_batch(&mixed_batch).unwrap();
+    let max_pp = ref_pp_logits
+        .iter()
+        .zip(&got_pp_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_pp < 5e-2, "NCCL PP=2 micro-batch parity failed: max_pp={max_pp}");
+}

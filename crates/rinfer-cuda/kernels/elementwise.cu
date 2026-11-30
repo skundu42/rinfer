@@ -107,6 +107,48 @@ extern "C" __global__ void add_rmsnorm_kernel(
     }
 }
 
+__device__ __forceinline__ void compute_inv_freq(
+    uint32_t p_idx,
+    uint32_t rotary_dim,
+    float theta,
+    uint32_t scaling_kind,
+    float factor,
+    float low_freq_factor,
+    float high_freq_factor,
+    float orig_max_pos,
+    float beta_fast,
+    float beta_slow,
+    float attn_factor,
+    float& inv_freq,
+    float& mscale
+) {
+    float base_f = 1.0f / powf(theta, (float)(2u * p_idx) / (float)rotary_dim);
+    mscale = 1.0f;
+    if (scaling_kind == 1u) {
+        inv_freq = base_f / factor;
+    } else if (scaling_kind == 2u) {
+        float wavelen = 6.28318530718f / base_f;
+        float high_w = orig_max_pos / high_freq_factor;
+        float low_w = orig_max_pos / low_freq_factor;
+        if (wavelen < high_w) {
+            inv_freq = base_f;
+        } else if (wavelen > low_w) {
+            inv_freq = base_f / factor;
+        } else {
+            float sm = (orig_max_pos / wavelen - low_freq_factor) / (high_freq_factor - low_freq_factor);
+            inv_freq = (1.0f - sm) * base_f / factor + sm * base_f;
+        }
+    } else if (scaling_kind == 3u) {
+        float low = floorf(fmaxf(0.0f, (float)rotary_dim * logf(orig_max_pos / (beta_fast * 6.28318530718f)) / (2.0f * logf(theta))));
+        float high = ceilf(fminf((float)(rotary_dim - 1u), (float)rotary_dim * logf(orig_max_pos / (beta_slow * 6.28318530718f)) / (2.0f * logf(theta))));
+        float ramp = (fabsf(high - low) < 1e-6f) ? 0.0f : fminf(fmaxf(((float)p_idx - low) / (high - low), 0.0f), 1.0f);
+        inv_freq = base_f * ((1.0f - ramp) / factor + ramp);
+        mscale = attn_factor;
+    } else {
+        inv_freq = base_f;
+    }
+}
+
 extern "C" __global__ void qk_norm_rope_kernel(
     uint8_t* X,
     const uint8_t* norm_w,
@@ -121,14 +163,22 @@ extern "C" __global__ void qk_norm_rope_kernel(
     uint32_t has_norm,
     int x_dtype,
     int norm_dtype,
-    int pos_dtype
+    int pos_dtype,
+    uint32_t scaling_kind,
+    float factor,
+    float low_freq_factor,
+    float high_freq_factor,
+    float orig_max_pos,
+    float beta_fast,
+    float beta_slow,
+    float attn_factor
 ) {
     uint32_t h = blockIdx.x;
     uint32_t tok = blockIdx.y;
     uint32_t lane = threadIdx.x;
     if (h >= num_heads || tok >= num_tokens) return;
 
-    __shared__ float vals[256];
+    __shared__ float vals[512];
     uint32_t base = (tok * num_heads + h) * head_dim;
     float pos = (float)read_pos(positions, tok, pos_dtype);
 
@@ -149,7 +199,13 @@ extern "C" __global__ void qk_norm_rope_kernel(
 
     uint32_t half_rot = rotary_dim >> 1;
     for (uint32_t pr = lane; pr < half_rot; pr += 32u) {
-        float inv_f = 1.0f / powf(theta, (float)(2u * pr) / (float)rotary_dim);
+        float inv_f = 1.0f;
+        float mscale = 1.0f;
+        compute_inv_freq(
+            pr, rotary_dim, theta, scaling_kind, factor, low_freq_factor,
+            high_freq_factor, orig_max_pos, beta_fast, beta_slow, attn_factor,
+            inv_f, mscale
+        );
         float angle = pos * inv_f;
         float s = sinf(angle);
         float c = cosf(angle);
@@ -157,8 +213,8 @@ extern "C" __global__ void qk_norm_rope_kernel(
         uint32_t i1 = (style == 0u) ? (pr + half_rot) : (2u * pr + 1u);
         float x0 = vals[i0];
         float x1 = vals[i1];
-        vals[i0] = x0 * c - x1 * s;
-        vals[i1] = x0 * s + x1 * c;
+        vals[i0] = (x0 * c - x1 * s) * mscale;
+        vals[i1] = (x0 * s + x1 * c) * mscale;
     }
     __syncwarp();
 
@@ -190,7 +246,7 @@ extern "C" __global__ void mrope_kernel(
     uint32_t lane = threadIdx.x;
     if (h >= num_heads || tok >= num_tokens) return;
 
-    __shared__ float vals[256];
+    __shared__ float vals[512];
     uint32_t base = (tok * num_heads + h) * head_dim;
     float pt = (float)read_pos(positions_3d, tok, pos_dtype);
     float ph = (float)read_pos(positions_3d, num_tokens + tok, pos_dtype);
@@ -568,7 +624,7 @@ extern "C" __global__ void argmax_rows_kernel(
     __shared__ uint32_t s_idx[8];
     uint32_t tid = threadIdx.x;
     size_t base = (size_t)r * cols;
-    float best_v = -INFINITY;
+    float best_v = -3.402823466e+38f;
     uint32_t best_i = 0u;
     for (uint32_t c = tid; c < cols; c += blockDim.x) {
         float v = load_elem(Logits, base + c, logits_dt);
@@ -582,7 +638,7 @@ extern "C" __global__ void argmax_rows_kernel(
     if ((tid & 31u) == 0u) { s_val[tid >> 5] = best_v; s_idx[tid >> 5] = best_i; }
     __syncthreads();
     if (tid == 0u) {
-        float bv = -INFINITY;
+        float bv = -3.402823466e+38f;
         uint32_t bi = 0u;
         uint32_t warps = (blockDim.x + 31u) >> 5;
         for (uint32_t w = 0; w < warps; w++) {

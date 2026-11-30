@@ -1,4 +1,5 @@
-#pragma once
+#ifndef RINFER_COMMON_CUH
+#define RINFER_COMMON_CUH
 
 typedef unsigned char uint8_t;
 typedef unsigned short uint16_t;
@@ -139,3 +140,4 @@ __device__ __forceinline__ float warp_reduce_sum(float val) {
 __device__ __forceinline__ float warp_broadcast(float val, int src_lane) {
     return __shfl_sync(0xFFFFFFFFu, val, src_lane);
 }
+#endif // RINFER_COMMON_CUH
