@@ -1268,3 +1268,644 @@ extern "C" __global__ void build_prefill_tok_seq_pos_kernel(
         }
     }
 }
+
+// ============================================================================
+// TurboQuant3 (~3-bit WHT + 2-bit Lloyd-Max + 1-bit QJL K, 3-bit Lloyd-Max V)
+// ============================================================================
+#define TQ3_SEED_K   0xA5A55A5Au
+#define TQ3_SEED_QJL 0x3C6EF372u
+#define TQ3_SEED_V   0x517CC1B7u
+#define TQ3_QJL_COEFF 1.253314137f
+
+__device__ __forceinline__ float tq3_sign(uint32_t seed, uint32_t d) {
+    uint32_t x = seed ^ d;
+    uint32_t h = x * 0x9E3779B1u;
+    h = (h >> 15) ^ (x * 0x85EBCA77u);
+    return ((h & 1u) != 0u) ? -1.0f : 1.0f;
+}
+
+__device__ __forceinline__ void tq3_wht_inplace(float* buf, uint32_t n, uint32_t lane) {
+    for (uint32_t len = 1u; len < n; len <<= 1) {
+        uint32_t half_n = n >> 1;
+        for (uint32_t i = lane; i < half_n; i += 32u) {
+            uint32_t blk = i / len;
+            uint32_t off = i % len;
+            uint32_t a = blk * (len << 1) + off;
+            uint32_t b = a + len;
+            float xa = buf[a];
+            float xb = buf[b];
+            buf[a] = xa + xb;
+            buf[b] = xa - xb;
+        }
+        __syncwarp();
+    }
+    float inv_sqrt_n = rsqrtf((float)n);
+    for (uint32_t d = lane; d < n; d += 32u) {
+        buf[d] *= inv_sqrt_n;
+    }
+    __syncwarp();
+}
+
+__device__ __forceinline__ float tq3_c2(uint8_t idx) {
+    const float c[4] = { -1.5104176f, -0.4527800f, 0.4527800f, 1.5104176f };
+    return c[idx & 3u];
+}
+
+__device__ __forceinline__ float tq3_c3(uint8_t idx) {
+    const float c[8] = {
+        -2.1519927f, -1.3439093f, -0.7560052f, -0.2450942f,
+         0.2450942f,  0.7560052f,  1.3439093f,  2.1519927f
+    };
+    return c[idx & 7u];
+}
+
+__device__ __forceinline__ uint8_t tq3_quant_c2(float x_sc) {
+    if (x_sc < -0.9815988f) return 0u;
+    if (x_sc < 0.0f) return 1u;
+    if (x_sc < 0.9815988f) return 2u;
+    return 3u;
+}
+
+__device__ __forceinline__ uint8_t tq3_quant_c3(float x_sc) {
+    const float t[7] = {
+        -1.7479510f, -1.0499573f, -0.5005497f, 0.0f, 0.5005497f, 1.0499573f, 1.7479510f
+    };
+    uint8_t idx = 0u;
+    for (uint32_t i = 0u; i < 7u; i++) {
+        if (x_sc >= t[i]) idx += 1u;
+    }
+    return idx;
+}
+
+__device__ __forceinline__ float read_f32_unaligned_cu(const uint8_t* p) {
+    uint32_t b = (uint32_t)p[0]
+               | ((uint32_t)p[1] << 8)
+               | ((uint32_t)p[2] << 16)
+               | ((uint32_t)p[3] << 24);
+    return __uint_as_float(b);
+}
+
+__device__ __forceinline__ void write_f32_unaligned_cu(uint8_t* p, float v) {
+    uint32_t b = __float_as_uint(v);
+    p[0] = (uint8_t)(b & 0xFFu);
+    p[1] = (uint8_t)((b >> 8) & 0xFFu);
+    p[2] = (uint8_t)((b >> 16) & 0xFFu);
+    p[3] = (uint8_t)((b >> 24) & 0xFFu);
+}
+
+extern "C" __global__ void reshape_and_cache_tq3_kernel(
+    const uint8_t* K,
+    const uint8_t* V,
+    uint8_t* k_cache,
+    uint8_t* v_cache,
+    const int* slot_mapping,
+    uint32_t num_tokens,
+    uint32_t num_kv_heads,
+    uint32_t head_dim,
+    uint32_t block_size,
+    uint32_t k_row_bytes,
+    uint32_t v_row_bytes,
+    int src_dtype
+) {
+    uint32_t h = blockIdx.x;
+    uint32_t t = blockIdx.y;
+    uint32_t lane = threadIdx.x;
+    if (h >= num_kv_heads || t >= num_tokens) return;
+    int slot = slot_mapping[t];
+    if (slot < 0) return;
+
+    uint32_t d4 = head_dim >> 2;
+    uint32_t d8 = head_dim >> 3;
+    float sqrt_d = sqrtf((float)head_dim);
+    float inv_sqrt_d = 1.0f / sqrt_d;
+
+    uint32_t blk = (uint32_t)slot / block_size;
+    uint32_t off = (uint32_t)slot % block_size;
+    uint32_t src_base = (t * num_kv_heads + h) * head_dim;
+    uint32_t slot_idx = (blk * num_kv_heads + h) * block_size + off;
+    uint8_t* kr = k_cache + slot_idx * k_row_bytes;
+    uint8_t* vr = v_cache + slot_idx * v_row_bytes;
+
+    __shared__ float buf[256];
+    __shared__ uint8_t q_idx[256];
+
+    float k_ss = 0.0f;
+    for (uint32_t d = lane; d < head_dim; d += 32u) {
+        float x = load_elem(K, src_base + d, src_dtype);
+        buf[d] = x;
+        k_ss += x * x;
+    }
+    float k_norm = sqrtf(warp_allreduce_sum(k_ss));
+    if (k_norm <= 1e-8f) {
+        for (uint32_t b = lane; b < k_row_bytes; b += 32u) kr[b] = 0u;
+    } else {
+        float inv_kn = 1.0f / k_norm;
+        for (uint32_t d = lane; d < head_dim; d += 32u) {
+            buf[d] = (buf[d] * inv_kn) * tq3_sign(TQ3_SEED_K, d);
+        }
+        __syncwarp();
+        tq3_wht_inplace(buf, head_dim, lane);
+
+        float res_ss = 0.0f;
+        for (uint32_t d = lane; d < head_dim; d += 32u) {
+            float u = buf[d];
+            uint8_t q2 = tq3_quant_c2(u * sqrt_d);
+            q_idx[d] = q2;
+            float diff = u - tq3_c2(q2) * inv_sqrt_d;
+            buf[d] = diff;
+            res_ss += diff * diff;
+        }
+        float res_norm = sqrtf(warp_allreduce_sum(res_ss));
+        __syncwarp();
+
+        for (uint32_t b = lane; b < d4; b += 32u) {
+            kr[b] = q_idx[b * 4u]
+                  | (q_idx[b * 4u + 1u] << 2)
+                  | (q_idx[b * 4u + 2u] << 4)
+                  | (q_idx[b * 4u + 3u] << 6);
+        }
+        for (uint32_t d = lane; d < head_dim; d += 32u) {
+            buf[d] *= tq3_sign(TQ3_SEED_QJL, d);
+        }
+        __syncwarp();
+        tq3_wht_inplace(buf, head_dim, lane);
+
+        for (uint32_t d = lane; d < head_dim; d += 32u) {
+            q_idx[d] = (buf[d] >= 0.0f) ? 1u : 0u;
+        }
+        __syncwarp();
+        for (uint32_t b = lane; b < d8; b += 32u) {
+            uint8_t byte1 = 0u;
+            for (uint32_t j = 0u; j < 8u; j++) {
+                byte1 |= (q_idx[b * 8u + j] << j);
+            }
+            kr[d4 + b] = byte1;
+        }
+        if (lane == 0u) {
+            write_f32_unaligned_cu(kr + d4 + d8, k_norm);
+            write_f32_unaligned_cu(kr + d4 + d8 + 4u, res_norm);
+        }
+    }
+
+    float v_ss = 0.0f;
+    for (uint32_t d = lane; d < head_dim; d += 32u) {
+        float x = load_elem(V, src_base + d, src_dtype);
+        buf[d] = x;
+        v_ss += x * x;
+    }
+    float v_norm = sqrtf(warp_allreduce_sum(v_ss));
+    if (v_norm <= 1e-8f) {
+        for (uint32_t b = lane; b < v_row_bytes; b += 32u) vr[b] = 0u;
+    } else {
+        float inv_vn = 1.0f / v_norm;
+        for (uint32_t d = lane; d < head_dim; d += 32u) {
+            buf[d] = (buf[d] * inv_vn) * tq3_sign(TQ3_SEED_V, d);
+        }
+        __syncwarp();
+        tq3_wht_inplace(buf, head_dim, lane);
+
+        for (uint32_t d = lane; d < head_dim; d += 32u) {
+            q_idx[d] = tq3_quant_c3(buf[d] * sqrt_d);
+        }
+        __syncwarp();
+        for (uint32_t g = lane; g < d8; g += 32u) {
+            uint32_t w24 = 0u;
+            for (uint32_t j = 0u; j < 8u; j++) {
+                w24 |= ((uint32_t)q_idx[g * 8u + j] << (3u * j));
+            }
+            vr[g * 3u] = (uint8_t)(w24 & 0xFFu);
+            vr[g * 3u + 1u] = (uint8_t)((w24 >> 8) & 0xFFu);
+            vr[g * 3u + 2u] = (uint8_t)((w24 >> 16) & 0xFFu);
+        }
+        if (lane == 0u) {
+            write_f32_unaligned_cu(vr + d8 * 3u, v_norm);
+        }
+    }
+}
+
+__device__ __forceinline__ void tq3_attend_warp_cu(
+    const uint8_t* Q,
+    uint32_t q_base,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const int* seq_bt,
+    uint8_t* Out,
+    uint32_t num_kv_heads,
+    uint32_t kvh,
+    uint32_t head_dim,
+    uint32_t block_size,
+    uint32_t kv_start,
+    uint32_t kv_end,
+    uint32_t k_row_bytes,
+    uint32_t v_row_bytes,
+    float scale,
+    float logit_softcap,
+    int q_dtype,
+    int out_dtype,
+    float* wht_buf,
+    uint32_t lane
+) {
+    uint32_t n_iters = (head_dim + 31u) >> 5;
+    float inv_sqrt_d = rsqrtf((float)head_dim);
+    uint32_t d4 = head_dim >> 2;
+    uint32_t d8 = head_dim >> 3;
+
+    if (kv_start >= kv_end) {
+        for (uint32_t d = lane; d < head_dim; d += 32u) store_elem(Out, q_base + d, out_dtype, 0.0f);
+        return;
+    }
+
+    for (uint32_t d = lane; d < head_dim; d += 32u) {
+        wht_buf[d] = load_elem(Q, q_base + d, q_dtype) * tq3_sign(TQ3_SEED_K, d);
+    }
+    __syncwarp();
+    tq3_wht_inplace(wht_buf, head_dim, lane);
+
+    float q_rot[8];
+    for (uint32_t i = 0u; i < n_iters; i++) {
+        uint32_t d = lane + i * 32u;
+        q_rot[i] = wht_buf[d];
+        wht_buf[d] = q_rot[i] * tq3_sign(TQ3_SEED_QJL, d);
+    }
+    __syncwarp();
+    tq3_wht_inplace(wht_buf, head_dim, lane);
+
+    float q_qjl[8];
+    float acc_rot[8];
+    for (uint32_t i = 0u; i < n_iters; i++) {
+        q_qjl[i] = wht_buf[lane + i * 32u];
+        acc_rot[i] = 0.0f;
+    }
+
+    float max_logit = -1e38f;
+    float exp_sum = 0.0f;
+
+    for (uint32_t kv_pos = kv_start; kv_pos < kv_end; kv_pos++) {
+        uint32_t phys_blk = (uint32_t)seq_bt[kv_pos / block_size];
+        uint32_t blk_off = kv_pos % block_size;
+        uint32_t slot_idx = (phys_blk * num_kv_heads + kvh) * block_size + blk_off;
+        const uint8_t* kr = k_cache + slot_idx * k_row_bytes;
+        const uint8_t* vr = v_cache + slot_idx * v_row_bytes;
+
+        float k_norm = read_f32_unaligned_cu(kr + d4 + d8);
+        float res_norm = read_f32_unaligned_cu(kr + d4 + d8 + 4u);
+        float v_norm = read_f32_unaligned_cu(vr + d8 * 3u);
+
+        float p_mse = 0.0f;
+        float p_qjl = 0.0f;
+        if (k_norm > 0.0f) {
+            for (uint32_t i = 0u; i < n_iters; i++) {
+                uint32_t d = lane + i * 32u;
+                uint8_t q2 = (kr[d >> 2] >> ((d & 3u) * 2u)) & 3u;
+                p_mse += q_rot[i] * (tq3_c2(q2) * inv_sqrt_d);
+                uint8_t bit = (kr[d4 + (d >> 3)] >> (d & 7u)) & 1u;
+                p_qjl += q_qjl[i] * ((bit != 0u) ? 1.0f : -1.0f);
+            }
+        }
+        float dot_mse = warp_allreduce_sum(p_mse);
+        float dot_qjl = warp_allreduce_sum(p_qjl);
+        float logit = k_norm * (dot_mse + TQ3_QJL_COEFF * inv_sqrt_d * res_norm * dot_qjl) * scale;
+        if (logit_softcap > 0.0f) logit = logit_softcap * tanhf(logit / logit_softcap);
+
+        float nm = fmaxf(max_logit, logit);
+        float resc = (max_logit > -1e37f) ? expf(max_logit - nm) : 0.0f;
+        float prob = expf(logit - nm);
+        exp_sum = exp_sum * resc + prob;
+        float pv = prob * v_norm * inv_sqrt_d;
+        for (uint32_t i = 0u; i < n_iters; i++) {
+            uint32_t d = lane + i * 32u;
+            uint32_t g = d >> 3;
+            uint32_t j = d & 7u;
+            uint32_t w24 = (uint32_t)vr[g * 3u]
+                         | ((uint32_t)vr[g * 3u + 1u] << 8)
+                         | ((uint32_t)vr[g * 3u + 2u] << 16);
+            uint8_t q3 = (uint8_t)((w24 >> (3u * j)) & 7u);
+            acc_rot[i] = acc_rot[i] * resc + pv * tq3_c3(q3);
+        }
+        max_logit = nm;
+    }
+
+    float inv = (exp_sum > 0.0f) ? (1.0f / exp_sum) : 0.0f;
+    for (uint32_t i = 0u; i < n_iters; i++) {
+        wht_buf[lane + i * 32u] = acc_rot[i] * inv;
+    }
+    __syncwarp();
+    tq3_wht_inplace(wht_buf, head_dim, lane);
+
+    for (uint32_t d = lane; d < head_dim; d += 32u) {
+        store_elem(Out, q_base + d, out_dtype, wht_buf[d] * tq3_sign(TQ3_SEED_V, d));
+    }
+}
+
+extern "C" __global__ void paged_attention_tq3_decode_kernel(
+    const uint8_t* Q,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const int* block_tables,
+    const int* context_lens,
+    uint8_t* Out,
+    uint32_t num_seqs,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t head_dim,
+    uint32_t block_size,
+    uint32_t max_num_blocks,
+    uint32_t sliding_window,
+    uint32_t k_row_bytes,
+    uint32_t v_row_bytes,
+    float scale,
+    float logit_softcap,
+    int q_dtype,
+    int out_dtype
+) {
+    uint32_t qh = blockIdx.x;
+    uint32_t seq = blockIdx.y;
+    uint32_t lane = threadIdx.x;
+    if (qh >= num_q_heads || seq >= num_seqs) return;
+    uint32_t kvh = qh / (num_q_heads / num_kv_heads);
+    int cl = context_lens[seq];
+    uint32_t ctx_len = cl > 0 ? (uint32_t)cl : 0u;
+    uint32_t kv_start = (sliding_window > 0u && ctx_len > sliding_window) ? (ctx_len - sliding_window) : 0u;
+    uint32_t q_base = (seq * num_q_heads + qh) * head_dim;
+    __shared__ float wht_buf[256];
+    tq3_attend_warp_cu(
+        Q, q_base, k_cache, v_cache, block_tables + seq * max_num_blocks, Out,
+        num_kv_heads, kvh, head_dim, block_size, kv_start, ctx_len, k_row_bytes, v_row_bytes,
+        scale, logit_softcap, q_dtype, out_dtype, wht_buf, lane
+    );
+}
+
+extern "C" __global__ void paged_attention_tq3_prefill_kernel(
+    const uint8_t* Q,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const int* block_tables,
+    const uint32_t* tok_seq_pos,
+    uint8_t* Out,
+    uint32_t total_q,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t head_dim,
+    uint32_t block_size,
+    uint32_t max_num_blocks,
+    uint32_t sliding_window,
+    uint32_t k_row_bytes,
+    uint32_t v_row_bytes,
+    float scale,
+    float logit_softcap,
+    int q_dtype,
+    int out_dtype
+) {
+    uint32_t qh = blockIdx.x;
+    uint32_t tok = blockIdx.y;
+    uint32_t lane = threadIdx.x;
+    if (qh >= num_q_heads || tok >= total_q) return;
+    uint32_t seq = tok_seq_pos[tok * 2u];
+    uint32_t q_pos = tok_seq_pos[tok * 2u + 1u];
+    uint32_t kv_end = q_pos + 1u;
+    uint32_t kv_start = (sliding_window > 0u && kv_end > sliding_window) ? (kv_end - sliding_window) : 0u;
+    uint32_t kvh = qh / (num_q_heads / num_kv_heads);
+    uint32_t q_base = (tok * num_q_heads + qh) * head_dim;
+    __shared__ float wht_buf[256];
+    tq3_attend_warp_cu(
+        Q, q_base, k_cache, v_cache, block_tables + seq * max_num_blocks, Out,
+        num_kv_heads, kvh, head_dim, block_size, kv_start, kv_end, k_row_bytes, v_row_bytes,
+        scale, logit_softcap, q_dtype, out_dtype, wht_buf, lane
+    );
+}
+
+// ============================================================================
+// FlashInfer Cascade Attention (Shared Prefix Cooperative Tile + LSE Merge)
+// ============================================================================
+extern "C" __global__ void paged_attention_cascade_prefix_kernel(
+    const uint8_t* Q,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const int* shared_block_table,
+    float* PrefixOut,
+    float* PrefixLse,
+    uint32_t num_seqs,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t head_dim,
+    uint32_t block_size,
+    uint32_t prefix_len,
+    float scale,
+    float logit_softcap,
+    float k_scale,
+    float v_scale,
+    int q_dtype,
+    int kv_dtype
+) {
+    uint32_t qh = blockIdx.x;
+    uint32_t warp_id = threadIdx.y;
+    uint32_t lane = threadIdx.x;
+    uint32_t seq = blockIdx.y * 8u + warp_id;
+    uint32_t tid_in_tg = warp_id * 32u + lane;
+    if (qh >= num_q_heads) return;
+
+    uint32_t kvh = qh / (num_q_heads / num_kv_heads);
+    bool active = (seq < num_seqs);
+
+    if (prefix_len == 0u) {
+        if (active) {
+            uint32_t base = (seq * num_q_heads + qh) * head_dim;
+            for (uint32_t d = lane; d < head_dim; d += 32u) PrefixOut[base + d] = 0.0f;
+            if (lane == 0u) PrefixLse[seq * num_q_heads + qh] = -1e38f;
+        }
+        return;
+    }
+
+    float q_reg[8];
+    float acc[8];
+    uint32_t n_iters = (head_dim + 31u) >> 5;
+    uint32_t q_base = (seq * num_q_heads + qh) * head_dim;
+    for (uint32_t i = 0u; i < n_iters; i++) {
+        uint32_t d = lane + i * 32u;
+        q_reg[i] = (active && d < head_dim) ? load_elem(Q, q_base + d, q_dtype) : 0.0f;
+        acc[i] = 0.0f;
+    }
+
+    __shared__ float K_tile[16u * 128u];
+    __shared__ float V_tile[16u * 128u];
+
+    float max_l = -1e38f;
+    float sum_e = 0.0f;
+
+    if (head_dim <= 128u) {
+        for (uint32_t tile_start = 0u; tile_start < prefix_len; tile_start += 16u) {
+            uint32_t tile_len = min(16u, prefix_len - tile_start);
+            uint32_t total_elems = tile_len * head_dim;
+            for (uint32_t idx = tid_in_tg; idx < total_elems; idx += 256u) {
+                uint32_t kt = idx / head_dim;
+                uint32_t d = idx - kt * head_dim;
+                uint32_t kv_pos = tile_start + kt;
+                uint32_t phys_blk = (uint32_t)shared_block_table[kv_pos / block_size];
+                uint32_t blk_off = kv_pos % block_size;
+                uint32_t kv_base = ((phys_blk * num_kv_heads + kvh) * block_size + blk_off) * head_dim;
+                K_tile[kt * 128u + d] = load_elem(k_cache, kv_base + d, kv_dtype);
+                V_tile[kt * 128u + d] = load_elem(v_cache, kv_base + d, kv_dtype) * v_scale;
+            }
+            __syncthreads();
+
+            if (active) {
+                for (uint32_t kt = 0u; kt < tile_len; kt++) {
+                    float pd = 0.0f;
+                    for (uint32_t i = 0u; i < n_iters; i++) {
+                        uint32_t d = lane + i * 32u;
+                        if (d < head_dim) pd += q_reg[i] * K_tile[kt * 128u + d];
+                    }
+                    float logit = warp_allreduce_sum(pd) * scale * k_scale;
+                    if (logit_softcap > 0.0f) logit = logit_softcap * tanhf(logit / logit_softcap);
+                    float nm = fmaxf(max_l, logit);
+                    float resc = (max_l > -1e37f) ? expf(max_l - nm) : 0.0f;
+                    float prob = expf(logit - nm);
+                    sum_e = sum_e * resc + prob;
+                    for (uint32_t i = 0u; i < n_iters; i++) {
+                        uint32_t d = lane + i * 32u;
+                        if (d < head_dim) acc[i] = acc[i] * resc + prob * V_tile[kt * 128u + d];
+                    }
+                    max_l = nm;
+                }
+            }
+            __syncthreads();
+        }
+    } else if (active) {
+        for (uint32_t kv_pos = 0u; kv_pos < prefix_len; kv_pos++) {
+            uint32_t phys_blk = (uint32_t)shared_block_table[kv_pos / block_size];
+            uint32_t blk_off = kv_pos % block_size;
+            uint32_t kv_base = ((phys_blk * num_kv_heads + kvh) * block_size + blk_off) * head_dim;
+            float pd = 0.0f;
+            for (uint32_t i = 0u; i < n_iters; i++) {
+                uint32_t d = lane + i * 32u;
+                if (d < head_dim) pd += q_reg[i] * load_elem(k_cache, kv_base + d, kv_dtype);
+            }
+            float logit = warp_allreduce_sum(pd) * scale * k_scale;
+            if (logit_softcap > 0.0f) logit = logit_softcap * tanhf(logit / logit_softcap);
+            float nm = fmaxf(max_l, logit);
+            float resc = (max_l > -1e37f) ? expf(max_l - nm) : 0.0f;
+            float prob = expf(logit - nm);
+            sum_e = sum_e * resc + prob;
+            for (uint32_t i = 0u; i < n_iters; i++) {
+                uint32_t d = lane + i * 32u;
+                if (d < head_dim) acc[i] = acc[i] * resc + prob * (load_elem(v_cache, kv_base + d, kv_dtype) * v_scale);
+            }
+            max_l = nm;
+        }
+    }
+
+    if (active) {
+        float inv = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
+        for (uint32_t i = 0u; i < n_iters; i++) {
+            uint32_t d = lane + i * 32u;
+            if (d < head_dim) PrefixOut[q_base + d] = acc[i] * inv;
+        }
+        if (lane == 0u) {
+            PrefixLse[seq * num_q_heads + qh] = (sum_e > 0.0f) ? (max_l + logf(sum_e)) : -1e38f;
+        }
+    }
+}
+
+extern "C" __global__ void paged_attention_cascade_suffix_merge_kernel(
+    const uint8_t* Q,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const int* block_tables,
+    const int* context_lens,
+    const float* PrefixOut,
+    const float* PrefixLse,
+    uint8_t* Out,
+    uint32_t num_seqs,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t head_dim,
+    uint32_t block_size,
+    uint32_t max_num_blocks,
+    uint32_t prefix_len,
+    float scale,
+    float logit_softcap,
+    float k_scale,
+    float v_scale,
+    int q_dtype,
+    int kv_dtype,
+    int out_dtype
+) {
+    uint32_t qh = blockIdx.x;
+    uint32_t seq = blockIdx.y;
+    uint32_t lane = threadIdx.x;
+    if (qh >= num_q_heads || seq >= num_seqs) return;
+
+    uint32_t kvh = qh / (num_q_heads / num_kv_heads);
+    int cl = context_lens[seq];
+    uint32_t ctx_len = cl > 0 ? (uint32_t)cl : 0u;
+    uint32_t kv_start = min(prefix_len, ctx_len);
+    uint32_t q_base = (seq * num_q_heads + qh) * head_dim;
+
+    float q_reg[8];
+    float acc_s[8];
+    uint32_t n_iters = (head_dim + 31u) >> 5;
+    for (uint32_t i = 0u; i < n_iters; i++) {
+        uint32_t d = lane + i * 32u;
+        q_reg[i] = (d < head_dim) ? load_elem(Q, q_base + d, q_dtype) : 0.0f;
+        acc_s[i] = 0.0f;
+    }
+
+    const int* seq_bt = block_tables + seq * max_num_blocks;
+    float max_s = -1e38f;
+    float sum_s = 0.0f;
+    for (uint32_t kv_pos = kv_start; kv_pos < ctx_len; kv_pos++) {
+        uint32_t phys_blk = (uint32_t)seq_bt[kv_pos / block_size];
+        uint32_t blk_off = kv_pos % block_size;
+        uint32_t kv_base = ((phys_blk * num_kv_heads + kvh) * block_size + blk_off) * head_dim;
+        float pd = 0.0f;
+        for (uint32_t i = 0u; i < n_iters; i++) {
+            uint32_t d = lane + i * 32u;
+            if (d < head_dim) pd += q_reg[i] * load_elem(k_cache, kv_base + d, kv_dtype);
+        }
+        float logit = warp_allreduce_sum(pd) * scale * k_scale;
+        if (logit_softcap > 0.0f) logit = logit_softcap * tanhf(logit / logit_softcap);
+        float nm = fmaxf(max_s, logit);
+        float resc = (max_s > -1e37f) ? expf(max_s - nm) : 0.0f;
+        float prob = expf(logit - nm);
+        sum_s = sum_s * resc + prob;
+        for (uint32_t i = 0u; i < n_iters; i++) {
+            uint32_t d = lane + i * 32u;
+            if (d < head_dim) acc_s[i] = acc_s[i] * resc + prob * (load_elem(v_cache, kv_base + d, kv_dtype) * v_scale);
+        }
+        max_s = nm;
+    }
+
+    float lse_p = (prefix_len > 0u) ? PrefixLse[seq * num_q_heads + qh] : -1e38f;
+    float lse_s = (sum_s > 0.0f) ? (max_s + logf(sum_s)) : -1e38f;
+    float suf_inv = (sum_s > 0.0f) ? (1.0f / sum_s) : 0.0f;
+
+    if (lse_p > -1e37f && lse_s > -1e37f) {
+        float m = fmaxf(lse_p, lse_s);
+        float wp = expf(lse_p - m);
+        float ws = expf(lse_s - m);
+        float inv = 1.0f / (wp + ws);
+        for (uint32_t i = 0u; i < n_iters; i++) {
+            uint32_t d = lane + i * 32u;
+            if (d < head_dim) {
+                float p_val = PrefixOut[q_base + d];
+                float s_val = acc_s[i] * suf_inv;
+                store_elem(Out, q_base + d, out_dtype, (wp * p_val + ws * s_val) * inv);
+            }
+        }
+    } else if (lse_p > -1e37f) {
+        for (uint32_t i = 0u; i < n_iters; i++) {
+            uint32_t d = lane + i * 32u;
+            if (d < head_dim) store_elem(Out, q_base + d, out_dtype, PrefixOut[q_base + d]);
+        }
+    } else if (lse_s > -1e37f) {
+        for (uint32_t i = 0u; i < n_iters; i++) {
+            uint32_t d = lane + i * 32u;
+            if (d < head_dim) store_elem(Out, q_base + d, out_dtype, acc_s[i] * suf_inv);
+        }
+    } else {
+        for (uint32_t i = 0u; i < n_iters; i++) {
+            uint32_t d = lane + i * 32u;
+            if (d < head_dim) store_elem(Out, q_base + d, out_dtype, 0.0f);
+        }
+    }
+}

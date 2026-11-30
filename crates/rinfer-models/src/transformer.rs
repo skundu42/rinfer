@@ -7,8 +7,8 @@ use crate::mla::MultiHeadLatentAttn;
 use crate::moe::SparseMoE;
 use crate::traits::{ForwardBatch, TextModel};
 use rinfer_core::{
-    read_f32_elem, write_f32_elem, Communicator, ComputeBackend, DType, Result, RinferError,
-    RopeConfig, Shape, SingleDeviceComm, StepHandle, Tensor,
+    read_f32_elem, write_f32_elem, Communicator, ComputeBackend, DType, KvCacheMode, Result,
+    RinferError, RopeConfig, Shape, SingleDeviceComm, StepHandle, Tensor,
 };
 use rinfer_formats::{EitherWeight, LoraTarget, WeightSource};
 use rinfer_kv::{KvBlockPool, KvLayerSpec};
@@ -337,8 +337,16 @@ fn layer_rope_cfg(config: &ModelConfig, kind: LayerKind, head_dim: usize) -> Rop
 
 impl DecoderTransformer {
     pub fn kv_layer_specs(&self) -> Vec<KvLayerSpec> {
-        self.config
-            .kv_layer_specs(self.start_layer, self.end_layer, self.tp_comm.world_size())
+        self.kv_layer_specs_with_mode(KvCacheMode::Standard)
+    }
+
+    pub fn kv_layer_specs_with_mode(&self, kv_mode: KvCacheMode) -> Vec<KvLayerSpec> {
+        self.config.kv_layer_specs_with_mode(
+            self.start_layer,
+            self.end_layer,
+            self.tp_comm.world_size(),
+            kv_mode,
+        )
     }
 
     pub fn load(
@@ -1236,6 +1244,14 @@ impl StandardGqaLayer {
         let p_toks = batch.num_prefill_tokens;
 
         let has_lora = batch.lora_ids.is_some() && !lora_reg.is_empty();
+        let is_tq3 = kv_pool.is_turboquant3(local_l);
+        let can_fuse_qkv_cache = matches!(self.qkv, QkvProj::Fused(_))
+            && !has_lora
+            && !self.kv_shared
+            && batch.positions_3d.is_none()
+            && hd <= 256
+            && !is_tq3;
+        let mut did_fused_cache = false;
         let mut q_buf;
         let mut k_buf;
         let mut v_buf;
@@ -1249,21 +1265,53 @@ impl StandardGqaLayer {
                     .slice_outer(0, t * total_qkv)?
                     .view_reshape(&[t, total_qkv])?;
                 lin.forward(b, tp_comm, norm_buf, &mut qkv_buf)?;
-                let elem_b = dt.size_bytes();
-                let zero_copy_views = t == 1
-                    && !has_lora
-                    && ((q_dim * elem_b) & 15) == 0
-                    && ((kv_dim * elem_b) & 15) == 0;
-                if zero_copy_views {
-                    let qkv_1d = qkv_buf.view_reshape(&[total_qkv])?;
-                    q_buf = qkv_1d.slice_outer(0, q_dim)?.view_reshape(&[1, q_dim])?;
-                    k_buf = qkv_1d.slice_outer(q_dim, q_dim + kv_dim)?.view_reshape(&[1, kv_dim])?;
-                    v_buf = qkv_1d.slice_outer(q_dim + kv_dim, total_qkv)?.view_reshape(&[1, kv_dim])?;
-                } else {
+                if can_fuse_qkv_cache {
                     q_buf = q_scratch.view_reshape(&[t * q_scratch.shape.dim(1)?])?.slice_outer(0, t * q_dim)?.view_reshape(&[t, q_dim])?;
                     k_buf = k_scratch.view_reshape(&[t * k_scratch.shape.dim(1)?])?.slice_outer(0, t * kv_dim)?.view_reshape(&[t, kv_dim])?;
                     v_buf = v_scratch.view_reshape(&[t * v_scratch.shape.dim(1)?])?.slice_outer(0, t * kv_dim)?.view_reshape(&[t, kv_dim])?;
-                    b.split_qkv(&qkv_buf, q_dim, kv_dim, kv_dim, &mut q_buf, &mut k_buf, &mut v_buf)?;
+                    let mut q_3d_fused = q_buf.view_reshape(&[t, self.local_q_heads, hd])?;
+                    let eff_rope = if self.is_nope {
+                        let mut rc = self.rope_cfg.clone();
+                        rc.rotary_dim = 0;
+                        rc
+                    } else {
+                        self.rope_cfg.clone()
+                    };
+                    b.fused_qkv_norm_rope_cache(
+                        &qkv_buf,
+                        self.q_norm.as_ref(),
+                        self.k_norm.as_ref(),
+                        pos_t,
+                        slot_t,
+                        &eff_rope,
+                        rms_eps,
+                        self.attn_temp_tuning,
+                        kv_pool.kv_scale,
+                        self.local_q_heads,
+                        self.local_kv_heads,
+                        hd,
+                        &mut q_3d_fused,
+                        &mut kv_pool.k_caches[local_l],
+                        &mut kv_pool.v_caches[local_l],
+                    )?;
+                    did_fused_cache = true;
+                } else {
+                    let elem_b = dt.size_bytes();
+                    let zero_copy_views = t == 1
+                        && !has_lora
+                        && ((q_dim * elem_b) & 15) == 0
+                        && ((kv_dim * elem_b) & 15) == 0;
+                    if zero_copy_views {
+                        let qkv_1d = qkv_buf.view_reshape(&[total_qkv])?;
+                        q_buf = qkv_1d.slice_outer(0, q_dim)?.view_reshape(&[1, q_dim])?;
+                        k_buf = qkv_1d.slice_outer(q_dim, q_dim + kv_dim)?.view_reshape(&[1, kv_dim])?;
+                        v_buf = qkv_1d.slice_outer(q_dim + kv_dim, total_qkv)?.view_reshape(&[1, kv_dim])?;
+                    } else {
+                        q_buf = q_scratch.view_reshape(&[t * q_scratch.shape.dim(1)?])?.slice_outer(0, t * q_dim)?.view_reshape(&[t, q_dim])?;
+                        k_buf = k_scratch.view_reshape(&[t * k_scratch.shape.dim(1)?])?.slice_outer(0, t * kv_dim)?.view_reshape(&[t, kv_dim])?;
+                        v_buf = v_scratch.view_reshape(&[t * v_scratch.shape.dim(1)?])?.slice_outer(0, t * kv_dim)?.view_reshape(&[t, kv_dim])?;
+                        b.split_qkv(&qkv_buf, q_dim, kv_dim, kv_dim, &mut q_buf, &mut k_buf, &mut v_buf)?;
+                    }
                 }
             }
             QkvProj::FusedQkSeparateV { qk, v } => {
@@ -1372,64 +1420,77 @@ impl StandardGqaLayer {
         let mut k_3d = k_buf.view_reshape(&[t, self.local_kv_heads, hd])?;
         let v_3d = v_buf.view_reshape(&[t, self.local_kv_heads, hd])?;
 
-        if !self.is_nope {
-            if batch.positions_3d.is_some() {
-                b.mrope(
-                    &mut q_3d,
-                    &mut k_3d,
-                    self.q_norm.as_ref(),
-                    if self.kv_shared { None } else { self.k_norm.as_ref() },
-                    pos_t,
-                    &self.rope_cfg,
-                    rms_eps,
-                )?;
-            } else {
-                b.qk_norm_rope(
-                    &mut q_3d,
-                    &mut k_3d,
-                    self.q_norm.as_ref(),
-                    if self.kv_shared { None } else { self.k_norm.as_ref() },
-                    pos_t,
-                    &self.rope_cfg,
-                    rms_eps,
-                )?;
-            }
-        } else if let (Some(qn), Some(kn)) = (&self.q_norm, &self.k_norm) {
-            let mut q2 = q_3d.view_reshape(&[t * self.local_q_heads, hd])?;
-            let q_in = q2.clone();
-            b.rmsnorm(&q_in, qn, rms_eps, 0.0, &mut q2)?;
-            if !self.kv_shared {
-                let mut k2 = k_3d.view_reshape(&[t * self.local_kv_heads, hd])?;
-                let k_in = k2.clone();
-                b.rmsnorm(&k_in, kn, rms_eps, 0.0, &mut k2)?;
-            }
-        }
-
-        // Llama 4 iRoPE position-dependent query temperature tuning
-        if let Some((sf, fl)) = self.attn_temp_tuning {
-            let qb = b.copy_to_host(&q_3d)?;
-            let mut scaled = vec![0u8; qb.len()];
-            for ti in 0..t {
-                let p = batch.positions[ti] as f32;
-                let mult = 1.0 + sf * (((p + 1.0) / fl).floor().max(1.0)).ln().max(0.0);
-                for elem in 0..(self.local_q_heads * hd) {
-                    let idx = ti * self.local_q_heads * hd + elem;
-                    write_f32_elem(&mut scaled, idx, dt, read_f32_elem(&qb, idx, dt) * mult);
+        if !did_fused_cache {
+            if !self.is_nope {
+                if batch.positions_3d.is_some() {
+                    b.mrope(
+                        &mut q_3d,
+                        &mut k_3d,
+                        self.q_norm.as_ref(),
+                        if self.kv_shared { None } else { self.k_norm.as_ref() },
+                        pos_t,
+                        &self.rope_cfg,
+                        rms_eps,
+                    )?;
+                } else {
+                    b.qk_norm_rope(
+                        &mut q_3d,
+                        &mut k_3d,
+                        self.q_norm.as_ref(),
+                        if self.kv_shared { None } else { self.k_norm.as_ref() },
+                        pos_t,
+                        &self.rope_cfg,
+                        rms_eps,
+                    )?;
+                }
+            } else if let (Some(qn), Some(kn)) = (&self.q_norm, &self.k_norm) {
+                let mut q2 = q_3d.view_reshape(&[t * self.local_q_heads, hd])?;
+                let q_in = q2.clone();
+                b.rmsnorm(&q_in, qn, rms_eps, 0.0, &mut q2)?;
+                if !self.kv_shared {
+                    let mut k2 = k_3d.view_reshape(&[t * self.local_kv_heads, hd])?;
+                    let k_in = k2.clone();
+                    b.rmsnorm(&k_in, kn, rms_eps, 0.0, &mut k2)?;
                 }
             }
-            let st = b.from_host_bytes(&scaled, q_3d.shape, dt)?;
-            b.copy_tensor(&st, &mut q_3d)?;
-        }
 
-        if !self.kv_shared {
-            b.reshape_and_cache(
-                &k_3d,
-                &v_3d,
-                &mut kv_pool.k_caches[local_l],
-                &mut kv_pool.v_caches[local_l],
-                slot_t,
-                kv_pool.kv_scale,
-            )?;
+            // Llama 4 iRoPE position-dependent query temperature tuning
+            if let Some((sf, fl)) = self.attn_temp_tuning {
+                let qb = b.copy_to_host(&q_3d)?;
+                let mut scaled = vec![0u8; qb.len()];
+                for ti in 0..t {
+                    let p = batch.positions[ti] as f32;
+                    let mult = 1.0 + sf * (((p + 1.0) / fl).floor().max(1.0)).ln().max(0.0);
+                    for elem in 0..(self.local_q_heads * hd) {
+                        let idx = ti * self.local_q_heads * hd + elem;
+                        write_f32_elem(&mut scaled, idx, dt, read_f32_elem(&qb, idx, dt) * mult);
+                    }
+                }
+                let st = b.from_host_bytes(&scaled, q_3d.shape, dt)?;
+                b.copy_tensor(&st, &mut q_3d)?;
+            }
+
+            if !self.kv_shared {
+                if is_tq3 {
+                    b.reshape_and_cache_tq3(
+                        &k_3d,
+                        &v_3d,
+                        &mut kv_pool.k_caches[local_l],
+                        &mut kv_pool.v_caches[local_l],
+                        slot_t,
+                        hd,
+                    )?;
+                } else {
+                    b.reshape_and_cache(
+                        &k_3d,
+                        &v_3d,
+                        &mut kv_pool.k_caches[local_l],
+                        &mut kv_pool.v_caches[local_l],
+                        slot_t,
+                        kv_pool.kv_scale,
+                    )?;
+                }
+            }
         }
 
         let mut attn_3d = attn_out.view_reshape(&[t, self.local_q_heads, hd])?;
@@ -1466,6 +1527,20 @@ impl StandardGqaLayer {
                         kv_pool.kv_scale,
                         &mut op,
                     )?;
+                } else if is_tq3 {
+                    b.paged_attention_tq3_prefill(
+                        &qp,
+                        &kv_pool.k_caches[local_l],
+                        &kv_pool.v_caches[local_l],
+                        p_bt,
+                        q_starts,
+                        seq_lens,
+                        hd,
+                        self.attn_scale,
+                        self.sliding_window,
+                        None,
+                        &mut op,
+                    )?;
                 } else {
                     b.paged_attention_prefill(
                         &qp,
@@ -1485,18 +1560,81 @@ impl StandardGqaLayer {
             if let Some((ctx_lens, d_bt)) = decode_meta {
                 let qd = q_3d.slice_outer(p_toks, t)?;
                 let mut od = attn_3d.slice_outer(p_toks, t)?;
-                b.paged_attention_decode(
-                    &qd,
-                    &kv_pool.k_caches[local_l],
-                    &kv_pool.v_caches[local_l],
-                    d_bt,
-                    ctx_lens,
-                    self.attn_scale,
-                    self.sliding_window,
-                    None,
-                    kv_pool.kv_scale,
-                    &mut od,
-                )?;
+                let d_seqs = batch.num_decode_seqs;
+                let prefix_blocks = if !is_tq3 && kv_pool.block_size > 0 {
+                    batch.decode_shared_prefix_len / kv_pool.block_size
+                } else {
+                    0
+                };
+                let max_blks = d_bt.shape.dim(1)?;
+                if is_tq3 {
+                    b.paged_attention_tq3_decode(
+                        &qd,
+                        &kv_pool.k_caches[local_l],
+                        &kv_pool.v_caches[local_l],
+                        d_bt,
+                        ctx_lens,
+                        hd,
+                        self.attn_scale,
+                        self.sliding_window,
+                        None,
+                        &mut od,
+                    )?;
+                } else if d_seqs >= 2
+                    && prefix_blocks > 0
+                    && prefix_blocks <= max_blks
+                    && batch.decode_shared_prefix_len >= kv_pool.block_size
+                    && self.sliding_window.is_none()
+                    && hd <= 128
+                {
+                    let shared_bt = d_bt
+                        .slice_outer(0, 1)?
+                        .view_reshape(&[max_blks])?
+                        .slice_outer(0, prefix_blocks)?;
+                    let mut prefix_out =
+                        b.alloc(Shape::new(&[d_seqs, self.local_q_heads, hd])?, DType::F32)?;
+                    let mut prefix_lse =
+                        b.alloc(Shape::new(&[d_seqs, self.local_q_heads])?, DType::F32)?;
+                    b.paged_attention_cascade_prefix(
+                        &qd,
+                        &kv_pool.k_caches[local_l],
+                        &kv_pool.v_caches[local_l],
+                        &shared_bt,
+                        batch.decode_shared_prefix_len,
+                        self.attn_scale,
+                        None,
+                        kv_pool.kv_scale,
+                        &mut prefix_out,
+                        &mut prefix_lse,
+                    )?;
+                    b.paged_attention_cascade_suffix_merge(
+                        &qd,
+                        &kv_pool.k_caches[local_l],
+                        &kv_pool.v_caches[local_l],
+                        d_bt,
+                        ctx_lens,
+                        batch.decode_shared_prefix_len,
+                        &prefix_out,
+                        &prefix_lse,
+                        self.attn_scale,
+                        None,
+                        kv_pool.kv_scale,
+                        &mut od,
+                    )?;
+                } else {
+                    b.paged_attention_decode(
+                        &qd,
+                        &kv_pool.k_caches[local_l],
+                        &kv_pool.v_caches[local_l],
+                        d_bt,
+                        ctx_lens,
+                        self.attn_scale,
+                        self.sliding_window,
+                        None,
+                        kv_pool.kv_scale,
+                        &mut od,
+                    )?;
+                }
             }
         }
 
@@ -1748,6 +1886,7 @@ fn run_dense_mlp(
 enum ForwardOutMode {
     Logits,
     LogitsAndHidden,
+    LogitsAndTapHidden { tap_layers: [usize; 3] },
     AllHiddenF32,
     ScoreF32,
 }
@@ -1763,13 +1902,15 @@ impl DecoderTransformer {
             && batch.positions_3d.is_none()
             && batch.input_embeds_f32.is_none()
             && batch.lora_ids.is_none()
+            && batch.decode_shared_prefix_len == 0
             && batch.last_token_indices.len() == batch.total_tokens
             && batch.last_token_indices.iter().enumerate().all(|(i, &x)| i == x)
             && self.config.logit_softcap.is_none_or(|c| c <= 0.0)
             && self.layers.iter().all(|l| {
                 let tok_ok = match &l.token_mixer {
                     TokenMixer::StandardGqa(g) => {
-                        g.attn_temp_tuning.is_none()
+                        (g.attn_temp_tuning.is_none()
+                            || (!g.kv_shared && g.head_dim <= 256 && matches!(g.qkv, QkvProj::Fused(_))))
                             && g.attention_sinks.is_none()
                             && g.q_gate_proj.is_none()
                     }
@@ -2006,6 +2147,17 @@ impl DecoderTransformer {
         let mut up_tmp = sp.up_tmp.slice_outer(0, t)?;
         let mut mlp_act = sp.mlp_act.slice_outer(0, t)?;
 
+        let mut tap_bufs: Vec<(usize, Tensor)> = match mode {
+            ForwardOutMode::LogitsAndTapHidden { tap_layers } => {
+                let max_l = self.layers.len().saturating_sub(1);
+                let mut v = Vec::with_capacity(3);
+                for &tl in &tap_layers {
+                    v.push((tl.min(max_l), b.alloc(Shape::new(&[t, h])?, dt)?));
+                }
+                v
+            }
+            _ => Vec::new(),
+        };
         let mut pending_residual = false;
         for (local_l, layer) in self.layers.iter().enumerate() {
             let global_l = self.start_layer + local_l;
@@ -2213,6 +2365,17 @@ impl DecoderTransformer {
             } else {
                 pending_residual = true;
             }
+            if !tap_bufs.is_empty() && tap_bufs.iter().any(|(idx, _)| *idx == local_l) {
+                if pending_residual {
+                    b.add_inplace(&mut hidden, &proj_out)?;
+                    pending_residual = false;
+                }
+                for (idx, dst) in &mut tap_bufs {
+                    if *idx == local_l {
+                        b.copy_tensor(&hidden, dst)?;
+                    }
+                }
+            }
         }
 
         if self.pp_comm.rank() + 1 < self.pp_comm.world_size() {
@@ -2355,6 +2518,47 @@ impl DecoderTransformer {
             let h_bytes = b.copy_to_host(&hidden_f32_t)?;
             return Ok((Some(logits_dt), Some(bytemuck::cast_slice(&h_bytes).to_vec()), slot));
         }
+        if matches!(mode, ForwardOutMode::LogitsAndTapHidden { .. }) {
+            let mut tap_vecs: Vec<Vec<f32>> = Vec::with_capacity(tap_bufs.len());
+            let mut sel_idx_t = None;
+            if !is_identity_all {
+                let idx_u32: Vec<u32> = batch.last_token_indices.iter().map(|&i| i as u32).collect();
+                let mut t_idx = sp.select_idx_buf.slice_outer(0, num_out)?;
+                b.write_host_bytes_unsynced(&mut t_idx, bytemuck::cast_slice(&idx_u32))?;
+                sel_idx_t = Some(t_idx);
+            }
+            let mut tap_f32_ts = Vec::with_capacity(tap_bufs.len());
+            for (_, tb) in &tap_bufs {
+                let sub = if let Some(ref idx_t) = sel_idx_t {
+                    let mut sel = b.alloc(Shape::new(&[num_out, h])?, dt)?;
+                    b.select_rows(tb, idx_t, &mut sel)?;
+                    sel
+                } else {
+                    tb.slice_outer(0, num_out)?
+                };
+                let f32_t = if dt == DType::F32 {
+                    sub
+                } else {
+                    let mut f = b.alloc(Shape::new(&[num_out, h])?, DType::F32)?;
+                    b.cast_dtype(&sub, &mut f)?;
+                    f
+                };
+                tap_f32_ts.push(f32_t);
+            }
+            b.end_step_and_sync()?;
+            for f32_t in &tap_f32_ts {
+                let bytes = b.copy_to_host(f32_t)?;
+                tap_vecs.push(bytemuck::cast_slice(&bytes).to_vec());
+            }
+            let n_taps = tap_vecs.len().max(1);
+            let mut fused = Vec::with_capacity(num_out * n_taps * h);
+            for r in 0..num_out {
+                for tv in &tap_vecs {
+                    fused.extend_from_slice(&tv[r * h..(r + 1) * h]);
+                }
+            }
+            return Ok((Some(logits_dt), Some(fused), slot));
+        }
         Ok((Some(logits_dt), None, slot))
     }
 
@@ -2374,6 +2578,40 @@ impl DecoderTransformer {
     ) -> Result<(Vec<f32>, Vec<f32>)> {
         let (logits_opt, hidden_opt, _) =
             self.forward_core_dt(batch, kv_pool, ForwardOutMode::LogitsAndHidden)?;
+        let Some(logits_dt) = logits_opt else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        let b = self.backend.as_ref();
+        let dt = self.config.compute_dtype;
+        let num_out = logits_dt.shape.dim(0)?;
+        let logits_f32 = if dt == DType::F32 {
+            logits_dt
+        } else {
+            b.begin_step()?;
+            let mut f = b.alloc(Shape::new(&[num_out, self.config.vocab_size])?, DType::F32)?;
+            b.cast_dtype(&logits_dt, &mut f)?;
+            b.end_step_and_sync()?;
+            f
+        };
+        let l_bytes = b.copy_to_host(&logits_f32)?;
+        Ok((
+            bytemuck::cast_slice(&l_bytes).to_vec(),
+            hidden_opt.unwrap_or_default(),
+        ))
+    }
+
+    /// Forward pass returning `[num_out * vocab_size]` logits and 3-layer tapped hidden states `[num_out * 3 * hidden_size]` F32.
+    pub fn forward_logits_and_tap_hidden(
+        &self,
+        batch: &ForwardBatch,
+        kv_pool: &mut KvBlockPool,
+        tap_layers: [usize; 3],
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let (logits_opt, hidden_opt, _) = self.forward_core_dt(
+            batch,
+            kv_pool,
+            ForwardOutMode::LogitsAndTapHidden { tap_layers },
+        )?;
         let Some(logits_dt) = logits_opt else {
             return Ok((Vec::new(), Vec::new()));
         };
@@ -2595,6 +2833,15 @@ impl TextModel for DecoderTransformer {
 
     fn release_scratchpad(&self) {
         self.release_scratchpad_buffers();
+    }
+
+    fn forward_logits_and_tap_hidden(
+        &self,
+        batch: &ForwardBatch,
+        kv_pool: &mut KvBlockPool,
+        tap_layers: [usize; 3],
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        DecoderTransformer::forward_logits_and_tap_hidden(self, batch, kv_pool, tap_layers)
     }
 
     fn load_lora_adapter(&self, name: String, path: &std::path::Path) -> Result<u32> {

@@ -1,5 +1,7 @@
 use crate::registry::{classify_model, ArchitectureFamily};
-use rinfer_core::{DType, Result, RinferError, RopeScaling, RopeStyle};
+use rinfer_core::{
+    tq3_supported_head_dim, DType, KvCacheMode, Result, RinferError, RopeScaling, RopeStyle,
+};
 use rinfer_formats::{GgufArchive, QuantizationConfig, WeightSource};
 use rinfer_kv::KvLayerSpec;
 use serde::{Deserialize, Serialize};
@@ -319,6 +321,17 @@ impl ModelConfig {
         end_layer: usize,
         tp_size: usize,
     ) -> Vec<KvLayerSpec> {
+        self.kv_layer_specs_with_mode(start_layer, end_layer, tp_size, KvCacheMode::Standard)
+    }
+
+    /// Computes per-layer KV cache specs for `[start_layer..end_layer)` under TP=`tp_size` and `kv_mode`.
+    pub fn kv_layer_specs_with_mode(
+        &self,
+        start_layer: usize,
+        end_layer: usize,
+        tp_size: usize,
+        kv_mode: KvCacheMode,
+    ) -> Vec<KvLayerSpec> {
         let mut specs = Vec::with_capacity(end_layer.saturating_sub(start_layer));
         for g in start_layer..end_layer {
             let kind = self.effective_layer_kind(g);
@@ -339,10 +352,19 @@ impl ModelConfig {
                     continue;
                 }
             }
-            specs.push(KvLayerSpec::Standard {
-                num_kv_heads: self.layer_kv_heads(g, tp_size),
-                head_dim: self.layer_head_dim(g),
-            });
+            let num_kv_heads = self.layer_kv_heads(g, tp_size);
+            let head_dim = self.layer_head_dim(g);
+            if kv_mode == KvCacheMode::TurboQuant3 && tq3_supported_head_dim(head_dim) {
+                specs.push(KvLayerSpec::TurboQuant3 {
+                    num_kv_heads,
+                    head_dim,
+                });
+            } else {
+                specs.push(KvLayerSpec::Standard {
+                    num_kv_heads,
+                    head_dim,
+                });
+            }
         }
         specs
     }

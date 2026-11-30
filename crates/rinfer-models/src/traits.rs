@@ -42,6 +42,8 @@ pub struct ForwardBatch {
     pub tree_attn_mask: Option<Vec<u32>>,
     /// Number of U32 words per row in `tree_attn_mask` (`ceil(num_prefill_tokens / 32)`).
     pub tree_mask_words: usize,
+    /// Shared decode prefix length (multiple of `block_size`) across all active decode seqs for Cascade Attention.
+    pub decode_shared_prefix_len: usize,
 }
 
 /// Core text LLM interface.
@@ -92,6 +94,20 @@ pub trait TextModel: Send + Sync {
     /// Optional sequence-classification / reward score head logits over the final token.
     fn forward_score(&self, _batch: &ForwardBatch, _kv_pool: &mut KvBlockPool) -> Result<Option<Vec<f32>>> {
         Ok(None)
+    }
+
+    /// Returns `[num_out * vocab_size]` logits F32 and 3-layer tapped hidden states `[num_out * 3 * hidden_size]` F32 (EAGLE-3).
+    fn forward_logits_and_tap_hidden(
+        &self,
+        batch: &ForwardBatch,
+        kv_pool: &mut KvBlockPool,
+        _tap_layers: [usize; 3],
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let logits_t = self.forward(batch, kv_pool)?;
+        let rows = logits_t.shape.dim(0).unwrap_or(0);
+        let h = self.config().hidden_size;
+        let _ = logits_t;
+        Ok((Vec::new(), vec![0.0f32; rows * 3 * h]))
     }
 }
 

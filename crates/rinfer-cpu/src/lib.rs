@@ -186,6 +186,43 @@ impl ComputeBackend for CpuBackend {
         ops::mrope(q, k, q_norm, k_norm, positions_3d, rope, eps)
     }
 
+    fn fused_qkv_norm_rope_cache(
+        &self,
+        qkv: &Tensor,
+        q_norm_w: Option<&Tensor>,
+        k_norm_w: Option<&Tensor>,
+        positions: &Tensor,
+        slot_mapping: &Tensor,
+        rope_cfg: &RopeConfig,
+        rms_eps: f32,
+        attn_temp_tuning: Option<(f32, f32)>,
+        kv_scale: Option<(f32, f32)>,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        q_out: &mut Tensor,
+        k_cache: &mut Tensor,
+        v_cache: &mut Tensor,
+    ) -> Result<()> {
+        ops::fused_qkv_norm_rope_cache(
+            qkv,
+            q_norm_w,
+            k_norm_w,
+            positions,
+            slot_mapping,
+            rope_cfg,
+            rms_eps,
+            attn_temp_tuning,
+            kv_scale,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            q_out,
+            k_cache,
+            v_cache,
+        )
+    }
+
     fn silu_mul(&self, gate_up: &Tensor, out: &mut Tensor) -> Result<()> {
         ops::silu_mul(gate_up, out)
     }
@@ -297,6 +334,132 @@ impl ComputeBackend for CpuBackend {
             seq_lens,
             scale,
             sliding_window,
+            logit_softcap,
+            kv_scale,
+            out,
+        )
+    }
+
+    fn reshape_and_cache_tq3(
+        &self,
+        k: &Tensor,
+        v: &Tensor,
+        k_cache: &mut Tensor,
+        v_cache: &mut Tensor,
+        slot_mapping: &Tensor,
+        head_dim: usize,
+    ) -> Result<()> {
+        attention::reshape_and_cache_tq3(k, v, k_cache, v_cache, slot_mapping, head_dim)
+    }
+
+    fn paged_attention_tq3_decode(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        block_tables: &Tensor,
+        context_lens: &Tensor,
+        head_dim: usize,
+        scale: f32,
+        sliding_window: Option<usize>,
+        logit_softcap: Option<f32>,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        attention::paged_attention_tq3_decode(
+            q,
+            k_cache,
+            v_cache,
+            block_tables,
+            context_lens,
+            head_dim,
+            scale,
+            sliding_window,
+            logit_softcap,
+            out,
+        )
+    }
+
+    fn paged_attention_tq3_prefill(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        block_tables: &Tensor,
+        query_start_loc: &Tensor,
+        seq_lens: &Tensor,
+        head_dim: usize,
+        scale: f32,
+        sliding_window: Option<usize>,
+        logit_softcap: Option<f32>,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        attention::paged_attention_tq3_prefill(
+            q,
+            k_cache,
+            v_cache,
+            block_tables,
+            query_start_loc,
+            seq_lens,
+            head_dim,
+            scale,
+            sliding_window,
+            logit_softcap,
+            out,
+        )
+    }
+
+    fn paged_attention_cascade_prefix(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        shared_block_table: &Tensor,
+        prefix_len: usize,
+        scale: f32,
+        logit_softcap: Option<f32>,
+        kv_scale: Option<(f32, f32)>,
+        prefix_out: &mut Tensor,
+        prefix_lse: &mut Tensor,
+    ) -> Result<()> {
+        attention::paged_attention_cascade_prefix(
+            q,
+            k_cache,
+            v_cache,
+            shared_block_table,
+            prefix_len,
+            scale,
+            logit_softcap,
+            kv_scale,
+            prefix_out,
+            prefix_lse,
+        )
+    }
+
+    fn paged_attention_cascade_suffix_merge(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        block_tables: &Tensor,
+        context_lens: &Tensor,
+        prefix_len: usize,
+        prefix_out: &Tensor,
+        prefix_lse: &Tensor,
+        scale: f32,
+        logit_softcap: Option<f32>,
+        kv_scale: Option<(f32, f32)>,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        attention::paged_attention_cascade_suffix_merge(
+            q,
+            k_cache,
+            v_cache,
+            block_tables,
+            context_lens,
+            prefix_len,
+            prefix_out,
+            prefix_lse,
+            scale,
             logit_softcap,
             kv_scale,
             out,

@@ -1,5 +1,7 @@
 use crate::hybrid_state::HybridStatePool;
-use rinfer_core::{ComputeBackend, DType, Result, RinferError, Shape, Tensor};
+use rinfer_core::{
+    tq3_k_row_bytes, tq3_v_row_bytes, ComputeBackend, DType, Result, RinferError, Shape, Tensor,
+};
 
 pub const DEFAULT_BLOCK_SIZE: usize = 16;
 
@@ -8,6 +10,8 @@ pub const DEFAULT_BLOCK_SIZE: usize = 16;
 pub enum KvLayerSpec {
     /// Dedicated K/V cache buffers of `[num_blocks, num_kv_heads, block_size, head_dim]`.
     Standard { num_kv_heads: usize, head_dim: usize },
+    /// TurboQuant3 ~3-bit K/V cache (`[num_blocks, num_kv_heads, block_size, tq3_{k,v}_row_bytes]` U8).
+    TurboQuant3 { num_kv_heads: usize, head_dim: usize },
     /// Absorbed MLA latent cache of `[num_blocks, 1, block_size, kv_lora_rank + qk_rope_head_dim]`.
     MlaLatent {
         kv_lora_rank: usize,
@@ -104,6 +108,29 @@ impl KvBlockPool {
                     k_caches.push(backend.alloc_zeros(shape, dtype)?);
                     v_caches.push(backend.alloc_zeros(shape, dtype)?);
                 }
+                KvLayerSpec::TurboQuant3 {
+                    num_kv_heads,
+                    head_dim,
+                } => {
+                    if primary_heads == 1 && primary_hd == 1 {
+                        primary_heads = num_kv_heads;
+                        primary_hd = head_dim;
+                    }
+                    let k_shape = Shape::new(&[
+                        num_blocks,
+                        num_kv_heads,
+                        block_size,
+                        tq3_k_row_bytes(head_dim),
+                    ])?;
+                    let v_shape = Shape::new(&[
+                        num_blocks,
+                        num_kv_heads,
+                        block_size,
+                        tq3_v_row_bytes(head_dim),
+                    ])?;
+                    k_caches.push(backend.alloc_zeros(k_shape, DType::U8)?);
+                    v_caches.push(backend.alloc_zeros(v_shape, DType::U8)?);
+                }
                 KvLayerSpec::MlaLatent {
                     kv_lora_rank,
                     qk_rope_head_dim,
@@ -196,6 +223,14 @@ impl KvBlockPool {
                     num_kv_heads,
                     head_dim,
                 } => 2 * num_kv_heads * block_size * head_dim * dtype.size_bytes(),
+                KvLayerSpec::TurboQuant3 {
+                    num_kv_heads,
+                    head_dim,
+                } => {
+                    num_kv_heads
+                        * block_size
+                        * (tq3_k_row_bytes(head_dim) + tq3_v_row_bytes(head_dim))
+                }
                 KvLayerSpec::MlaLatent {
                     kv_lora_rank,
                     qk_rope_head_dim,
@@ -216,12 +251,24 @@ impl KvBlockPool {
     }
 
     #[inline]
+    pub fn is_turboquant3(&self, layer: usize) -> bool {
+        match self.layer_specs.get(layer) {
+            Some(KvLayerSpec::TurboQuant3 { .. }) => true,
+            Some(KvLayerSpec::SharedFrom(src)) => matches!(
+                self.layer_specs.get(*src),
+                Some(KvLayerSpec::TurboQuant3 { .. })
+            ),
+            _ => false,
+        }
+    }
+
+    #[inline]
     pub fn total_bytes(&self) -> usize {
         self.layer_specs
             .iter()
             .enumerate()
             .filter_map(|(i, spec)| match spec {
-                KvLayerSpec::Standard { .. } => {
+                KvLayerSpec::Standard { .. } | KvLayerSpec::TurboQuant3 { .. } => {
                     Some(self.k_caches[i].size_bytes() + self.v_caches[i].size_bytes())
                 }
                 KvLayerSpec::MlaLatent { .. } => Some(self.k_caches[i].size_bytes()),
@@ -248,6 +295,22 @@ impl KvBlockPool {
                         num_kv_heads * self.block_size * head_dim * self.dtype.size_bytes();
                     let mut k_host = Vec::with_capacity(blocks.len() * bytes_per_block);
                     let mut v_host = Vec::with_capacity(blocks.len() * bytes_per_block);
+                    for &blk in blocks {
+                        let k_slice = self.k_caches[l].slice_outer(blk as usize, blk as usize + 1)?;
+                        let v_slice = self.v_caches[l].slice_outer(blk as usize, blk as usize + 1)?;
+                        k_host.extend_from_slice(&backend.copy_to_host(&k_slice)?);
+                        v_host.extend_from_slice(&backend.copy_to_host(&v_slice)?);
+                    }
+                    out.push((k_host, v_host));
+                }
+                KvLayerSpec::TurboQuant3 {
+                    num_kv_heads,
+                    head_dim,
+                } => {
+                    let k_bpb = num_kv_heads * self.block_size * tq3_k_row_bytes(head_dim);
+                    let v_bpb = num_kv_heads * self.block_size * tq3_v_row_bytes(head_dim);
+                    let mut k_host = Vec::with_capacity(blocks.len() * k_bpb);
+                    let mut v_host = Vec::with_capacity(blocks.len() * v_bpb);
                     for &blk in blocks {
                         let k_slice = self.k_caches[l].slice_outer(blk as usize, blk as usize + 1)?;
                         let v_slice = self.v_caches[l].slice_outer(blk as usize, blk as usize + 1)?;
@@ -304,6 +367,35 @@ impl KvBlockPool {
                             &v_host[off..off + bytes_per_block],
                             blk_shape,
                             self.dtype,
+                        )?;
+                        let mut k_dst = self.k_caches[l].slice_outer(blk as usize, blk as usize + 1)?;
+                        let mut v_dst = self.v_caches[l].slice_outer(blk as usize, blk as usize + 1)?;
+                        backend.copy_tensor(&k_t, &mut k_dst)?;
+                        backend.copy_tensor(&v_t, &mut v_dst)?;
+                    }
+                }
+                KvLayerSpec::TurboQuant3 {
+                    num_kv_heads,
+                    head_dim,
+                } => {
+                    let kr = tq3_k_row_bytes(head_dim);
+                    let vr = tq3_v_row_bytes(head_dim);
+                    let k_bpb = num_kv_heads * self.block_size * kr;
+                    let v_bpb = num_kv_heads * self.block_size * vr;
+                    let k_shape = Shape::new(&[1, num_kv_heads, self.block_size, kr])?;
+                    let v_shape = Shape::new(&[1, num_kv_heads, self.block_size, vr])?;
+                    for (idx, &blk) in blocks.iter().enumerate() {
+                        let ko = idx * k_bpb;
+                        let vo = idx * v_bpb;
+                        let k_t = backend.from_host_bytes(
+                            &k_host[ko..ko + k_bpb],
+                            k_shape,
+                            DType::U8,
+                        )?;
+                        let v_t = backend.from_host_bytes(
+                            &v_host[vo..vo + v_bpb],
+                            v_shape,
+                            DType::U8,
                         )?;
                         let mut k_dst = self.k_caches[l].slice_outer(blk as usize, blk as usize + 1)?;
                         let mut v_dst = self.v_caches[l].slice_outer(blk as usize, blk as usize + 1)?;

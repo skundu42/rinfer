@@ -2,16 +2,23 @@ use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 use rinfer_models::DraftTree;
 use serde::{Deserialize, Serialize};
+use std::collections::{BinaryHeap, HashMap};
 
 /// Speculative decoding strategy configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub enum SpeculativeConfig {
     #[default]
     None,
-    /// Prompt/context N-Gram suffix lookup lookup proposal (zero extra model weights).
+    /// Prompt/context N-Gram suffix lookup proposal (zero extra model weights).
     NGram {
         max_lookup: usize,
         num_spec_tokens: usize,
+    },
+    /// Pure-Rust SuffixDecoding speculative tree drafter (zero extra model weights).
+    Suffix {
+        max_depth: usize,
+        max_tree_nodes: usize,
+        max_spec_factor: f32,
     },
     /// Smaller draft model rolled out for `num_spec_tokens` steps, then verified by target.
     DraftModel {
@@ -29,6 +36,253 @@ pub enum SpeculativeConfig {
         top_k: usize,
         max_tree_nodes: usize,
     },
+}
+
+/// Fast pure-Rust SuffixDecoding speculative tree drafter.
+///
+/// Indexes prompt/response token histories across requests and intra-sequence tails,
+/// finds longest matching suffixes in sub-millisecond time, and builds a frequency-scored
+/// speculative `DraftTree` whose depth adapts to match length (`ceil(match_len * factor)`).
+pub struct SuffixTreeDrafter {
+    max_depth: usize,
+    corpus: Vec<u32>,
+    pos_by_tok: HashMap<u32, Vec<usize>>,
+}
+
+impl SuffixTreeDrafter {
+    const MAX_CORPUS: usize = 65_536;
+    const MAX_OCCURRENCES_PER_TOK: usize = 64;
+
+    pub fn new(max_depth: usize) -> Self {
+        Self {
+            max_depth: max_depth.max(1),
+            corpus: Vec::new(),
+            pos_by_tok: HashMap::new(),
+        }
+    }
+
+    pub fn ingest_tokens(&mut self, tokens: &[u32]) {
+        if tokens.is_empty() {
+            return;
+        }
+        if self.corpus.len() + tokens.len() > Self::MAX_CORPUS {
+            let keep_from = (self.corpus.len() / 2).min(self.corpus.len());
+            self.corpus.drain(..keep_from);
+            self.pos_by_tok.clear();
+            for (idx, &t) in self.corpus.iter().enumerate() {
+                let entry = self.pos_by_tok.entry(t).or_default();
+                entry.push(idx);
+                if entry.len() > Self::MAX_OCCURRENCES_PER_TOK {
+                    entry.remove(0);
+                }
+            }
+        }
+        let base = self.corpus.len();
+        self.corpus.extend_from_slice(tokens);
+        for (i, &t) in tokens.iter().enumerate() {
+            let entry = self.pos_by_tok.entry(t).or_default();
+            entry.push(base + i);
+            if entry.len() > Self::MAX_OCCURRENCES_PER_TOK {
+                entry.remove(0);
+            }
+        }
+    }
+
+    /// Proposes a frequency-and-match-length ranked `DraftTree` rooted at `context.last()`.
+    pub fn propose_tree(
+        &self,
+        context: &[u32],
+        max_nodes: usize,
+        max_depth: usize,
+        max_spec_factor: f32,
+    ) -> Option<DraftTree> {
+        if context.is_empty() || max_nodes < 2 {
+            return None;
+        }
+        let eff_depth = max_depth.clamp(1, self.max_depth.max(max_depth)).min(32);
+        let root_tok = *context.last()?;
+        let ctx_prefix_len = context.len().saturating_sub(1);
+
+        struct TrieNode {
+            tok: u32,
+            depth: usize,
+            score: f32,
+            children: Vec<usize>,
+        }
+
+        let mut trie = vec![TrieNode {
+            tok: root_tok,
+            depth: 0,
+            score: 0.0,
+            children: Vec::new(),
+        }];
+
+        let mut best_match_len = 0usize;
+
+        let mut add_continuation = |cont: &[u32], match_len: usize| {
+            let limit = cont.len().min(eff_depth);
+            if limit == 0 {
+                return;
+            }
+            best_match_len = best_match_len.max(match_len);
+            let w = (match_len as f32) + 1.0;
+            let mut cur = 0usize;
+            for (step, &tok) in cont[..limit].iter().enumerate() {
+                let existing = trie[cur]
+                    .children
+                    .iter()
+                    .copied()
+                    .find(|&ci| trie[ci].tok == tok);
+                let next_idx = if let Some(ci) = existing {
+                    trie[ci].score += w / ((step + 1) as f32);
+                    ci
+                } else {
+                    let ci = trie.len();
+                    trie.push(TrieNode {
+                        tok,
+                        depth: step + 1,
+                        score: w / ((step + 1) as f32),
+                        children: Vec::new(),
+                    });
+                    trie[cur].children.push(ci);
+                    ci
+                };
+                cur = next_idx;
+            }
+        };
+
+        // 1) Scan corpus suffix occurrences
+        if let Some(positions) = self.pos_by_tok.get(&root_tok) {
+            for &pos in positions.iter().rev() {
+                let max_back = pos.min(ctx_prefix_len).min(eff_depth * 4);
+                let mut mlen = 1usize;
+                for k in 1..=max_back {
+                    if self.corpus[pos - k] == context[ctx_prefix_len - k] {
+                        mlen += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if pos + 1 < self.corpus.len() {
+                    let avail = self.corpus.len() - (pos + 1);
+                    let take = avail.min(eff_depth);
+                    add_continuation(&self.corpus[pos + 1..pos + 1 + take], mlen);
+                }
+            }
+        }
+
+        // 2) Scan intra-sequence prefix (latest occurrences inside context itself)
+        let mut hits = 0usize;
+        for pos in (0..ctx_prefix_len).rev() {
+            if context[pos] != root_tok {
+                continue;
+            }
+            let max_back = pos.min(eff_depth * 4);
+            let mut mlen = 1usize;
+            for k in 1..=max_back {
+                if context[pos - k] == context[ctx_prefix_len - k] {
+                    mlen += 1;
+                } else {
+                    break;
+                }
+            }
+            let avail = ctx_prefix_len.saturating_sub(pos + 1);
+            if avail > 0 {
+                let take = avail.min(eff_depth);
+                add_continuation(&context[pos + 1..pos + 1 + take], mlen + 1);
+            }
+            hits += 1;
+            if hits >= 32 {
+                break;
+            }
+        }
+
+        if trie.len() < 2 {
+            return None;
+        }
+
+        let adaptive_budget = ((best_match_len as f32 * max_spec_factor.max(0.5)).ceil() as usize)
+            .clamp(2, max_nodes.max(2));
+
+        #[derive(Clone, Copy)]
+        struct PqEntry {
+            score: f32,
+            trie_idx: usize,
+            tree_parent: usize,
+        }
+        impl PartialEq for PqEntry {
+            fn eq(&self, other: &Self) -> bool {
+                self.score == other.score && self.trie_idx == other.trie_idx
+            }
+        }
+        impl Eq for PqEntry {}
+        impl PartialOrd for PqEntry {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for PqEntry {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                self.score
+                    .partial_cmp(&other.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }
+        }
+
+        let mut token_ids = vec![root_tok];
+        let mut parent_indices = vec![-1i32];
+        let mut depth_offsets = vec![0i32];
+
+        let mut pq = BinaryHeap::new();
+        for &c in &trie[0].children {
+            pq.push(PqEntry {
+                score: trie[c].score,
+                trie_idx: c,
+                tree_parent: 0,
+            });
+        }
+
+        while token_ids.len() < adaptive_budget {
+            let Some(entry) = pq.pop() else {
+                break;
+            };
+            let new_tree_idx = token_ids.len();
+            token_ids.push(trie[entry.trie_idx].tok);
+            parent_indices.push(entry.tree_parent as i32);
+            depth_offsets.push(trie[entry.trie_idx].depth as i32);
+            for &child in &trie[entry.trie_idx].children {
+                pq.push(PqEntry {
+                    score: trie[child].score,
+                    trie_idx: child,
+                    tree_parent: new_tree_idx,
+                });
+            }
+        }
+
+        let n = token_ids.len();
+        if n < 2 {
+            return None;
+        }
+        let mask_words = n.div_ceil(32);
+        let mut tree_mask = vec![0u32; n * mask_words];
+        for i in 0..n {
+            let mut cur = i as i32;
+            while cur >= 0 {
+                let j = cur as usize;
+                tree_mask[i * mask_words + (j >> 5)] |= 1u32 << (j & 31);
+                cur = parent_indices[j];
+            }
+        }
+
+        Some(DraftTree {
+            token_ids,
+            parent_indices,
+            depth_offsets,
+            draft_probs: None,
+            mask_words,
+            tree_mask,
+        })
+    }
 }
 
 /// Outcome of verifying `K` draft tokens against `K + 1` target logit rows (`R_0..R_K`).

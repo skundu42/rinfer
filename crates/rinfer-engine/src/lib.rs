@@ -29,6 +29,7 @@ pub use sampler::{
 pub use scheduler::{ContinuousScheduler, MultimodalData, StreamDelta};
 pub use speculative::{
     propose_ngram_tokens, verify_draft_greedy, verify_draft_stochastic, verify_draft_tree_greedy,
-    verify_draft_tree_stochastic, SpecVerifyResult, SpeculativeConfig, TreeVerifyResult,
+    verify_draft_tree_stochastic, SpecVerifyResult, SpeculativeConfig, SuffixTreeDrafter,
+    TreeVerifyResult,
 };
 pub use tokenizer::{ChatMessage, RinferTokenizer, StreamingDecoder};

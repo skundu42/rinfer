@@ -141,6 +141,73 @@ mod backend_impl {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    struct Tq3CacheParams {
+        num_tokens: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        block_size: u32,
+        k_row_bytes: u32,
+        v_row_bytes: u32,
+        src_dtype: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Tq3AttnParams {
+        num_seqs: u32,
+        total_q: u32,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        block_size: u32,
+        max_num_blocks: u32,
+        sliding_window: u32,
+        k_row_bytes: u32,
+        v_row_bytes: u32,
+        scale: f32,
+        logit_softcap: f32,
+        q_dtype: i32,
+        out_dtype: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CascadePrefixParams {
+        num_seqs: u32,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        block_size: u32,
+        prefix_len: u32,
+        scale: f32,
+        logit_softcap: f32,
+        k_scale: f32,
+        v_scale: f32,
+        q_dtype: i32,
+        kv_dtype: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CascadeMergeParams {
+        num_seqs: u32,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        block_size: u32,
+        max_num_blocks: u32,
+        prefix_len: u32,
+        scale: f32,
+        logit_softcap: f32,
+        k_scale: f32,
+        v_scale: f32,
+        q_dtype: i32,
+        kv_dtype: i32,
+        out_dtype: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
     struct FullAttnParams {
         batch: u32,
         sq: u32,
@@ -226,6 +293,28 @@ mod backend_impl {
         sec1: u32,
         sec2: u32,
         interleaved: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FusedQkvCacheParams {
+        num_tokens: u32,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        block_size: u32,
+        has_q_norm: u32,
+        has_k_norm: u32,
+        temp_scale: f32,
+        floor_scale: f32,
+        k_inv_scale: f32,
+        v_inv_scale: f32,
+        qkv_dtype: i32,
+        q_out_dtype: i32,
+        cache_dtype: i32,
+        q_norm_dtype: i32,
+        k_norm_dtype: i32,
+        pos_dtype: i32,
     }
 
     #[repr(C)]
@@ -319,6 +408,16 @@ mod backend_impl {
     struct SampleLogitsParams {
         batch_size: u32,
         vocab_size: u32,
+        logits_dtype: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SplitVSampleParams {
+        batch_size: u32,
+        vocab_size: u32,
+        chunk_size: u32,
+        num_chunks: u32,
         logits_dtype: i32,
     }
 
@@ -1472,19 +1571,60 @@ mod backend_impl {
                 } => {
                     let dummy = self.dummy_buf()?;
                     let gi = g_idx.as_ref().unwrap_or(&dummy);
+                    let has_gidx = g_idx.is_some();
                     let p = QuantParams {
                         m: m as u32,
                         n: n as u32,
                         k: k as u32,
                         group_size: *group_size as u32,
-                        block_rows: g_idx.is_some() as u32,
+                        block_rows: has_gidx as u32,
                         block_cols: 0,
                         scale_elems: scales.numel() as u32,
                         a_dtype: dtype_code(a.dtype)?,
                         scale_dtype: dtype_code(scales.dtype)?,
                         out_dtype: dtype_code(out.dtype)?,
                     };
-                    self.ctx.dispatch("quant_matmul_gptq", grid_generic, tg_generic, |enc| unsafe {
+                    let gs = *group_size;
+                    let (kname, grid, tg) = if !has_gidx && gs > 0 && (gs % 8) == 0 && (k % 8) == 0 && (n % 8) == 0 {
+                        if m == 1 {
+                            (
+                                "quant_matmul_gptq_m1",
+                                mtl_size(n.div_ceil(32), 1, 1),
+                                mtl_size(32, 8, 1),
+                            )
+                        } else if m <= 4 {
+                            (
+                                "quant_matmul_gptq_batched_4",
+                                mtl_size(n.div_ceil(32), 1, 1),
+                                tg_generic,
+                            )
+                        } else if m <= 8 {
+                            (
+                                "quant_matmul_gptq_batched_8",
+                                mtl_size(n.div_ceil(32), 1, 1),
+                                tg_generic,
+                            )
+                        } else if (k % 32) == 0 {
+                            let kn = if a.dtype == DType::F16 {
+                                "quant_gemm_gptq_f16"
+                            } else {
+                                "quant_gemm_gptq_f32"
+                            };
+                            (kn, grid_gemm, tg_gemm)
+                        } else {
+                            ("quant_matmul_gptq", grid_generic, tg_generic)
+                        }
+                    } else if m > 8 && gs > 0 && (k % 32) == 0 && (n % 8) == 0 {
+                        let kn = if a.dtype == DType::F16 {
+                            "quant_gemm_gptq_f16"
+                        } else {
+                            "quant_gemm_gptq_f32"
+                        };
+                        (kn, grid_gemm, tg_gemm)
+                    } else {
+                        ("quant_matmul_gptq", grid_generic, tg_generic)
+                    };
+                    self.ctx.dispatch(kname, grid, tg, |enc| unsafe {
                         let _ = set_tensor(enc, a, 0);
                         let _ = set_tensor(enc, qweight, 1);
                         let _ = set_tensor(enc, qzeros, 2);
@@ -1632,6 +1772,12 @@ mod backend_impl {
                         (kn, mtl_size(n.div_ceil(4), 1, 1), tg_generic)
                     } else if m <= 8 && (k % 16) == 0 {
                         ("quant_matmul_nvfp4_batched_8", mtl_size(n.div_ceil(4), 1, 1), tg_generic)
+                    } else if m > 48 && a.dtype == DType::F16 && (k % 32) == 0 {
+                        (
+                            "quant_gemm_nvfp4_64x64_f16",
+                            mtl_size(n.div_ceil(64), m.div_ceil(64), 1),
+                            tg_gemm,
+                        )
                     } else if m > 8 && (k % 32) == 0 {
                         let kn = match a.dtype {
                             DType::F16 => "quant_gemm_nvfp4_f16",
@@ -1974,6 +2120,97 @@ mod backend_impl {
                     let _ = set_tensor(enc, k_norm.unwrap_or(&dummy), 1);
                     let _ = set_tensor(enc, positions_3d, 2);
                     set_bytes(enc, &pk, 3);
+                },
+            )
+        }
+
+        fn fused_qkv_norm_rope_cache(
+            &self,
+            qkv: &Tensor,
+            q_norm_w: Option<&Tensor>,
+            k_norm_w: Option<&Tensor>,
+            positions: &Tensor,
+            slot_mapping: &Tensor,
+            rope_cfg: &RopeConfig,
+            rms_eps: f32,
+            attn_temp_tuning: Option<(f32, f32)>,
+            kv_scale: Option<(f32, f32)>,
+            num_q_heads: usize,
+            num_kv_heads: usize,
+            head_dim: usize,
+            q_out: &mut Tensor,
+            k_cache: &mut Tensor,
+            v_cache: &mut Tensor,
+        ) -> Result<()> {
+            let t = qkv.shape.dim(0)?;
+            if t == 0 {
+                return Ok(());
+            }
+            if head_dim > 256 {
+                let q_dim = num_q_heads * head_dim;
+                let kv_dim = num_kv_heads * head_dim;
+                let mut q2 = q_out.view_reshape(&[t, q_dim])?;
+                let mut k2 = self.alloc(Shape::new(&[t, kv_dim])?, qkv.dtype)?;
+                let mut v2 = self.alloc(Shape::new(&[t, kv_dim])?, qkv.dtype)?;
+                self.split_qkv(qkv, q_dim, kv_dim, kv_dim, &mut q2, &mut k2, &mut v2)?;
+                let mut k3 = k2.view_reshape(&[t, num_kv_heads, head_dim])?;
+                let v3 = v2.view_reshape(&[t, num_kv_heads, head_dim])?;
+                if rope_cfg.rotary_dim > 0 || q_norm_w.is_some() || k_norm_w.is_some() {
+                    self.qk_norm_rope(q_out, &mut k3, q_norm_w, k_norm_w, positions, rope_cfg, rms_eps)?;
+                }
+                return self.reshape_and_cache(&k3, &v3, k_cache, v_cache, slot_mapping, kv_scale);
+            }
+            let block_size = k_cache.shape.dim(2)?;
+            let dummy = self.dummy_buf()?;
+            let rp = build_rope_params(
+                t,
+                num_q_heads,
+                head_dim,
+                qkv.dtype,
+                q_norm_w.map(|n| n.dtype),
+                positions.dtype,
+                rope_cfg,
+                rms_eps,
+            )?;
+            let (temp_scale, floor_scale) = attn_temp_tuning.unwrap_or((0.0, 1.0));
+            let (k_inv_scale, v_inv_scale) = kv_scale
+                .map(|(ks, vs)| (1.0f32 / ks, 1.0f32 / vs))
+                .unwrap_or((1.0f32, 1.0f32));
+            let p = FusedQkvCacheParams {
+                num_tokens: t as u32,
+                num_q_heads: num_q_heads as u32,
+                num_kv_heads: num_kv_heads as u32,
+                head_dim: head_dim as u32,
+                block_size: block_size as u32,
+                has_q_norm: q_norm_w.is_some() as u32,
+                has_k_norm: k_norm_w.is_some() as u32,
+                temp_scale,
+                floor_scale,
+                k_inv_scale,
+                v_inv_scale,
+                qkv_dtype: dtype_code(qkv.dtype)?,
+                q_out_dtype: dtype_code(q_out.dtype)?,
+                cache_dtype: dtype_code(k_cache.dtype)?,
+                q_norm_dtype: q_norm_w.map(|n| dtype_code(n.dtype)).transpose()?.unwrap_or(0),
+                k_norm_dtype: k_norm_w.map(|n| dtype_code(n.dtype)).transpose()?.unwrap_or(0),
+                pos_dtype: dtype_code(positions.dtype)?,
+            };
+            let total_heads = num_q_heads + 2 * num_kv_heads;
+            self.ctx.dispatch(
+                "fused_qkv_norm_rope_cache_kernel",
+                mtl_size(total_heads, t, 1),
+                mtl_size(32, 1, 1),
+                |enc| unsafe {
+                    let _ = set_tensor(enc, qkv, 0);
+                    let _ = set_tensor(enc, q_norm_w.unwrap_or(&dummy), 1);
+                    let _ = set_tensor(enc, k_norm_w.unwrap_or(&dummy), 2);
+                    let _ = set_tensor(enc, positions, 3);
+                    let _ = set_tensor(enc, slot_mapping, 4);
+                    let _ = set_tensor(enc, q_out, 5);
+                    let _ = set_tensor(enc, k_cache, 6);
+                    let _ = set_tensor(enc, v_cache, 7);
+                    set_bytes(enc, &rp, 8);
+                    set_bytes(enc, &p, 9);
                 },
             )
         }
@@ -2576,6 +2813,36 @@ mod backend_impl {
                     partition_size: total_q as u32,
                     max_num_partitions: 1,
                 };
+                if total_q >= 16
+                    && q.dtype != DType::F32
+                    && k_cache.dtype != DType::F32
+                    && matches!(head_dim, 64 | 128)
+                    && q_starts.len() == num_seqs + 1
+                    && num_seqs > 0
+                {
+                    let max_q_len = q_starts
+                        .windows(2)
+                        .map(|w| (w[1] - w[0]).max(0) as usize)
+                        .max()
+                        .unwrap_or(0);
+                    if max_q_len > 0 {
+                        return self.ctx.dispatch(
+                            "paged_attention_prefill_flash_mma",
+                            mtl_size(num_q_heads, max_q_len.div_ceil(16), num_seqs),
+                            mtl_size(32, 4, 1),
+                            |enc| unsafe {
+                                let _ = set_tensor(enc, q, 0);
+                                let _ = set_tensor(enc, k_cache, 1);
+                                let _ = set_tensor(enc, v_cache, 2);
+                                let _ = set_tensor(enc, block_tables, 3);
+                                let _ = set_tensor(enc, query_start_loc, 4);
+                                let _ = set_tensor(enc, seq_lens, 5);
+                                let _ = set_tensor(enc, out, 6);
+                                set_bytes(enc, &p, 7);
+                            },
+                        );
+                    }
+                }
                 return self.ctx.dispatch(
                     "paged_attention_prefill_flash",
                     mtl_size(num_q_heads, total_q.div_ceil(8), 1),
@@ -2642,6 +2909,270 @@ mod backend_impl {
                     let _ = set_tensor(enc, &tok_meta_t, 4);
                     let _ = set_tensor(enc, out, 5);
                     set_bytes(enc, &p, 6);
+                },
+            )
+        }
+
+        fn reshape_and_cache_tq3(
+            &self,
+            k: &Tensor,
+            v: &Tensor,
+            k_cache: &mut Tensor,
+            v_cache: &mut Tensor,
+            slot_mapping: &Tensor,
+            head_dim: usize,
+        ) -> Result<()> {
+            let num_tokens = k.shape.dim(0)?;
+            let num_kv_heads = k.shape.dim(1)?;
+            let block_size = k_cache.shape.dim(2)?;
+            if num_tokens == 0 || num_kv_heads == 0 {
+                return Ok(());
+            }
+            if !rinfer_core::tq3_supported_head_dim(head_dim) {
+                return Err(RinferError::InvalidArgument(format!(
+                    "TurboQuant3 requires power-of-2 head_dim in [16, 256], got {head_dim}"
+                )));
+            }
+            let p = Tq3CacheParams {
+                num_tokens: num_tokens as u32,
+                num_kv_heads: num_kv_heads as u32,
+                head_dim: head_dim as u32,
+                block_size: block_size as u32,
+                k_row_bytes: rinfer_core::tq3_k_row_bytes(head_dim) as u32,
+                v_row_bytes: rinfer_core::tq3_v_row_bytes(head_dim) as u32,
+                src_dtype: dtype_code(k.dtype)?,
+            };
+            self.ctx.dispatch(
+                "reshape_and_cache_tq3_kernel",
+                mtl_size(num_kv_heads, num_tokens, 1),
+                mtl_size(32, 1, 1),
+                |enc| unsafe {
+                    let _ = set_tensor(enc, k, 0);
+                    let _ = set_tensor(enc, v, 1);
+                    let _ = set_tensor(enc, k_cache, 2);
+                    let _ = set_tensor(enc, v_cache, 3);
+                    let _ = set_tensor(enc, slot_mapping, 4);
+                    set_bytes(enc, &p, 5);
+                },
+            )
+        }
+
+        fn paged_attention_tq3_decode(
+            &self,
+            q: &Tensor,
+            k_cache: &Tensor,
+            v_cache: &Tensor,
+            block_tables: &Tensor,
+            context_lens: &Tensor,
+            head_dim: usize,
+            scale: f32,
+            sliding_window: Option<usize>,
+            logit_softcap: Option<f32>,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let num_seqs = q.shape.dim(0)?;
+            let num_q_heads = q.shape.dim(1)?;
+            let num_kv_heads = k_cache.shape.dim(1)?;
+            let block_size = k_cache.shape.dim(2)?;
+            let max_num_blocks = block_tables.shape.dim(1)?;
+            if num_seqs == 0 {
+                return Ok(());
+            }
+            let p = Tq3AttnParams {
+                num_seqs: num_seqs as u32,
+                total_q: num_seqs as u32,
+                num_q_heads: num_q_heads as u32,
+                num_kv_heads: num_kv_heads as u32,
+                head_dim: head_dim as u32,
+                block_size: block_size as u32,
+                max_num_blocks: max_num_blocks as u32,
+                sliding_window: sliding_window.unwrap_or(0) as u32,
+                k_row_bytes: rinfer_core::tq3_k_row_bytes(head_dim) as u32,
+                v_row_bytes: rinfer_core::tq3_v_row_bytes(head_dim) as u32,
+                scale,
+                logit_softcap: logit_softcap.unwrap_or(0.0),
+                q_dtype: dtype_code(q.dtype)?,
+                out_dtype: dtype_code(out.dtype)?,
+            };
+            self.ctx.dispatch(
+                "paged_attention_tq3_decode_kernel",
+                mtl_size(num_q_heads, num_seqs, 1),
+                mtl_size(32, 1, 1),
+                |enc| unsafe {
+                    let _ = set_tensor(enc, q, 0);
+                    let _ = set_tensor(enc, k_cache, 1);
+                    let _ = set_tensor(enc, v_cache, 2);
+                    let _ = set_tensor(enc, block_tables, 3);
+                    let _ = set_tensor(enc, context_lens, 4);
+                    let _ = set_tensor(enc, out, 5);
+                    set_bytes(enc, &p, 6);
+                },
+            )
+        }
+
+        fn paged_attention_tq3_prefill(
+            &self,
+            q: &Tensor,
+            k_cache: &Tensor,
+            v_cache: &Tensor,
+            block_tables: &Tensor,
+            query_start_loc: &Tensor,
+            seq_lens: &Tensor,
+            head_dim: usize,
+            scale: f32,
+            sliding_window: Option<usize>,
+            logit_softcap: Option<f32>,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let total_q = q.shape.dim(0)?;
+            if total_q == 0 {
+                return Ok(());
+            }
+            let num_seqs = seq_lens.numel();
+            let num_q_heads = q.shape.dim(1)?;
+            let num_kv_heads = k_cache.shape.dim(1)?;
+            let block_size = k_cache.shape.dim(2)?;
+            let max_num_blocks = block_tables.shape.dim(1)?;
+            let p = Tq3AttnParams {
+                num_seqs: num_seqs as u32,
+                total_q: total_q as u32,
+                num_q_heads: num_q_heads as u32,
+                num_kv_heads: num_kv_heads as u32,
+                head_dim: head_dim as u32,
+                block_size: block_size as u32,
+                max_num_blocks: max_num_blocks as u32,
+                sliding_window: sliding_window.unwrap_or(0) as u32,
+                k_row_bytes: rinfer_core::tq3_k_row_bytes(head_dim) as u32,
+                v_row_bytes: rinfer_core::tq3_v_row_bytes(head_dim) as u32,
+                scale,
+                logit_softcap: logit_softcap.unwrap_or(0.0),
+                q_dtype: dtype_code(q.dtype)?,
+                out_dtype: dtype_code(out.dtype)?,
+            };
+            self.ctx.dispatch(
+                "paged_attention_tq3_prefill_kernel",
+                mtl_size(num_q_heads, total_q, 1),
+                mtl_size(32, 1, 1),
+                |enc| unsafe {
+                    let _ = set_tensor(enc, q, 0);
+                    let _ = set_tensor(enc, k_cache, 1);
+                    let _ = set_tensor(enc, v_cache, 2);
+                    let _ = set_tensor(enc, block_tables, 3);
+                    let _ = set_tensor(enc, query_start_loc, 4);
+                    let _ = set_tensor(enc, seq_lens, 5);
+                    let _ = set_tensor(enc, out, 6);
+                    set_bytes(enc, &p, 7);
+                },
+            )
+        }
+
+        fn paged_attention_cascade_prefix(
+            &self,
+            q: &Tensor,
+            k_cache: &Tensor,
+            v_cache: &Tensor,
+            shared_block_table: &Tensor,
+            prefix_len: usize,
+            scale: f32,
+            logit_softcap: Option<f32>,
+            kv_scale: Option<(f32, f32)>,
+            prefix_out: &mut Tensor,
+            prefix_lse: &mut Tensor,
+        ) -> Result<()> {
+            let num_seqs = q.shape.dim(0)?;
+            let num_q_heads = q.shape.dim(1)?;
+            let head_dim = q.shape.dim(2)?;
+            if num_seqs == 0 {
+                return Ok(());
+            }
+            let num_kv_heads = k_cache.shape.dim(1)?;
+            let block_size = k_cache.shape.dim(2)?;
+            let (ks, vs) = kv_scale.unwrap_or((1.0, 1.0));
+            let p = CascadePrefixParams {
+                num_seqs: num_seqs as u32,
+                num_q_heads: num_q_heads as u32,
+                num_kv_heads: num_kv_heads as u32,
+                head_dim: head_dim as u32,
+                block_size: block_size as u32,
+                prefix_len: prefix_len as u32,
+                scale,
+                logit_softcap: logit_softcap.unwrap_or(0.0),
+                k_scale: ks,
+                v_scale: vs,
+                q_dtype: dtype_code(q.dtype)?,
+                kv_dtype: dtype_code(k_cache.dtype)?,
+            };
+            self.ctx.dispatch(
+                "paged_attention_cascade_prefix_kernel",
+                mtl_size(num_q_heads, num_seqs.div_ceil(8), 1),
+                mtl_size(32, 8, 1),
+                |enc| unsafe {
+                    let _ = set_tensor(enc, q, 0);
+                    let _ = set_tensor(enc, k_cache, 1);
+                    let _ = set_tensor(enc, v_cache, 2);
+                    let _ = set_tensor(enc, shared_block_table, 3);
+                    let _ = set_tensor(enc, prefix_out, 4);
+                    let _ = set_tensor(enc, prefix_lse, 5);
+                    set_bytes(enc, &p, 6);
+                },
+            )
+        }
+
+        fn paged_attention_cascade_suffix_merge(
+            &self,
+            q: &Tensor,
+            k_cache: &Tensor,
+            v_cache: &Tensor,
+            block_tables: &Tensor,
+            context_lens: &Tensor,
+            prefix_len: usize,
+            prefix_out: &Tensor,
+            prefix_lse: &Tensor,
+            scale: f32,
+            logit_softcap: Option<f32>,
+            kv_scale: Option<(f32, f32)>,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let num_seqs = q.shape.dim(0)?;
+            let num_q_heads = q.shape.dim(1)?;
+            let head_dim = q.shape.dim(2)?;
+            if num_seqs == 0 {
+                return Ok(());
+            }
+            let num_kv_heads = k_cache.shape.dim(1)?;
+            let block_size = k_cache.shape.dim(2)?;
+            let max_num_blocks = block_tables.shape.dim(1)?;
+            let (ks, vs) = kv_scale.unwrap_or((1.0, 1.0));
+            let p = CascadeMergeParams {
+                num_seqs: num_seqs as u32,
+                num_q_heads: num_q_heads as u32,
+                num_kv_heads: num_kv_heads as u32,
+                head_dim: head_dim as u32,
+                block_size: block_size as u32,
+                max_num_blocks: max_num_blocks as u32,
+                prefix_len: prefix_len as u32,
+                scale,
+                logit_softcap: logit_softcap.unwrap_or(0.0),
+                k_scale: ks,
+                v_scale: vs,
+                q_dtype: dtype_code(q.dtype)?,
+                kv_dtype: dtype_code(k_cache.dtype)?,
+                out_dtype: dtype_code(out.dtype)?,
+            };
+            self.ctx.dispatch(
+                "paged_attention_cascade_suffix_merge_kernel",
+                mtl_size(num_q_heads, num_seqs, 1),
+                mtl_size(32, 1, 1),
+                |enc| unsafe {
+                    let _ = set_tensor(enc, q, 0);
+                    let _ = set_tensor(enc, k_cache, 1);
+                    let _ = set_tensor(enc, v_cache, 2);
+                    let _ = set_tensor(enc, block_tables, 3);
+                    let _ = set_tensor(enc, context_lens, 4);
+                    let _ = set_tensor(enc, prefix_out, 5);
+                    let _ = set_tensor(enc, prefix_lse, 6);
+                    let _ = set_tensor(enc, out, 7);
+                    set_bytes(enc, &p, 8);
                 },
             )
         }
@@ -3772,10 +4303,79 @@ mod backend_impl {
             if b == 0 || v == 0 {
                 return Ok(());
             }
+            let ldt = dtype_code(logits.dtype)?;
+            if v >= 8192 {
+                let raw_chunk = v.div_ceil(64).div_ceil(256) * 256;
+                let chunk_size = raw_chunk.max(4096);
+                let num_chunks = v.div_ceil(chunk_size);
+                let sp = SplitVSampleParams {
+                    batch_size: b as u32,
+                    vocab_size: v as u32,
+                    chunk_size: chunk_size as u32,
+                    num_chunks: num_chunks as u32,
+                    logits_dtype: ldt,
+                };
+                let stats_f = self.alloc(Shape::new(&[b * num_chunks * 3])?, DType::F32)?;
+                let stats_u = self.alloc(Shape::new(&[b * num_chunks * 2])?, DType::U32)?;
+                let row_meta = self.alloc(Shape::new(&[b * 2])?, DType::U32)?;
+                let cand_logits = self.alloc(Shape::new(&[b * 2048])?, DType::F32)?;
+                let cand_ids = self.alloc(Shape::new(&[b * 2048])?, DType::U32)?;
+
+                self.ctx.dispatch(
+                    "sample_splitv_stats_kernel",
+                    mtl_size(num_chunks, b, 1),
+                    mtl_size(256, 1, 1),
+                    |enc| unsafe {
+                        let _ = set_tensor(enc, logits, 0);
+                        let _ = set_tensor(enc, temperatures, 1);
+                        let _ = set_tensor(enc, &stats_f, 2);
+                        let _ = set_tensor(enc, &stats_u, 3);
+                        let _ = set_tensor(enc, &row_meta, 4);
+                        set_bytes(enc, &sp, 5);
+                    },
+                )?;
+                self.ctx.dispatch(
+                    "sample_splitv_compact_kernel",
+                    mtl_size(num_chunks, b, 1),
+                    mtl_size(256, 1, 1),
+                    |enc| unsafe {
+                        let _ = set_tensor(enc, logits, 0);
+                        let _ = set_tensor(enc, temperatures, 1);
+                        let _ = set_tensor(enc, min_ps, 2);
+                        let _ = set_tensor(enc, seeds, 3);
+                        let _ = set_tensor(enc, &stats_f, 4);
+                        let _ = set_tensor(enc, &stats_u, 5);
+                        let _ = set_tensor(enc, &row_meta, 6);
+                        let _ = set_tensor(enc, &cand_logits, 7);
+                        let _ = set_tensor(enc, &cand_ids, 8);
+                        let _ = set_tensor(enc, out_tokens, 9);
+                        set_bytes(enc, &sp, 10);
+                    },
+                )?;
+                return self.ctx.dispatch(
+                    "sample_splitv_finalize_kernel",
+                    mtl_size(b, 1, 1),
+                    mtl_size(256, 1, 1),
+                    |enc| unsafe {
+                        let _ = set_tensor(enc, temperatures, 0);
+                        let _ = set_tensor(enc, top_ks, 1);
+                        let _ = set_tensor(enc, top_ps, 2);
+                        let _ = set_tensor(enc, min_ps, 3);
+                        let _ = set_tensor(enc, seeds, 4);
+                        let _ = set_tensor(enc, &stats_f, 5);
+                        let _ = set_tensor(enc, &stats_u, 6);
+                        let _ = set_tensor(enc, &row_meta, 7);
+                        let _ = set_tensor(enc, &cand_logits, 8);
+                        let _ = set_tensor(enc, &cand_ids, 9);
+                        let _ = set_tensor(enc, out_tokens, 10);
+                        set_bytes(enc, &sp, 11);
+                    },
+                );
+            }
             let p = SampleLogitsParams {
                 batch_size: b as u32,
                 vocab_size: v as u32,
-                logits_dtype: dtype_code(logits.dtype)?,
+                logits_dtype: ldt,
             };
             self.ctx.dispatch(
                 "sample_logits_kernel",

@@ -210,6 +210,29 @@ pub trait ComputeBackend: Send + Sync {
         eps: f32,
     ) -> Result<()>;
 
+    /// Fused QKV split + optional per-head QK-RMSNorm + RoPE (1D; skipped if `rope.rotary_dim == 0`)
+    /// + optional Llama 4 position-dependent query temperature scaling (`attn_temp_tuning`)
+    /// + paged KV cache write (`reshape_and_cache`) in a single kernel launch.
+    #[allow(clippy::too_many_arguments)]
+    fn fused_qkv_norm_rope_cache(
+        &self,
+        qkv: &Tensor,
+        q_norm_w: Option<&Tensor>,
+        k_norm_w: Option<&Tensor>,
+        positions: &Tensor,
+        slot_mapping: &Tensor,
+        rope_cfg: &RopeConfig,
+        rms_eps: f32,
+        attn_temp_tuning: Option<(f32, f32)>,
+        kv_scale: Option<(f32, f32)>,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        q_out: &mut Tensor,
+        k_cache: &mut Tensor,
+        v_cache: &mut Tensor,
+    ) -> Result<()>;
+
     /// Fused SwiGLU activation: `gate_up [T, 2*I]` -> `out [T, I]` where `out = silu(gate) * up`.
     fn silu_mul(&self, gate_up: &Tensor, out: &mut Tensor) -> Result<()>;
 
@@ -285,6 +308,86 @@ pub trait ComputeBackend: Send + Sync {
         seq_lens: &Tensor,
         scale: f32,
         sliding_window: Option<usize>,
+        logit_softcap: Option<f32>,
+        kv_scale: Option<(f32, f32)>,
+        out: &mut Tensor,
+    ) -> Result<()>;
+
+    /// TurboQuant3 quantization & write into packed U8 KV caches (`[num_blocks, H_kv, B, row_bytes]`).
+    fn reshape_and_cache_tq3(
+        &self,
+        k: &Tensor,
+        v: &Tensor,
+        k_cache: &mut Tensor,
+        v_cache: &mut Tensor,
+        slot_mapping: &Tensor,
+        head_dim: usize,
+    ) -> Result<()>;
+
+    /// TurboQuant3 paged attention decode for queries `q [num_seqs, num_q_heads, head_dim]`.
+    #[allow(clippy::too_many_arguments)]
+    fn paged_attention_tq3_decode(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        block_tables: &Tensor,
+        context_lens: &Tensor,
+        head_dim: usize,
+        scale: f32,
+        sliding_window: Option<usize>,
+        logit_softcap: Option<f32>,
+        out: &mut Tensor,
+    ) -> Result<()>;
+
+    /// TurboQuant3 causal paged prefill attention for packed queries `q [T, num_q_heads, head_dim]`.
+    #[allow(clippy::too_many_arguments)]
+    fn paged_attention_tq3_prefill(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        block_tables: &Tensor,
+        query_start_loc: &Tensor,
+        seq_lens: &Tensor,
+        head_dim: usize,
+        scale: f32,
+        sliding_window: Option<usize>,
+        logit_softcap: Option<f32>,
+        out: &mut Tensor,
+    ) -> Result<()>;
+
+    /// FlashInfer Cascade Attention Stage 1: evaluates shared prefix KV `[0..prefix_len)` once across
+    /// active decode queries `q [B, H_q, D]` -> `prefix_out [B, H_q, D]` (F32) and `prefix_lse [B, H_q]` (F32).
+    #[allow(clippy::too_many_arguments)]
+    fn paged_attention_cascade_prefix(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        shared_block_table: &Tensor,
+        prefix_len: usize,
+        scale: f32,
+        logit_softcap: Option<f32>,
+        kv_scale: Option<(f32, f32)>,
+        prefix_out: &mut Tensor,
+        prefix_lse: &mut Tensor,
+    ) -> Result<()>;
+
+    /// FlashInfer Cascade Attention Stage 2: evaluates suffix `[prefix_len..ctx_len[s])` and merges
+    /// with Stage 1 `(prefix_out, prefix_lse)` using log-sum-exp rescaling -> `out [B, H_q, D]`.
+    #[allow(clippy::too_many_arguments)]
+    fn paged_attention_cascade_suffix_merge(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        block_tables: &Tensor,
+        context_lens: &Tensor,
+        prefix_len: usize,
+        prefix_out: &Tensor,
+        prefix_lse: &Tensor,
+        scale: f32,
         logit_softcap: Option<f32>,
         kv_scale: Option<(f32, f32)>,
         out: &mut Tensor,

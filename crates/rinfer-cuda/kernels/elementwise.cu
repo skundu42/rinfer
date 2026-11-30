@@ -223,6 +223,134 @@ extern "C" __global__ void qk_norm_rope_kernel(
     }
 }
 
+extern "C" __global__ void fused_qkv_norm_rope_cache_kernel(
+    const uint8_t* Qkv,
+    const uint8_t* q_norm_w,
+    const uint8_t* k_norm_w,
+    const uint8_t* positions,
+    const int* slot_mapping,
+    uint8_t* Q_out,
+    uint8_t* k_cache,
+    uint8_t* v_cache,
+    uint32_t num_tokens,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t head_dim,
+    uint32_t rotary_dim,
+    uint32_t block_size,
+    float theta,
+    float eps,
+    uint32_t style,
+    uint32_t has_q_norm,
+    uint32_t has_k_norm,
+    float temp_scale,
+    float floor_scale,
+    float k_inv_scale,
+    float v_inv_scale,
+    int qkv_dtype,
+    int q_out_dtype,
+    int cache_dtype,
+    int q_norm_dtype,
+    int k_norm_dtype,
+    int pos_dtype,
+    uint32_t scaling_kind,
+    float factor,
+    float low_freq_factor,
+    float high_freq_factor,
+    float orig_max_pos,
+    float beta_fast,
+    float beta_slow,
+    float attn_factor
+) {
+    uint32_t h = blockIdx.x;
+    uint32_t tok = blockIdx.y;
+    uint32_t lane = threadIdx.x;
+    uint32_t total_heads = num_q_heads + 2u * num_kv_heads;
+    if (h >= total_heads || tok >= num_tokens) return;
+
+    uint32_t qkv_stride = total_heads * head_dim;
+    uint32_t src_base = tok * qkv_stride + h * head_dim;
+
+    if (h >= num_q_heads + num_kv_heads) {
+        int slot = slot_mapping[tok];
+        if (slot < 0) return;
+        uint32_t kvh = h - num_q_heads - num_kv_heads;
+        uint32_t blk = (uint32_t)slot / block_size;
+        uint32_t off = (uint32_t)slot % block_size;
+        uint32_t dst_base = ((blk * num_kv_heads + kvh) * block_size + off) * head_dim;
+        for (uint32_t d = lane; d < head_dim; d += 32u) {
+            float vv = load_elem(Qkv, src_base + d, qkv_dtype) * v_inv_scale;
+            store_elem(v_cache, dst_base + d, cache_dtype, vv);
+        }
+        return;
+    }
+
+    bool is_q = (h < num_q_heads);
+    int slot = is_q ? 0 : slot_mapping[tok];
+    if (!is_q && slot < 0) return;
+
+    float pos = (float)read_pos(positions, tok, pos_dtype);
+    __shared__ float vals[512];
+    float ss = 0.0f;
+    for (uint32_t d = lane; d < head_dim; d += 32u) {
+        float v = load_elem(Qkv, src_base + d, qkv_dtype);
+        vals[d] = v;
+        ss += v * v;
+    }
+    uint32_t has_norm = is_q ? has_q_norm : has_k_norm;
+    if (has_norm != 0u) {
+        const uint8_t* nw = is_q ? q_norm_w : k_norm_w;
+        int ndt = is_q ? q_norm_dtype : k_norm_dtype;
+        ss = warp_broadcast(warp_reduce_sum(ss), 0);
+        float inv = rsqrtf(ss / (float)head_dim + eps);
+        for (uint32_t d = lane; d < head_dim; d += 32u) {
+            vals[d] = vals[d] * inv * load_elem(nw, d, ndt);
+        }
+    }
+    __syncwarp();
+
+    uint32_t half_rot = rotary_dim >> 1;
+    for (uint32_t pr = lane; pr < half_rot; pr += 32u) {
+        float inv_f = 1.0f;
+        float mscale = 1.0f;
+        compute_inv_freq(
+            pr, rotary_dim, theta, scaling_kind, factor, low_freq_factor,
+            high_freq_factor, orig_max_pos, beta_fast, beta_slow, attn_factor,
+            inv_f, mscale
+        );
+        float angle = pos * inv_f;
+        float s = sinf(angle);
+        float c = cosf(angle);
+        uint32_t i0 = (style == 0u) ? pr : (2u * pr);
+        uint32_t i1 = (style == 0u) ? (pr + half_rot) : (2u * pr + 1u);
+        float x0 = vals[i0];
+        float x1 = vals[i1];
+        vals[i0] = (x0 * c - x1 * s) * mscale;
+        vals[i1] = (x0 * s + x1 * c) * mscale;
+    }
+    __syncwarp();
+
+    if (is_q) {
+        float mult = 1.0f;
+        if (temp_scale > 0.0f) {
+            float inner = fmaxf(1.0f, floorf((pos + 1.0f) / floor_scale));
+            mult = 1.0f + temp_scale * fmaxf(0.0f, logf(inner));
+        }
+        uint32_t dst_base = (tok * num_q_heads + h) * head_dim;
+        for (uint32_t d = lane; d < head_dim; d += 32u) {
+            store_elem(Q_out, dst_base + d, q_out_dtype, vals[d] * mult);
+        }
+    } else {
+        uint32_t kvh = h - num_q_heads;
+        uint32_t blk = (uint32_t)slot / block_size;
+        uint32_t off = (uint32_t)slot % block_size;
+        uint32_t dst_base = ((blk * num_kv_heads + kvh) * block_size + off) * head_dim;
+        for (uint32_t d = lane; d < head_dim; d += 32u) {
+            store_elem(k_cache, dst_base + d, cache_dtype, vals[d] * k_inv_scale);
+        }
+    }
+}
+
 extern "C" __global__ void mrope_kernel(
     uint8_t* X,
     const uint8_t* norm_w,
@@ -1644,4 +1772,577 @@ extern "C" __global__ void sample_logits_kernel(
         running += chunk_tot;
     }
     if (tid == 0u) OutTokens[b] = sh_picked;
+}
+
+// ============================================================================
+// FlashInfer-Style Split-V + Candidate-Sort / Gumbel-Max Sampling (V >= 8192)
+// ============================================================================
+#define CUDA_SPLITV_MAX_CAND 2048u
+
+__device__ __forceinline__ float splitmix64_open01_cuda(uint64_t x) {
+    float u = splitmix64_f32_cuda(x);
+    return fminf(fmaxf(u, 1e-7f), 1.0f - 1e-7f);
+}
+
+extern "C" __global__ void sample_splitv_stats_kernel(
+    const uint8_t* Logits,
+    const float* Temps,
+    float* StatsF,
+    uint32_t* StatsU,
+    uint32_t* RowMeta,
+    uint32_t batch_size,
+    uint32_t vocab_size,
+    uint32_t chunk_size,
+    uint32_t num_chunks,
+    int logits_dt
+) {
+    uint32_t c = blockIdx.x;
+    uint32_t b = blockIdx.y;
+    uint32_t tid = threadIdx.x;
+    if (b >= batch_size || c >= num_chunks) return;
+
+    if (c == 0u && tid == 0u) {
+        RowMeta[b * 2u] = 0u;
+        RowMeta[b * 2u + 1u] = 0u;
+    }
+
+    uint32_t row_off = b * vocab_size;
+    uint32_t c_start = c * chunk_size;
+    uint32_t c_end = min(c_start + chunk_size, vocab_size);
+    float temp = Temps[b];
+    float inv_temp = (temp > 0.0f) ? (1.0f / fmaxf(temp, 1e-5f)) : 1.0f;
+    float neg_inf = __uint_as_float(0xFF800000u);
+
+    float lm = neg_inf;
+    uint32_t li = 0u;
+    float ls = 0.0f;
+    for (uint32_t v = c_start + tid; v < c_end; v += 256u) {
+        float x = load_elem(Logits, row_off + v, logits_dt) * inv_temp;
+        if (cuda_isfinite_f32(x)) {
+            if (x > lm) {
+                ls = cuda_isfinite_f32(lm) ? (ls * expf(lm - x) + 1.0f) : 1.0f;
+                lm = x;
+                li = v;
+            } else {
+                if (x == lm && v < li) li = v;
+                ls += expf(x - lm);
+            }
+        }
+    }
+
+    __shared__ float wm[8];
+    __shared__ uint32_t wi[8];
+    __shared__ float ws[8];
+
+    float m_cur = lm;
+    uint32_t i_cur = li;
+    for (int off = 16; off > 0; off >>= 1) {
+        float om = __shfl_down_sync(0xFFFFFFFFu, m_cur, off);
+        uint32_t oi = __shfl_down_sync(0xFFFFFFFFu, i_cur, off);
+        if (om > m_cur || (om == m_cur && oi < i_cur)) {
+            m_cur = om;
+            i_cur = oi;
+        }
+    }
+    float sg_max = __shfl_sync(0xFFFFFFFFu, m_cur, 0);
+    float sg_sum = warp_reduce_sum(cuda_isfinite_f32(lm) ? ls * expf(lm - sg_max) : 0.0f);
+    if ((tid & 31u) == 0u) {
+        uint32_t sg = tid >> 5;
+        wm[sg] = sg_max;
+        wi[sg] = i_cur;
+        ws[sg] = sg_sum;
+    }
+    __syncthreads();
+
+    if (tid < 32u) {
+        float mv = (tid < 8u) ? wm[tid] : neg_inf;
+        uint32_t mi = (tid < 8u) ? wi[tid] : 0u;
+        float sv = (tid < 8u) ? ws[tid] : 0.0f;
+        float mm = mv;
+        uint32_t mii = mi;
+        for (int off = 4; off > 0; off >>= 1) {
+            float om = __shfl_down_sync(0xFFFFFFFFu, mm, off);
+            uint32_t oi = __shfl_down_sync(0xFFFFFFFFu, mii, off);
+            if (om > mm || (om == mm && oi < mii)) {
+                mm = om;
+                mii = oi;
+            }
+        }
+        float gm = __shfl_sync(0xFFFFFFFFu, mm, 0);
+        uint32_t gi = __shfl_sync(0xFFFFFFFFu, mii, 0);
+        float gs = warp_reduce_sum(cuda_isfinite_f32(mv) ? sv * expf(mv - gm) : 0.0f);
+        if (tid == 0u) {
+            uint32_t slot = b * num_chunks + c;
+            StatsF[slot * 3u] = gm;
+            StatsF[slot * 3u + 1u] = gs;
+            StatsF[slot * 3u + 2u] = neg_inf;
+            StatsU[slot * 2u] = gi;
+            StatsU[slot * 2u + 1u] = gi;
+        }
+    }
+}
+
+extern "C" __global__ void sample_splitv_compact_kernel(
+    const uint8_t* Logits,
+    const float* Temps,
+    const float* MinPs,
+    const uint64_t* Seeds,
+    float* StatsF,
+    uint32_t* StatsU,
+    uint32_t* RowMeta,
+    float* CandLogits,
+    uint32_t* CandIds,
+    uint32_t* OutTokens,
+    uint32_t batch_size,
+    uint32_t vocab_size,
+    uint32_t chunk_size,
+    uint32_t num_chunks,
+    int logits_dt
+) {
+    uint32_t c = blockIdx.x;
+    uint32_t b = blockIdx.y;
+    uint32_t tid = threadIdx.x;
+    if (b >= batch_size || c >= num_chunks) return;
+
+    float neg_inf = __uint_as_float(0xFF800000u);
+    __shared__ float tg_row_max;
+    __shared__ uint32_t tg_row_idx;
+    __shared__ float tg_row_sum;
+    __shared__ float warp_f[8];
+    __shared__ float warp_g[8];
+    __shared__ uint32_t warp_u[8];
+
+    float cm = neg_inf;
+    uint32_t ci = 0u;
+    float cs = 0.0f;
+    if (tid < num_chunks) {
+        uint32_t slot = b * num_chunks + tid;
+        cm = StatsF[slot * 3u];
+        cs = StatsF[slot * 3u + 1u];
+        ci = StatsU[slot * 2u];
+    }
+    float wm = cm;
+    uint32_t wi = ci;
+    for (int off = 16; off > 0; off >>= 1) {
+        float om = __shfl_down_sync(0xFFFFFFFFu, wm, off);
+        uint32_t oi = __shfl_down_sync(0xFFFFFFFFu, wi, off);
+        if (om > wm || (om == wm && oi < wi)) {
+            wm = om;
+            wi = oi;
+        }
+    }
+    float sm_sg = __shfl_sync(0xFFFFFFFFu, wm, 0);
+    float ss_sg = warp_reduce_sum(cuda_isfinite_f32(cm) ? cs * expf(cm - sm_sg) : 0.0f);
+    if ((tid & 31u) == 0u && tid < 64u) {
+        uint32_t sg = tid >> 5;
+        warp_f[sg] = sm_sg;
+        warp_u[sg] = wi;
+        warp_f[sg + 4u] = ss_sg;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        float m0 = warp_f[0]; uint32_t i0 = warp_u[0]; float s0 = warp_f[4];
+        if (num_chunks > 32u) {
+            float m1 = warp_f[1]; uint32_t i1 = warp_u[1]; float s1 = warp_f[5];
+            if (m1 > m0 || (m1 == m0 && i1 < i0)) {
+                tg_row_max = m1; tg_row_idx = i1;
+                tg_row_sum = s1 + (cuda_isfinite_f32(m0) ? s0 * expf(m0 - m1) : 0.0f);
+            } else {
+                tg_row_max = m0; tg_row_idx = i0;
+                tg_row_sum = s0 + (cuda_isfinite_f32(m1) ? s1 * expf(m1 - m0) : 0.0f);
+            }
+        } else {
+            tg_row_max = m0; tg_row_idx = i0; tg_row_sum = s0;
+        }
+    }
+    __syncthreads();
+
+    float row_max = tg_row_max;
+    uint32_t row_idx = tg_row_idx;
+    float row_sum = tg_row_sum;
+    float temp = Temps[b];
+    if (temp <= 0.0f || !cuda_isfinite_f32(row_max) || row_sum <= 0.0f) {
+        if (c == 0u && tid == 0u) OutTokens[b] = row_idx;
+        return;
+    }
+
+    float inv_temp = 1.0f / fmaxf(temp, 1e-5f);
+    float p_max = 1.0f / row_sum;
+    float min_p = MinPs[b];
+    float min_p_thresh = (min_p > 0.0f) ? (min_p * p_max) : 0.0f;
+    float compact_p = fmaxf(min_p_thresh, 1e-4f);
+    float log_compact = row_max + logf(fmaxf(compact_p * row_sum, 1e-30f));
+    float log_minp = (min_p_thresh > 0.0f) ? (row_max + logf(fmaxf(min_p_thresh * row_sum, 1e-30f))) : -1e30f;
+
+    uint64_t seed = Seeds[b];
+    uint32_t row_off = b * vocab_size;
+    uint32_t c_start = c * chunk_size;
+    uint32_t c_end = min(c_start + chunk_size, vocab_size);
+    uint32_t cand_base = b * CUDA_SPLITV_MAX_CAND;
+
+    float local_kept = 0.0f;
+    float best_g = neg_inf;
+    uint32_t best_gi = row_idx;
+
+    for (uint32_t v = c_start + tid; v < c_end; v += 256u) {
+        float l = load_elem(Logits, row_off + v, logits_dt) * inv_temp;
+        if (cuda_isfinite_f32(l)) {
+            if (l >= log_compact) {
+                local_kept += expf(l - row_max) * p_max;
+                uint32_t dst = atomicAdd(&RowMeta[b * 2u], 1u);
+                if (dst < CUDA_SPLITV_MAX_CAND) {
+                    CandLogits[cand_base + dst] = l;
+                    CandIds[cand_base + dst] = v;
+                }
+            }
+            if (l >= log_minp) {
+                float u = splitmix64_open01_cuda(seed ^ ((uint64_t)v * 0x9E3779B97F4A7C15ULL));
+                float g = l - logf(-logf(u));
+                if (g > best_g || (g == best_g && v < best_gi)) {
+                    best_g = g;
+                    best_gi = v;
+                }
+            }
+        }
+    }
+
+    float sg_kept = warp_reduce_sum(local_kept);
+    float mg = best_g;
+    uint32_t mgi = best_gi;
+    for (int off = 16; off > 0; off >>= 1) {
+        float og = __shfl_down_sync(0xFFFFFFFFu, mg, off);
+        uint32_t ogi = __shfl_down_sync(0xFFFFFFFFu, mgi, off);
+        if (og > mg || (og == mg && ogi < mgi)) {
+            mg = og;
+            mgi = ogi;
+        }
+    }
+    if ((tid & 31u) == 0u) {
+        uint32_t sg = tid >> 5;
+        warp_f[sg] = sg_kept;
+        warp_g[sg] = mg;
+        warp_u[sg] = mgi;
+    }
+    __syncthreads();
+    if (tid < 32u) {
+        float kv = (tid < 8u) ? warp_f[tid] : 0.0f;
+        float tot_kept = warp_reduce_sum(kv);
+        float gv = (tid < 8u) ? warp_g[tid] : neg_inf;
+        uint32_t gi = (tid < 8u) ? warp_u[tid] : row_idx;
+        for (int off = 4; off > 0; off >>= 1) {
+            float og = __shfl_down_sync(0xFFFFFFFFu, gv, off);
+            uint32_t ogi = __shfl_down_sync(0xFFFFFFFFu, gi, off);
+            if (og > gv || (og == gv && ogi < gi)) {
+                gv = og;
+                gi = ogi;
+            }
+        }
+        if (tid == 0u) {
+            uint32_t slot = b * num_chunks + c;
+            StatsF[slot * 3u + 2u] = gv;
+            StatsU[slot * 2u + 1u] = gi;
+            if (tot_kept > 0.0f) {
+                atomicAdd(reinterpret_cast<float*>(&RowMeta[b * 2u + 1u]), tot_kept);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void sample_splitv_finalize_kernel(
+    const float* Temps,
+    const uint32_t* TopKs,
+    const float* TopPs,
+    const float* MinPs,
+    const uint64_t* Seeds,
+    const float* StatsF,
+    const uint32_t* StatsU,
+    const uint32_t* RowMeta,
+    const float* CandLogits,
+    const uint32_t* CandIds,
+    uint32_t* OutTokens,
+    uint32_t batch_size,
+    uint32_t vocab_size,
+    uint32_t num_chunks
+) {
+    uint32_t b = blockIdx.x;
+    uint32_t tid = threadIdx.x;
+    if (b >= batch_size) return;
+
+    float neg_inf = __uint_as_float(0xFF800000u);
+    __shared__ float cand_l[CUDA_SPLITV_MAX_CAND];
+    __shared__ uint32_t cand_i[CUDA_SPLITV_MAX_CAND];
+    __shared__ float wf[8];
+    __shared__ uint32_t wu[8];
+    __shared__ float scan_sum[8];
+    __shared__ float scan_excl[8];
+    __shared__ float tg_rmax;
+    __shared__ float tg_rsum;
+    __shared__ uint32_t tg_ridx;
+    __shared__ uint32_t tg_cut;
+
+    float cm = neg_inf;
+    uint32_t ci = 0u;
+    float cs = 0.0f;
+    float cg = neg_inf;
+    uint32_t cgi = 0u;
+    if (tid < num_chunks) {
+        uint32_t slot = b * num_chunks + tid;
+        cm = StatsF[slot * 3u];
+        cs = StatsF[slot * 3u + 1u];
+        cg = StatsF[slot * 3u + 2u];
+        ci = StatsU[slot * 2u];
+        cgi = StatsU[slot * 2u + 1u];
+    }
+    float wm = cm;
+    uint32_t wi = ci;
+    float wg = cg;
+    uint32_t wgi = cgi;
+    for (int off = 16; off > 0; off >>= 1) {
+        float om = __shfl_down_sync(0xFFFFFFFFu, wm, off);
+        uint32_t oi = __shfl_down_sync(0xFFFFFFFFu, wi, off);
+        if (om > wm || (om == wm && oi < wi)) {
+            wm = om; wi = oi;
+        }
+        float og = __shfl_down_sync(0xFFFFFFFFu, wg, off);
+        uint32_t ogi = __shfl_down_sync(0xFFFFFFFFu, wgi, off);
+        if (og > wg || (og == wg && ogi < wgi)) {
+            wg = og; wgi = ogi;
+        }
+    }
+    float sm_sg = __shfl_sync(0xFFFFFFFFu, wm, 0);
+    float ss_sg = warp_reduce_sum(cuda_isfinite_f32(cm) ? cs * expf(cm - sm_sg) : 0.0f);
+    if ((tid & 31u) == 0u && tid < 64u) {
+        uint32_t sg = tid >> 5;
+        wf[sg] = sm_sg;
+        wu[sg] = wi;
+        wf[sg + 2u] = ss_sg;
+        wf[sg + 4u] = wg;
+        wu[sg + 4u] = wgi;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        float m0 = wf[0]; uint32_t i0 = wu[0]; float s0 = wf[2];
+        if (num_chunks > 32u) {
+            float m1 = wf[1]; uint32_t i1 = wu[1]; float s1 = wf[3];
+            if (m1 > m0 || (m1 == m0 && i1 < i0)) {
+                tg_rmax = m1; tg_ridx = i1;
+                tg_rsum = s1 + (cuda_isfinite_f32(m0) ? s0 * expf(m0 - m1) : 0.0f);
+            } else {
+                tg_rmax = m0; tg_ridx = i0;
+                tg_rsum = s0 + (cuda_isfinite_f32(m1) ? s1 * expf(m1 - m0) : 0.0f);
+            }
+        } else {
+            tg_rmax = m0; tg_ridx = i0; tg_rsum = s0;
+        }
+    }
+    __syncthreads();
+
+    float row_max = tg_rmax;
+    uint32_t row_idx = tg_ridx;
+    float row_sum = tg_rsum;
+    float temp = Temps[b];
+    if (temp <= 0.0f || !cuda_isfinite_f32(row_max) || row_sum <= 0.0f) {
+        return;
+    }
+
+    uint32_t top_k = TopKs[b];
+    float top_p = TopPs[b];
+    float min_p = MinPs[b];
+    uint32_t cnt = RowMeta[b * 2u];
+    float kept_prob = __uint_as_float(RowMeta[b * 2u + 1u]);
+
+    bool cand_complete = (cnt > 0u && cnt <= CUDA_SPLITV_MAX_CAND)
+        && (top_p <= 0.0f || top_p >= 1.0f || kept_prob >= top_p)
+        && (top_k == 0u || top_k >= vocab_size || cnt >= top_k);
+
+    if (!cand_complete) {
+        if (tid == 0u) {
+            float gbest = wf[4];
+            uint32_t gidx = wu[4];
+            if (num_chunks > 32u && (wf[5] > gbest || (wf[5] == gbest && wu[5] < gidx))) {
+                gbest = wf[5];
+                gidx = wu[5];
+            }
+            OutTokens[b] = cuda_isfinite_f32(gbest) ? gidx : row_idx;
+        }
+        return;
+    }
+
+    uint32_t n_pad = 256u;
+    while (n_pad < cnt) n_pad <<= 1u;
+    uint32_t cand_base = b * CUDA_SPLITV_MAX_CAND;
+    for (uint32_t i = tid; i < n_pad; i += 256u) {
+        if (i < cnt) {
+            cand_l[i] = CandLogits[cand_base + i];
+            cand_i[i] = CandIds[cand_base + i];
+        } else {
+            cand_l[i] = neg_inf;
+            cand_i[i] = 0xFFFFFFFFu;
+        }
+    }
+    __syncthreads();
+
+    for (uint32_t k = 2u; k <= n_pad; k <<= 1u) {
+        for (uint32_t j = k >> 1u; j > 0u; j >>= 1u) {
+            for (uint32_t i = tid; i < n_pad; i += 256u) {
+                uint32_t ixj = i ^ j;
+                if (ixj > i) {
+                    float la = cand_l[i];
+                    uint32_t ia = cand_i[i];
+                    float lb = cand_l[ixj];
+                    uint32_t ib = cand_i[ixj];
+                    bool gt = (la > lb) || (la == lb && ia < ib);
+                    bool dir_desc = ((i & k) == 0u);
+                    if (dir_desc ? !gt : gt) {
+                        cand_l[i] = lb; cand_i[i] = ib;
+                        cand_l[ixj] = la; cand_i[ixj] = ia;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    uint32_t keep = (top_k > 0u && top_k < cnt) ? top_k : cnt;
+    float m0 = cand_l[0];
+    float ksum = 0.0f;
+    for (uint32_t i = tid; i < keep; i += 256u) {
+        float w = expf(cand_l[i] - m0);
+        cand_l[i] = w;
+        ksum += w;
+    }
+    ksum = warp_reduce_sum(ksum);
+    if ((tid & 31u) == 0u) scan_sum[tid >> 5] = ksum;
+    __syncthreads();
+    if (tid == 0u) {
+        float s = 0.0f;
+        for (uint32_t w = 0u; w < 8u; w++) s += scan_sum[w];
+        float denom = (top_k > 0u && top_k < vocab_size) ? s : row_sum;
+        tg_rsum = fmaxf(denom, 1e-12f);
+        tg_cut = keep;
+    }
+    __syncthreads();
+
+    float denom = tg_rsum;
+    float p_thresh = (min_p > 0.0f) ? (min_p / denom) : 0.0f;
+    if (min_p > 0.0f || (top_p > 0.0f && top_p < 1.0f)) {
+        if (tid == 0u) tg_cut = keep;
+        __syncthreads();
+        if (min_p > 0.0f) {
+            uint32_t first_drop = keep;
+            for (uint32_t i = tid; i < keep; i += 256u) {
+                float pi = cand_l[i] / denom;
+                if (pi < p_thresh) {
+                    uint32_t clamped = max(i, 1u);
+                    if (clamped < first_drop) first_drop = clamped;
+                    break;
+                }
+            }
+            for (int off = 16; off > 0; off >>= 1) {
+                uint32_t od = __shfl_down_sync(0xFFFFFFFFu, first_drop, off);
+                if (od < first_drop) first_drop = od;
+            }
+            if ((tid & 31u) == 0u) wu[tid >> 5] = first_drop;
+            __syncthreads();
+            if (tid == 0u) {
+                uint32_t mn = keep;
+                for (uint32_t w = 0u; w < 8u; w++) {
+                    if (wu[w] < mn) mn = wu[w];
+                }
+                tg_cut = mn;
+            }
+            __syncthreads();
+            keep = tg_cut;
+        }
+        if (top_p > 0.0f && top_p < 1.0f) {
+            float running_p = 0.0f;
+            uint32_t cut_p = keep;
+            for (uint32_t base = 0u; base < keep; base += 256u) {
+                uint32_t i = base + tid;
+                float pi = (i < keep) ? (cand_l[i] / denom) : 0.0f;
+                float ws = warp_incl_sum_f32(pi, tid & 31u);
+                if ((tid & 31u) == 31u) scan_sum[tid >> 5] = ws;
+                __syncthreads();
+                if (tid < 32u) {
+                    float w = (tid < 8u) ? scan_sum[tid] : 0.0f;
+                    float wi = warp_incl_sum_f32(w, tid);
+                    if (tid < 8u) scan_excl[tid] = wi - w;
+                }
+                __syncthreads();
+                float inc = running_p + ws + scan_excl[tid >> 5];
+                uint32_t hit = (i < keep && inc >= top_p) ? (i + 1u) : keep;
+                for (int off = 16; off > 0; off >>= 1) {
+                    uint32_t oh = __shfl_down_sync(0xFFFFFFFFu, hit, off);
+                    if (oh < hit) hit = oh;
+                }
+                if ((tid & 31u) == 0u) wu[tid >> 5] = hit;
+                __syncthreads();
+                if (tid == 0u) {
+                    uint32_t mn = keep;
+                    for (uint32_t w = 0u; w < 8u; w++) {
+                        if (wu[w] < mn) mn = wu[w];
+                    }
+                    tg_cut = mn;
+                }
+                __syncthreads();
+                cut_p = tg_cut;
+                running_p += scan_excl[7] + scan_sum[7];
+                if (cut_p < keep || running_p >= top_p) break;
+            }
+            keep = max(cut_p, 1u);
+        }
+    }
+
+    float kept_sum_w = 0.0f;
+    for (uint32_t i = tid; i < keep; i += 256u) kept_sum_w += cand_l[i];
+    kept_sum_w = warp_reduce_sum(kept_sum_w);
+    if ((tid & 31u) == 0u) scan_sum[tid >> 5] = kept_sum_w;
+    __syncthreads();
+    if (tid == 0u) {
+        float s = 0.0f;
+        for (uint32_t w = 0u; w < 8u; w++) s += scan_sum[w];
+        tg_rsum = fmaxf(s, 1e-12f);
+        wu[0] = cand_i[0];
+    }
+    __syncthreads();
+
+    float target = splitmix64_f32_cuda(Seeds[b]) * tg_rsum;
+    float running = 0.0f;
+    uint32_t picked = wu[0];
+    for (uint32_t base = 0u; base < keep; base += 256u) {
+        uint32_t i = base + tid;
+        float wv = (i < keep) ? cand_l[i] : 0.0f;
+        float ws = warp_incl_sum_f32(wv, tid & 31u);
+        if ((tid & 31u) == 31u) scan_sum[tid >> 5] = ws;
+        __syncthreads();
+        if (tid < 32u) {
+            float w = (tid < 8u) ? scan_sum[tid] : 0.0f;
+            float wi = warp_incl_sum_f32(w, tid);
+            if (tid < 8u) scan_excl[tid] = wi - w;
+        }
+        __syncthreads();
+        float ctot = scan_excl[7] + scan_sum[7];
+        if (running + ctot >= target) {
+            float inc = running + ws + scan_excl[tid >> 5];
+            float prev = inc - wv;
+            uint32_t crossed = (wv > 0.0f && prev <= target && inc >= target) ? i : 0xFFFFFFFFu;
+            for (int off = 16; off > 0; off >>= 1) {
+                uint32_t oc = __shfl_down_sync(0xFFFFFFFFu, crossed, off);
+                if (oc < crossed) crossed = oc;
+            }
+            if ((tid & 31u) == 0u) wu[tid >> 5] = crossed;
+            __syncthreads();
+            if (tid == 0u) {
+                uint32_t mn = 0xFFFFFFFFu;
+                for (uint32_t w = 0u; w < 8u; w++) {
+                    if (wu[w] < mn) mn = wu[w];
+                }
+                OutTokens[b] = (mn != 0xFFFFFFFFu) ? cand_i[mn] : cand_i[0];
+            }
+            return;
+        }
+        __syncthreads();
+        running += ctot;
+    }
+    if (tid == 0u) OutTokens[b] = picked;
 }

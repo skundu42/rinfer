@@ -17,6 +17,40 @@ pub enum DType {
     I64,
 }
 
+/// Paged KV cache storage mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum KvCacheMode {
+    #[default]
+    Standard,
+    /// TurboQuant / PolarQuant ~3-bit KV cache (WHT rotation + 2-bit Lloyd-Max + 1-bit QJL K, 3-bit Lloyd-Max V).
+    TurboQuant3,
+}
+
+/// Fixed TurboQuant3 deterministic Hadamard-Rademacher seeds.
+pub const TQ3_SEED_K: u32 = 0xA5A5_5A5A;
+pub const TQ3_SEED_QJL: u32 = 0x3C6E_F372;
+pub const TQ3_SEED_V: u32 = 0x517C_C1B7;
+
+/// Packed byte width per head per token in TurboQuant3 K cache:
+/// `D/4` (2-bit MSE indices) + `D/8` (1-bit QJL signs) + 8 bytes (`f32 norm_k`, `f32 res_norm`).
+#[inline]
+pub const fn tq3_k_row_bytes(head_dim: usize) -> usize {
+    (head_dim / 4) + (head_dim / 8) + 8
+}
+
+/// Packed byte width per head per token in TurboQuant3 V cache:
+/// `3*D/8` (3-bit packed indices) + 4 bytes (`f32 norm_v`).
+#[inline]
+pub const fn tq3_v_row_bytes(head_dim: usize) -> usize {
+    (head_dim / 8) * 3 + 4
+}
+
+/// Returns true if `head_dim` is supported by fast Walsh-Hadamard TurboQuant3 kernels.
+#[inline]
+pub const fn tq3_supported_head_dim(head_dim: usize) -> bool {
+    head_dim >= 16 && head_dim <= 256 && head_dim.is_power_of_two()
+}
+
 impl DType {
     /// Returns the byte width of a single element.
     #[inline]

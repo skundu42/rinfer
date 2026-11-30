@@ -12,7 +12,7 @@ pub mod traits;
 pub mod transformer;
 
 pub use config::{HiddenAct, LayerKind, ModelConfig, RouterKind};
-pub use eagle::{DraftTree, EagleDraftModel};
+pub use eagle::{eagle3_tap_layers, DraftTree, EagleDraftModel};
 pub use encoder::{
     cosine_similarity, l2_norm_vec, pool_and_normalize, BertEncoderConfig, BertEncoderModel,
     PoolingType,

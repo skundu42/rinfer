@@ -3592,3 +3592,220 @@ kernel void quant_matmul_nvfp4(
         store_elem(C, m * p.N + n, p.out_dtype, sum);
     }
 }
+
+// ============================================================================
+// Coalesced N-contiguous GPTQ INT4 decode (M=1) & batched (M<=4, M<=8) kernels
+// Assumes !has_gidx (sequential groups), group_size % 8 == 0, K % 8 == 0, N % 8 == 0
+// ============================================================================
+kernel void quant_matmul_gptq_m1(
+    device const uchar* A [[buffer(0)]],
+    device const uint* qweight [[buffer(1)]],
+    device const uint* qzeros [[buffer(2)]],
+    device const uchar* scales [[buffer(3)]],
+    device const int* g_idx [[buffer(4)]],
+    device uchar* C [[buffer(5)]],
+    constant QuantParams& p [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    (void)g_idx;
+    uint n = tgid.x * 32u + tid.x;
+    uint ks = tid.y; // 0..7
+    bool valid_n = (n < p.N);
+    uint n8 = p.N / 8u;
+    uint pack_col = n / 8u;
+    uint col_shift = (n % 8u) * 4u;
+    uint k8_total = p.K / 8u;
+
+    float sum = 0.0f;
+    uint prev_g = 0xFFFFFFFFu;
+    float sc = 0.0f;
+    float zp = 0.0f;
+
+    for (uint k8 = ks; k8 < k8_total; k8 += 8u) {
+        uint k_base = k8 * 8u;
+        uint g = k_base / p.group_size;
+        if (g != prev_g) {
+            prev_g = g;
+            if (valid_n) {
+                sc = load_elem(scales, g * p.N + n, p.scale_dtype);
+                uint qz_w = qzeros[g * n8 + pack_col];
+                zp = float(int((qz_w >> col_shift) & 0xFu) + 1);
+            }
+        }
+        uint qw = valid_n ? qweight[k8 * p.N + n] : 0u;
+        float a0, a1, a2, a3, a4, a5, a6, a7;
+        if (p.a_dtype == DTYPE_BF16) {
+            device const bfloat4* a4p = reinterpret_cast<device const bfloat4*>(A + k_base * 2u);
+            float4 lo = float4(a4p[0]);
+            float4 hi = float4(a4p[1]);
+            a0 = lo.x; a1 = lo.y; a2 = lo.z; a3 = lo.w;
+            a4 = hi.x; a5 = hi.y; a6 = hi.z; a7 = hi.w;
+        } else if (p.a_dtype == DTYPE_F16) {
+            device const half4* a4p = reinterpret_cast<device const half4*>(A + k_base * 2u);
+            float4 lo = float4(a4p[0]);
+            float4 hi = float4(a4p[1]);
+            a0 = lo.x; a1 = lo.y; a2 = lo.z; a3 = lo.w;
+            a4 = hi.x; a5 = hi.y; a6 = hi.z; a7 = hi.w;
+        } else {
+            a0 = load_elem(A, k_base, p.a_dtype);
+            a1 = load_elem(A, k_base + 1u, p.a_dtype);
+            a2 = load_elem(A, k_base + 2u, p.a_dtype);
+            a3 = load_elem(A, k_base + 3u, p.a_dtype);
+            a4 = load_elem(A, k_base + 4u, p.a_dtype);
+            a5 = load_elem(A, k_base + 5u, p.a_dtype);
+            a6 = load_elem(A, k_base + 6u, p.a_dtype);
+            a7 = load_elem(A, k_base + 7u, p.a_dtype);
+        }
+        float dot_w =
+              a0 * (float(qw & 0xFu) - zp)
+            + a1 * (float((qw >> 4) & 0xFu) - zp)
+            + a2 * (float((qw >> 8) & 0xFu) - zp)
+            + a3 * (float((qw >> 12) & 0xFu) - zp)
+            + a4 * (float((qw >> 16) & 0xFu) - zp)
+            + a5 * (float((qw >> 20) & 0xFu) - zp)
+            + a6 * (float((qw >> 24) & 0xFu) - zp)
+            + a7 * (float((qw >> 28) & 0xFu) - zp);
+        sum += dot_w * sc;
+    }
+
+    threadgroup float partial[8u * 32u];
+    partial[ks * 32u + tid.x] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ks == 0u && valid_n) {
+        float tot = partial[tid.x]
+                  + partial[32u + tid.x]
+                  + partial[64u + tid.x]
+                  + partial[96u + tid.x]
+                  + partial[128u + tid.x]
+                  + partial[160u + tid.x]
+                  + partial[192u + tid.x]
+                  + partial[224u + tid.x];
+        store_elem(C, n, p.out_dtype, tot);
+    }
+}
+
+template<uint M>
+inline void quant_matmul_gptq_batched_impl(
+    device const uchar* A,
+    device const uint* qweight,
+    device const uint* qzeros,
+    device const uchar* scales,
+    device uchar* C,
+    constant QuantParams& p,
+    threadgroup float* shared,
+    uint2 tgid,
+    uint2 tid
+) {
+    uint n = tgid.x * 32u + tid.x;
+    uint ks = tid.y; // 0..3
+    bool valid_n = (n < p.N);
+    uint n8 = p.N / 8u;
+    uint pack_col = n / 8u;
+    uint col_shift = (n % 8u) * 4u;
+    uint k8_total = p.K / 8u;
+
+    float acc[M];
+    for (uint m = 0u; m < M; m++) acc[m] = 0.0f;
+
+    uint prev_g = 0xFFFFFFFFu;
+    float sc = 0.0f;
+    float zp = 0.0f;
+
+    for (uint k8 = ks; k8 < k8_total; k8 += 4u) {
+        uint k_base = k8 * 8u;
+        uint g = k_base / p.group_size;
+        if (g != prev_g) {
+            prev_g = g;
+            if (valid_n) {
+                sc = load_elem(scales, g * p.N + n, p.scale_dtype);
+                uint qz_w = qzeros[g * n8 + pack_col];
+                zp = float(int((qz_w >> col_shift) & 0xFu) + 1);
+            }
+        }
+        uint qw = valid_n ? qweight[k8 * p.N + n] : 0u;
+        float w0 = (float(qw & 0xFu) - zp) * sc;
+        float w1 = (float((qw >> 4) & 0xFu) - zp) * sc;
+        float w2 = (float((qw >> 8) & 0xFu) - zp) * sc;
+        float w3 = (float((qw >> 12) & 0xFu) - zp) * sc;
+        float w4 = (float((qw >> 16) & 0xFu) - zp) * sc;
+        float w5 = (float((qw >> 20) & 0xFu) - zp) * sc;
+        float w6 = (float((qw >> 24) & 0xFu) - zp) * sc;
+        float w7 = (float((qw >> 28) & 0xFu) - zp) * sc;
+
+        for (uint m = 0u; m < M; m++) {
+            if (m >= p.M) break;
+            uint a_base = m * p.K + k_base;
+            if (p.a_dtype == DTYPE_BF16) {
+                device const bfloat4* a4p = reinterpret_cast<device const bfloat4*>(A + a_base * 2u);
+                float4 lo = float4(a4p[0]);
+                float4 hi = float4(a4p[1]);
+                acc[m] += lo.x * w0 + lo.y * w1 + lo.z * w2 + lo.w * w3
+                        + hi.x * w4 + hi.y * w5 + hi.z * w6 + hi.w * w7;
+            } else if (p.a_dtype == DTYPE_F16) {
+                device const half4* a4p = reinterpret_cast<device const half4*>(A + a_base * 2u);
+                float4 lo = float4(a4p[0]);
+                float4 hi = float4(a4p[1]);
+                acc[m] += lo.x * w0 + lo.y * w1 + lo.z * w2 + lo.w * w3
+                        + hi.x * w4 + hi.y * w5 + hi.z * w6 + hi.w * w7;
+            } else {
+                acc[m] += load_elem(A, a_base, p.a_dtype) * w0
+                        + load_elem(A, a_base + 1u, p.a_dtype) * w1
+                        + load_elem(A, a_base + 2u, p.a_dtype) * w2
+                        + load_elem(A, a_base + 3u, p.a_dtype) * w3
+                        + load_elem(A, a_base + 4u, p.a_dtype) * w4
+                        + load_elem(A, a_base + 5u, p.a_dtype) * w5
+                        + load_elem(A, a_base + 6u, p.a_dtype) * w6
+                        + load_elem(A, a_base + 7u, p.a_dtype) * w7;
+            }
+        }
+    }
+
+    for (uint m = 0u; m < M; m++) {
+        if (m >= p.M) break;
+        shared[(m * 4u + ks) * 32u + tid.x] = acc[m];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (valid_n) {
+        for (uint m = ks; m < p.M; m += 4u) {
+            uint base_sh = m * 128u + tid.x;
+            float tot = shared[base_sh]
+                      + shared[base_sh + 32u]
+                      + shared[base_sh + 64u]
+                      + shared[base_sh + 96u];
+            store_elem(C, m * p.N + n, p.out_dtype, tot);
+        }
+    }
+}
+
+kernel void quant_matmul_gptq_batched_4(
+    device const uchar* A [[buffer(0)]],
+    device const uint* qweight [[buffer(1)]],
+    device const uint* qzeros [[buffer(2)]],
+    device const uchar* scales [[buffer(3)]],
+    device const int* g_idx [[buffer(4)]],
+    device uchar* C [[buffer(5)]],
+    constant QuantParams& p [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    (void)g_idx;
+    threadgroup float shared[4u * 4u * 32u];
+    quant_matmul_gptq_batched_impl<4>(A, qweight, qzeros, scales, C, p, shared, tgid, tid);
+}
+
+kernel void quant_matmul_gptq_batched_8(
+    device const uchar* A [[buffer(0)]],
+    device const uint* qweight [[buffer(1)]],
+    device const uint* qzeros [[buffer(2)]],
+    device const uchar* scales [[buffer(3)]],
+    device const int* g_idx [[buffer(4)]],
+    device uchar* C [[buffer(5)]],
+    constant QuantParams& p [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    (void)g_idx;
+    threadgroup float shared[8u * 4u * 32u];
+    quant_matmul_gptq_batched_impl<8>(A, qweight, qzeros, scales, C, p, shared, tgid, tid);
+}

@@ -1582,6 +1582,164 @@ mod cuda_backend {
             Ok(())
         }
 
+        fn fused_qkv_norm_rope_cache(
+            &self,
+            qkv: &Tensor,
+            q_norm_w: Option<&Tensor>,
+            k_norm_w: Option<&Tensor>,
+            positions: &Tensor,
+            slot_mapping: &Tensor,
+            rope_cfg: &RopeConfig,
+            rms_eps: f32,
+            attn_temp_tuning: Option<(f32, f32)>,
+            kv_scale: Option<(f32, f32)>,
+            num_q_heads: usize,
+            num_kv_heads: usize,
+            head_dim: usize,
+            q_out: &mut Tensor,
+            k_cache: &mut Tensor,
+            v_cache: &mut Tensor,
+        ) -> Result<()> {
+            let t = qkv.shape.dim(0)? as u32;
+            if t == 0 || head_dim == 0 {
+                return Ok(());
+            }
+            let hq = num_q_heads as u32;
+            let hkv = num_kv_heads as u32;
+            let d = head_dim as u32;
+            let rot = rope_cfg.rotary_dim as u32;
+            let block_size = k_cache.shape.dim(2)? as u32;
+            let style = match rope_cfg.style {
+                RopeStyle::NeoX => 0u32,
+                RopeStyle::GptJ => 1u32,
+            };
+            let (
+                scaling_kind,
+                factor,
+                low_freq_factor,
+                high_freq_factor,
+                orig_max_pos,
+                beta_fast,
+                beta_slow,
+                attn_factor,
+            ) = match &rope_cfg.scaling {
+                rinfer_core::RopeScaling::None | rinfer_core::RopeScaling::MRope { .. } => {
+                    (0u32, 1.0f32, 1.0f32, 4.0f32, 8192.0f32, 32.0f32, 1.0f32, 1.0f32)
+                }
+                rinfer_core::RopeScaling::Linear { factor } => {
+                    (1u32, *factor, 1.0f32, 4.0f32, 8192.0f32, 32.0f32, 1.0f32, 1.0f32)
+                }
+                rinfer_core::RopeScaling::Llama3 {
+                    factor,
+                    low_freq_factor,
+                    high_freq_factor,
+                    original_max_position_embeddings,
+                } => (
+                    2u32,
+                    *factor,
+                    *low_freq_factor,
+                    *high_freq_factor,
+                    *original_max_position_embeddings as f32,
+                    32.0f32,
+                    1.0f32,
+                    1.0f32,
+                ),
+                rinfer_core::RopeScaling::YaRN {
+                    factor,
+                    original_max_position_embeddings,
+                    beta_fast,
+                    beta_slow,
+                    attention_factor,
+                } => (
+                    3u32,
+                    *factor,
+                    1.0f32,
+                    4.0f32,
+                    *original_max_position_embeddings as f32,
+                    *beta_fast,
+                    *beta_slow,
+                    *attention_factor,
+                ),
+            };
+            let (temp_scale, floor_scale) = attn_temp_tuning.unwrap_or((0.0f32, 1.0f32));
+            let (k_inv_scale, v_inv_scale) = kv_scale
+                .map(|(ks, vs)| (1.0f32 / ks, 1.0f32 / vs))
+                .unwrap_or((1.0f32, 1.0f32));
+            let has_q_norm = q_norm_w.is_some() as u32;
+            let has_k_norm = k_norm_w.is_some() as u32;
+            let qkv_dt = dtype_code(qkv.dtype)?;
+            let q_out_dt = dtype_code(q_out.dtype)?;
+            let cache_dt = dtype_code(k_cache.dtype)?;
+            let qn_dt = q_norm_w.map(|n| dtype_code(n.dtype)).transpose()?.unwrap_or(0);
+            let kn_dt = k_norm_w.map(|n| dtype_code(n.dtype)).transpose()?.unwrap_or(0);
+            let pos_dt = dtype_code(positions.dtype)?;
+            let qkv_p = cuda_ptr(qkv)?;
+            let qn_p = match q_norm_w {
+                Some(n) => cuda_ptr(n)?,
+                None => 0u64,
+            };
+            let kn_p = match k_norm_w {
+                Some(n) => cuda_ptr(n)?,
+                None => 0u64,
+            };
+            let pos_p = cuda_ptr(positions)?;
+            let slot_p = cuda_ptr(slot_mapping)?;
+            let q_out_p = cuda_ptr(q_out)?;
+            let kc_p = cuda_ptr(k_cache)?;
+            let vc_p = cuda_ptr(v_cache)?;
+            let f = self.rt.func("fused_qkv_norm_rope_cache_kernel")?;
+            let cfg = LaunchConfig {
+                grid_dim: (hq + 2u32 * hkv, t, 1),
+                block_dim: (32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&qkv_p)
+                    .arg(&qn_p)
+                    .arg(&kn_p)
+                    .arg(&pos_p)
+                    .arg(&slot_p)
+                    .arg(&q_out_p)
+                    .arg(&kc_p)
+                    .arg(&vc_p)
+                    .arg(&t)
+                    .arg(&hq)
+                    .arg(&hkv)
+                    .arg(&d)
+                    .arg(&rot)
+                    .arg(&block_size)
+                    .arg(&rope_cfg.theta)
+                    .arg(&rms_eps)
+                    .arg(&style)
+                    .arg(&has_q_norm)
+                    .arg(&has_k_norm)
+                    .arg(&temp_scale)
+                    .arg(&floor_scale)
+                    .arg(&k_inv_scale)
+                    .arg(&v_inv_scale)
+                    .arg(&qkv_dt)
+                    .arg(&q_out_dt)
+                    .arg(&cache_dt)
+                    .arg(&qn_dt)
+                    .arg(&kn_dt)
+                    .arg(&pos_dt)
+                    .arg(&scaling_kind)
+                    .arg(&factor)
+                    .arg(&low_freq_factor)
+                    .arg(&high_freq_factor)
+                    .arg(&orig_max_pos)
+                    .arg(&beta_fast)
+                    .arg(&beta_slow)
+                    .arg(&attn_factor)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda fused_qkv_norm_rope_cache: {e:?}")))?;
+            Ok(())
+        }
+
         fn silu_mul(&self, gate_up: &Tensor, out: &mut Tensor) -> Result<()> {
             let inter = out.shape.dim(out.shape.rank() - 1)? as u32;
             let rows = if inter == 0 { 0 } else { (out.numel() / inter as usize) as u32 };
@@ -2275,6 +2433,382 @@ mod cuda_backend {
                     .launch(cfg)
             }
             .map_err(|e| RinferError::BackendError(format!("cuda paged_attention_prefill: {e:?}")))?;
+            Ok(())
+        }
+
+        fn reshape_and_cache_tq3(
+            &self,
+            k: &Tensor,
+            v: &Tensor,
+            k_cache: &mut Tensor,
+            v_cache: &mut Tensor,
+            slot_mapping: &Tensor,
+            head_dim: usize,
+        ) -> Result<()> {
+            let num_tokens = k.shape.dim(0)? as u32;
+            let num_kv_heads = k.shape.dim(1)? as u32;
+            let block_size = k_cache.shape.dim(2)? as u32;
+            if num_tokens == 0 || num_kv_heads == 0 {
+                return Ok(());
+            }
+            if !rinfer_core::tq3_supported_head_dim(head_dim) {
+                return Err(RinferError::InvalidArgument(format!(
+                    "TurboQuant3 requires power-of-2 head_dim in [16, 256], got {head_dim}"
+                )));
+            }
+            let hd = head_dim as u32;
+            let k_rb = rinfer_core::tq3_k_row_bytes(head_dim) as u32;
+            let v_rb = rinfer_core::tq3_v_row_bytes(head_dim) as u32;
+            let src_dt = dtype_code(k.dtype)?;
+            let (kp, vp, kcp, vcp, sp) = (
+                cuda_ptr(k)?,
+                cuda_ptr(v)?,
+                cuda_ptr(k_cache)?,
+                cuda_ptr(v_cache)?,
+                cuda_ptr(slot_mapping)?,
+            );
+            let f = self.rt.func("reshape_and_cache_tq3_kernel")?;
+            let cfg = LaunchConfig {
+                grid_dim: (num_kv_heads, num_tokens, 1),
+                block_dim: (32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&kp)
+                    .arg(&vp)
+                    .arg(&kcp)
+                    .arg(&vcp)
+                    .arg(&sp)
+                    .arg(&num_tokens)
+                    .arg(&num_kv_heads)
+                    .arg(&hd)
+                    .arg(&block_size)
+                    .arg(&k_rb)
+                    .arg(&v_rb)
+                    .arg(&src_dt)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda reshape_and_cache_tq3: {e:?}")))?;
+            Ok(())
+        }
+
+        fn paged_attention_tq3_decode(
+            &self,
+            q: &Tensor,
+            k_cache: &Tensor,
+            v_cache: &Tensor,
+            block_tables: &Tensor,
+            context_lens: &Tensor,
+            head_dim: usize,
+            scale: f32,
+            sliding_window: Option<usize>,
+            logit_softcap: Option<f32>,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let num_seqs = q.shape.dim(0)? as u32;
+            let num_q_heads = q.shape.dim(1)? as u32;
+            let num_kv_heads = k_cache.shape.dim(1)? as u32;
+            let block_size = k_cache.shape.dim(2)? as u32;
+            let max_num_blocks = block_tables.shape.dim(1)? as u32;
+            if num_seqs == 0 {
+                return Ok(());
+            }
+            let hd = head_dim as u32;
+            let sw = sliding_window.unwrap_or(0) as u32;
+            let k_rb = rinfer_core::tq3_k_row_bytes(head_dim) as u32;
+            let v_rb = rinfer_core::tq3_v_row_bytes(head_dim) as u32;
+            let cap = logit_softcap.unwrap_or(0.0);
+            let qdt = dtype_code(q.dtype)?;
+            let odt = dtype_code(out.dtype)?;
+            let (qp, kcp, vcp, btp, clp, op) = (
+                cuda_ptr(q)?,
+                cuda_ptr(k_cache)?,
+                cuda_ptr(v_cache)?,
+                cuda_ptr(block_tables)?,
+                cuda_ptr(context_lens)?,
+                cuda_ptr(out)?,
+            );
+            let f = self.rt.func("paged_attention_tq3_decode_kernel")?;
+            let cfg = LaunchConfig {
+                grid_dim: (num_q_heads, num_seqs, 1),
+                block_dim: (32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&qp)
+                    .arg(&kcp)
+                    .arg(&vcp)
+                    .arg(&btp)
+                    .arg(&clp)
+                    .arg(&op)
+                    .arg(&num_seqs)
+                    .arg(&num_q_heads)
+                    .arg(&num_kv_heads)
+                    .arg(&hd)
+                    .arg(&block_size)
+                    .arg(&max_num_blocks)
+                    .arg(&sw)
+                    .arg(&k_rb)
+                    .arg(&v_rb)
+                    .arg(&scale)
+                    .arg(&cap)
+                    .arg(&qdt)
+                    .arg(&odt)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda paged_attention_tq3_decode: {e:?}")))?;
+            Ok(())
+        }
+
+        fn paged_attention_tq3_prefill(
+            &self,
+            q: &Tensor,
+            k_cache: &Tensor,
+            v_cache: &Tensor,
+            block_tables: &Tensor,
+            query_start_loc: &Tensor,
+            seq_lens: &Tensor,
+            head_dim: usize,
+            scale: f32,
+            sliding_window: Option<usize>,
+            logit_softcap: Option<f32>,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let total_q = q.shape.dim(0)?;
+            if total_q == 0 {
+                return Ok(());
+            }
+            let num_seqs = seq_lens.numel() as u32;
+            let total_qu = total_q as u32;
+            let num_q_heads = q.shape.dim(1)? as u32;
+            let num_kv_heads = k_cache.shape.dim(1)? as u32;
+            let block_size = k_cache.shape.dim(2)? as u32;
+            let max_num_blocks = block_tables.shape.dim(1)? as u32;
+            let meta = self.alloc(Shape::from_dims(&[total_q, 2]), DType::U32)?;
+            if num_seqs > 0 {
+                let f_meta = self.rt.func("build_prefill_tok_seq_pos_kernel")?;
+                let (qsp, slp, mp) = (
+                    cuda_ptr(query_start_loc)?,
+                    cuda_ptr(seq_lens)?,
+                    cuda_ptr(&meta)?,
+                );
+                let cfg_meta = LaunchConfig {
+                    grid_dim: (num_seqs, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                unsafe {
+                    self.rt
+                        .stream
+                        .launch_builder(&f_meta)
+                        .arg(&qsp)
+                        .arg(&slp)
+                        .arg(&mp)
+                        .arg(&num_seqs)
+                        .arg(&total_qu)
+                        .launch(cfg_meta)
+                }
+                .map_err(|e| RinferError::BackendError(format!("cuda tq3_prefill meta: {e:?}")))?;
+            }
+            let hd = head_dim as u32;
+            let sw = sliding_window.unwrap_or(0) as u32;
+            let k_rb = rinfer_core::tq3_k_row_bytes(head_dim) as u32;
+            let v_rb = rinfer_core::tq3_v_row_bytes(head_dim) as u32;
+            let cap = logit_softcap.unwrap_or(0.0);
+            let qdt = dtype_code(q.dtype)?;
+            let odt = dtype_code(out.dtype)?;
+            let (qp, kcp, vcp, btp, mp, op) = (
+                cuda_ptr(q)?,
+                cuda_ptr(k_cache)?,
+                cuda_ptr(v_cache)?,
+                cuda_ptr(block_tables)?,
+                cuda_ptr(&meta)?,
+                cuda_ptr(out)?,
+            );
+            let f = self.rt.func("paged_attention_tq3_prefill_kernel")?;
+            let cfg = LaunchConfig {
+                grid_dim: (num_q_heads, total_qu, 1),
+                block_dim: (32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&qp)
+                    .arg(&kcp)
+                    .arg(&vcp)
+                    .arg(&btp)
+                    .arg(&mp)
+                    .arg(&op)
+                    .arg(&total_qu)
+                    .arg(&num_q_heads)
+                    .arg(&num_kv_heads)
+                    .arg(&hd)
+                    .arg(&block_size)
+                    .arg(&max_num_blocks)
+                    .arg(&sw)
+                    .arg(&k_rb)
+                    .arg(&v_rb)
+                    .arg(&scale)
+                    .arg(&cap)
+                    .arg(&qdt)
+                    .arg(&odt)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda paged_attention_tq3_prefill: {e:?}")))?;
+            Ok(())
+        }
+
+        fn paged_attention_cascade_prefix(
+            &self,
+            q: &Tensor,
+            k_cache: &Tensor,
+            v_cache: &Tensor,
+            shared_block_table: &Tensor,
+            prefix_len: usize,
+            scale: f32,
+            logit_softcap: Option<f32>,
+            kv_scale: Option<(f32, f32)>,
+            prefix_out: &mut Tensor,
+            prefix_lse: &mut Tensor,
+        ) -> Result<()> {
+            let num_seqs = q.shape.dim(0)? as u32;
+            let num_q_heads = q.shape.dim(1)? as u32;
+            let head_dim = q.shape.dim(2)? as u32;
+            if num_seqs == 0 {
+                return Ok(());
+            }
+            let num_kv_heads = k_cache.shape.dim(1)? as u32;
+            let block_size = k_cache.shape.dim(2)? as u32;
+            let plen = prefix_len as u32;
+            let (ks, vs) = kv_scale.unwrap_or((1.0, 1.0));
+            let cap = logit_softcap.unwrap_or(0.0);
+            let qdt = dtype_code(q.dtype)?;
+            let kvdt = dtype_code(k_cache.dtype)?;
+            let (qp, kcp, vcp, sbtp, pop, plp) = (
+                cuda_ptr(q)?,
+                cuda_ptr(k_cache)?,
+                cuda_ptr(v_cache)?,
+                cuda_ptr(shared_block_table)?,
+                cuda_ptr(prefix_out)?,
+                cuda_ptr(prefix_lse)?,
+            );
+            let f = self.rt.func("paged_attention_cascade_prefix_kernel")?;
+            let cfg = LaunchConfig {
+                grid_dim: (num_q_heads, num_seqs.div_ceil(8), 1),
+                block_dim: (32, 8, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&qp)
+                    .arg(&kcp)
+                    .arg(&vcp)
+                    .arg(&sbtp)
+                    .arg(&pop)
+                    .arg(&plp)
+                    .arg(&num_seqs)
+                    .arg(&num_q_heads)
+                    .arg(&num_kv_heads)
+                    .arg(&head_dim)
+                    .arg(&block_size)
+                    .arg(&plen)
+                    .arg(&scale)
+                    .arg(&cap)
+                    .arg(&ks)
+                    .arg(&vs)
+                    .arg(&qdt)
+                    .arg(&kvdt)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda cascade_prefix: {e:?}")))?;
+            Ok(())
+        }
+
+        fn paged_attention_cascade_suffix_merge(
+            &self,
+            q: &Tensor,
+            k_cache: &Tensor,
+            v_cache: &Tensor,
+            block_tables: &Tensor,
+            context_lens: &Tensor,
+            prefix_len: usize,
+            prefix_out: &Tensor,
+            prefix_lse: &Tensor,
+            scale: f32,
+            logit_softcap: Option<f32>,
+            kv_scale: Option<(f32, f32)>,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let num_seqs = q.shape.dim(0)? as u32;
+            let num_q_heads = q.shape.dim(1)? as u32;
+            let head_dim = q.shape.dim(2)? as u32;
+            if num_seqs == 0 {
+                return Ok(());
+            }
+            let num_kv_heads = k_cache.shape.dim(1)? as u32;
+            let block_size = k_cache.shape.dim(2)? as u32;
+            let max_num_blocks = block_tables.shape.dim(1)? as u32;
+            let plen = prefix_len as u32;
+            let (ks, vs) = kv_scale.unwrap_or((1.0, 1.0));
+            let cap = logit_softcap.unwrap_or(0.0);
+            let qdt = dtype_code(q.dtype)?;
+            let kvdt = dtype_code(k_cache.dtype)?;
+            let odt = dtype_code(out.dtype)?;
+            let (qp, kcp, vcp, btp, clp, pop, plp, op) = (
+                cuda_ptr(q)?,
+                cuda_ptr(k_cache)?,
+                cuda_ptr(v_cache)?,
+                cuda_ptr(block_tables)?,
+                cuda_ptr(context_lens)?,
+                cuda_ptr(prefix_out)?,
+                cuda_ptr(prefix_lse)?,
+                cuda_ptr(out)?,
+            );
+            let f = self.rt.func("paged_attention_cascade_suffix_merge_kernel")?;
+            let cfg = LaunchConfig {
+                grid_dim: (num_q_heads, num_seqs, 1),
+                block_dim: (32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&qp)
+                    .arg(&kcp)
+                    .arg(&vcp)
+                    .arg(&btp)
+                    .arg(&clp)
+                    .arg(&pop)
+                    .arg(&plp)
+                    .arg(&op)
+                    .arg(&num_seqs)
+                    .arg(&num_q_heads)
+                    .arg(&num_kv_heads)
+                    .arg(&head_dim)
+                    .arg(&block_size)
+                    .arg(&max_num_blocks)
+                    .arg(&plen)
+                    .arg(&scale)
+                    .arg(&cap)
+                    .arg(&ks)
+                    .arg(&vs)
+                    .arg(&qdt)
+                    .arg(&kvdt)
+                    .arg(&odt)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda cascade_suffix_merge: {e:?}")))?;
             Ok(())
         }
 
@@ -3737,6 +4271,115 @@ mod cuda_backend {
             if b == 0 || v == 0 {
                 return Ok(());
             }
+            let ldt = dtype_code(logits.dtype)?;
+            if v >= 8192 {
+                let raw_chunk = (v as usize).div_ceil(64).div_ceil(256) * 256;
+                let chunk_size = raw_chunk.max(4096) as u32;
+                let num_chunks = v.div_ceil(chunk_size);
+                let b_us = b as usize;
+                let nc_us = num_chunks as usize;
+
+                let stats_f = self.alloc(Shape::from_dims(&[b_us * nc_us * 3]), DType::F32)?;
+                let stats_u = self.alloc(Shape::from_dims(&[b_us * nc_us * 2]), DType::U32)?;
+                let row_meta = self.alloc(Shape::from_dims(&[b_us * 2]), DType::U32)?;
+                let cand_logits = self.alloc(Shape::from_dims(&[b_us * 2048]), DType::F32)?;
+                let cand_ids = self.alloc(Shape::from_dims(&[b_us * 2048]), DType::U32)?;
+
+                let (lp, tp, tkp, tpp, mpp, sp, op) = (
+                    cuda_ptr(logits)?,
+                    cuda_ptr(temperatures)?,
+                    cuda_ptr(top_ks)?,
+                    cuda_ptr(top_ps)?,
+                    cuda_ptr(min_ps)?,
+                    cuda_ptr(seeds)?,
+                    cuda_ptr(out_tokens)?,
+                );
+                let (sfp, sup, rmp, clp, cip) = (
+                    cuda_ptr(&stats_f)?,
+                    cuda_ptr(&stats_u)?,
+                    cuda_ptr(&row_meta)?,
+                    cuda_ptr(&cand_logits)?,
+                    cuda_ptr(&cand_ids)?,
+                );
+
+                let f_st = self.rt.func("sample_splitv_stats_kernel")?;
+                let cfg_sv = LaunchConfig {
+                    grid_dim: (num_chunks, b, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                unsafe {
+                    self.rt
+                        .stream
+                        .launch_builder(&f_st)
+                        .arg(&lp)
+                        .arg(&tp)
+                        .arg(&sfp)
+                        .arg(&sup)
+                        .arg(&rmp)
+                        .arg(&b)
+                        .arg(&v)
+                        .arg(&chunk_size)
+                        .arg(&num_chunks)
+                        .arg(&ldt)
+                        .launch(cfg_sv)
+                }
+                .map_err(|e| RinferError::BackendError(format!("cuda sample_splitv_stats: {e:?}")))?;
+
+                let f_cp = self.rt.func("sample_splitv_compact_kernel")?;
+                unsafe {
+                    self.rt
+                        .stream
+                        .launch_builder(&f_cp)
+                        .arg(&lp)
+                        .arg(&tp)
+                        .arg(&mpp)
+                        .arg(&sp)
+                        .arg(&sfp)
+                        .arg(&sup)
+                        .arg(&rmp)
+                        .arg(&clp)
+                        .arg(&cip)
+                        .arg(&op)
+                        .arg(&b)
+                        .arg(&v)
+                        .arg(&chunk_size)
+                        .arg(&num_chunks)
+                        .arg(&ldt)
+                        .launch(cfg_sv)
+                }
+                .map_err(|e| RinferError::BackendError(format!("cuda sample_splitv_compact: {e:?}")))?;
+
+                let f_fn = self.rt.func("sample_splitv_finalize_kernel")?;
+                let cfg_fn = LaunchConfig {
+                    grid_dim: (b, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                unsafe {
+                    self.rt
+                        .stream
+                        .launch_builder(&f_fn)
+                        .arg(&tp)
+                        .arg(&tkp)
+                        .arg(&tpp)
+                        .arg(&mpp)
+                        .arg(&sp)
+                        .arg(&sfp)
+                        .arg(&sup)
+                        .arg(&rmp)
+                        .arg(&clp)
+                        .arg(&cip)
+                        .arg(&op)
+                        .arg(&b)
+                        .arg(&v)
+                        .arg(&num_chunks)
+                        .launch(cfg_fn)
+                }
+                .map_err(|e| RinferError::BackendError(format!("cuda sample_splitv_finalize: {e:?}")))?;
+                return Ok(());
+            }
+
             let f = self.rt.func("sample_logits_kernel")?;
             let (lp, tp, tkp, tpp, mpp, sp, op) = (
                 cuda_ptr(logits)?,
@@ -3747,7 +4390,6 @@ mod cuda_backend {
                 cuda_ptr(seeds)?,
                 cuda_ptr(out_tokens)?,
             );
-            let ldt = dtype_code(logits.dtype)?;
             let cfg = LaunchConfig {
                 grid_dim: (b, 1, 1),
                 block_dim: (256, 1, 1),

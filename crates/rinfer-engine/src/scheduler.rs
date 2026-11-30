@@ -522,6 +522,9 @@ impl ContinuousScheduler {
             output_seq_ids.push(seq.seq_id);
         }
 
+        let decode_shared_prefix_len =
+            compute_shared_prefix_len(&decode_bt_rows, &decode_context_lens, self.kv_mgr.block_size);
+
         let mut decode_block_tables = Vec::with_capacity(decode_bt_rows.len() * decode_max_blocks);
         for mut row in decode_bt_rows {
             row.resize(decode_max_blocks, 0);
@@ -564,6 +567,7 @@ impl ContinuousScheduler {
                 lora_ids: lora_ids_vec,
                 tree_attn_mask: None,
                 tree_mask_words: 0,
+                decode_shared_prefix_len,
             },
             output_seq_ids,
             prefill_progress,
@@ -660,6 +664,9 @@ impl ContinuousScheduler {
             combined
         });
 
+        let decode_shared_prefix_len =
+            compute_shared_prefix_len(&decode_bt_rows, &decode_context_lens, self.kv_mgr.block_size);
+
         let mut decode_block_tables = Vec::with_capacity(n * decode_max_blocks);
         for mut row in decode_bt_rows {
             row.resize(decode_max_blocks, 0);
@@ -691,10 +698,44 @@ impl ContinuousScheduler {
                 lora_ids: lora_ids_vec,
                 tree_attn_mask: None,
                 tree_mask_words: 0,
+                decode_shared_prefix_len,
             },
             output_seq_ids: decode_seq_ids,
             prefill_progress: Vec::new(),
             forced_emitted: Vec::new(),
         }))
     }
+}
+
+fn compute_shared_prefix_len(
+    decode_bt_rows: &[Vec<i32>],
+    decode_context_lens: &[i32],
+    block_size: usize,
+) -> usize {
+    if decode_bt_rows.len() < 2 || decode_context_lens.len() != decode_bt_rows.len() || block_size == 0
+    {
+        return 0;
+    }
+    let min_ctx = decode_context_lens
+        .iter()
+        .copied()
+        .min()
+        .unwrap_or(0)
+        .max(0) as usize;
+    let max_shared_blks = min_ctx.saturating_sub(1) / block_size;
+    if max_shared_blks == 0 {
+        return 0;
+    }
+    let mut common = 0usize;
+    for b in 0..max_shared_blks {
+        let Some(&blk0) = decode_bt_rows[0].get(b) else {
+            break;
+        };
+        if decode_bt_rows[1..].iter().all(|r| r.get(b).copied() == Some(blk0)) {
+            common += 1;
+        } else {
+            break;
+        }
+    }
+    common * block_size
 }

@@ -9,21 +9,23 @@ use crate::sampler::{
 use crate::scheduler::{ActiveSequence, ContinuousScheduler, MultimodalData, StreamDelta};
 use crate::speculative::{
     propose_ngram_tokens, verify_draft_greedy, verify_draft_stochastic, verify_draft_tree_greedy,
-    verify_draft_tree_stochastic, SpeculativeConfig,
+    verify_draft_tree_stochastic, SpeculativeConfig, SuffixTreeDrafter,
 };
 use crate::tokenizer::{ChatMessage, RinferTokenizer, StreamingDecoder};
 use parking_lot::RwLock;
 use rand::Rng;
 use rinfer_core::{
-    ComputeBackend, DType, DeviceId, Result, RinferError, RopeScaling, StepHandle, Tensor,
+    ComputeBackend, DType, DeviceId, KvCacheMode, Result, RinferError, RopeScaling, StepHandle,
+    Tensor,
 };
 use rinfer_formats::{
     resolve_model_path_with_download, ResolvedModel, WeightSource,
 };
 use rinfer_kv::{DiskKvOffloader, DiskOffloadStats, KvStats};
 use rinfer_models::{
-    cosine_similarity, pool_and_normalize, AudioEncoder, BertEncoderConfig, DiffusionPipeline,
-    EagleDraftModel, ForwardBatch, GpuSampleRequest, ModelConfig, PoolingType, VisionEncoder,
+    cosine_similarity, eagle3_tap_layers, pool_and_normalize, AudioEncoder, BertEncoderConfig,
+    DiffusionPipeline, EagleDraftModel, ForwardBatch, GpuSampleRequest, ModelConfig, PoolingType,
+    VisionEncoder,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -60,6 +62,7 @@ pub struct EngineConfig {
     pub model: String,
     pub device: DeviceId,
     pub kv_dtype: DType,
+    pub kv_cache_mode: KvCacheMode,
     pub max_num_seqs: usize,
     pub max_num_batched_tokens: usize,
     pub gpu_memory_utilization: f32,
@@ -82,6 +85,7 @@ impl Default for EngineConfig {
             model: String::new(),
             device: default_auto_device(),
             kv_dtype: DType::BF16,
+            kv_cache_mode: KvCacheMode::Standard,
             max_num_seqs: 64,
             max_num_batched_tokens: 2048,
             gpu_memory_utilization: 0.85,
@@ -928,11 +932,12 @@ impl InferenceEngine {
 
         let world = cfg.parallel.tp_size * cfg.parallel.pp_size * cfg.parallel.ep_size.max(1);
         let executor: Box<dyn ModelExecutor> = if world <= 1 {
-            Box::new(SingleDeviceExecutor::new(
+            Box::new(SingleDeviceExecutor::new_with_mode(
                 model_cfg.clone(),
                 &source,
                 cfg.device,
                 cfg.kv_dtype,
+                cfg.kv_cache_mode,
                 cfg.gpu_memory_utilization,
                 cfg.max_kv_blocks,
             )?)
@@ -941,11 +946,12 @@ impl InferenceEngine {
             if par.devices.is_empty() {
                 par.devices = vec![cfg.device];
             }
-            Box::new(MultiDeviceExecutor::load_from_source(
+            Box::new(MultiDeviceExecutor::load_from_source_with_mode(
                 model_cfg.clone(),
                 &source,
                 &par,
                 cfg.kv_dtype,
+                cfg.kv_cache_mode,
                 cfg.gpu_memory_utilization,
                 cfg.max_kv_blocks,
             )?)
@@ -1261,6 +1267,7 @@ impl InferenceEngine {
                 });
                 let spec_cfg = cfg.speculative.clone();
                 let mut eagle_hidden_cache: HashMap<u64, Vec<f32>> = HashMap::new();
+                let mut suffix_drafter = SuffixTreeDrafter::new(16);
 
                 let cancel_sequence = |sid: u64,
                                        sched: &mut ContinuousScheduler,
@@ -1507,6 +1514,9 @@ impl InferenceEngine {
                                         stop_words: seq.params.stop.clone(),
                                         tx: seq.tx.clone(),
                                     });
+                                    if matches!(spec_cfg, SpeculativeConfig::Suffix { .. }) {
+                                        suffix_drafter.ingest_tokens(&seq.prompt_tokens);
+                                    }
                                     scheduler.enqueue(seq);
                                 }
                             }
@@ -1686,6 +1696,9 @@ impl InferenceEngine {
                                         stop_words: seq.params.stop.clone(),
                                         tx: seq.tx.clone(),
                                     });
+                                    if matches!(spec_cfg, SpeculativeConfig::Suffix { .. }) {
+                                        suffix_drafter.ingest_tokens(&seq.prompt_tokens);
+                                    }
                                     scheduler.enqueue(seq);
                                 }
                             }
@@ -1953,6 +1966,7 @@ impl InferenceEngine {
                             &mut draft_kv_mgr,
                             eagle_draft.as_ref(),
                             &mut eagle_hidden_cache,
+                            &mut suffix_drafter,
                             &out_tx,
                             &tok_bg,
                             &eos_ids,
@@ -2387,6 +2401,7 @@ fn handle_prefill_export(
         lora_ids: None,
         tree_attn_mask: None,
         tree_mask_words: 0,
+        decode_shared_prefix_len: 0,
     };
 
     let greedy_res = executor.forward_batch_greedy(&batch);
@@ -2653,6 +2668,7 @@ fn try_speculative_decode_step(
     draft_kv_mgr: &mut Option<rinfer_kv::KvCacheManager>,
     eagle_draft: Option<&EagleDraftModel>,
     eagle_hidden_cache: &mut HashMap<u64, Vec<f32>>,
+    suffix_drafter: &mut SuffixTreeDrafter,
     out_tx: &std::sync::mpsc::Sender<OutputMsg>,
     tok: &RinferTokenizer,
     eos_ids: &[u32],
@@ -2673,32 +2689,47 @@ fn try_speculative_decode_step(
     let curr_tok = *context.last()?;
     let temperature = scheduler.running[0].params.temperature;
 
-    if let SpeculativeConfig::Eagle {
-        depth,
-        top_k,
-        max_tree_nodes,
-        ..
-    } = spec_cfg
-    {
-        let draft = eagle_draft?;
+    let tree_opt = match spec_cfg {
+        SpeculativeConfig::Eagle {
+            depth,
+            top_k,
+            max_tree_nodes,
+            ..
+        } => {
+            let draft = eagle_draft?;
+            let h_size = executor.config().hidden_size;
+            let feat_dim = if draft.is_eagle3 { 3 * h_size } else { h_size };
+            let root_hidden = eagle_hidden_cache
+                .get(&seq_id)
+                .cloned()
+                .unwrap_or_else(|| vec![0.0f32; feat_dim]);
+            let eff_depth = (*depth).min(rem - 1).max(1);
+            let eff_max_nodes = (*max_tree_nodes).min(rem + 1).max(2);
+            draft
+                .propose_tree(
+                    curr_tok,
+                    &root_hidden,
+                    eff_depth,
+                    *top_k,
+                    eff_max_nodes,
+                    temperature,
+                )
+                .ok()
+        }
+        SpeculativeConfig::Suffix {
+            max_depth,
+            max_tree_nodes,
+            max_spec_factor,
+        } => {
+            let eff_depth = (*max_depth).min(rem - 1).max(1);
+            let eff_max_nodes = (*max_tree_nodes).min(rem + 1).max(2);
+            suffix_drafter.propose_tree(&context, eff_max_nodes, eff_depth, *max_spec_factor)
+        }
+        _ => None,
+    };
+
+    if let Some(tree) = tree_opt {
         let pre_ctx_len = scheduler.kv_mgr.get_sequence(seq_id)?.context_len;
-        let h_size = executor.config().hidden_size;
-        let root_hidden = eagle_hidden_cache
-            .get(&seq_id)
-            .cloned()
-            .unwrap_or_else(|| vec![0.0f32; h_size]);
-        let eff_depth = (*depth).min(rem - 1).max(1);
-        let eff_max_nodes = (*max_tree_nodes).min(rem + 1).max(2);
-        let tree = draft
-            .propose_tree(
-                curr_tok,
-                &root_hidden,
-                eff_depth,
-                *top_k,
-                eff_max_nodes,
-                temperature,
-            )
-            .ok()?;
         let n_tree = tree.token_ids.len();
         if n_tree < 2 || !scheduler.kv_mgr.can_allocate(n_tree + 1) {
             return None;
@@ -2736,11 +2767,32 @@ fn try_speculative_decode_step(
             tree_mask_words: tree.mask_words,
             ..Default::default()
         };
-        let Ok((logits_rows, hidden_rows)) = executor.forward_batch_logits_and_hidden(&verify_batch)
-        else {
-            scheduler.kv_mgr.truncate_sequence(seq_id, pre_ctx_len);
-            return None;
+
+        let h_size = executor.config().hidden_size;
+        let is_eagle = matches!(spec_cfg, SpeculativeConfig::Eagle { .. });
+        let is_eagle3 = eagle_draft.is_some_and(|d| d.is_eagle3) && is_eagle;
+        let (logits_rows, hidden_rows, h_stride) = if is_eagle3 {
+            let taps = eagle3_tap_layers(executor.config().num_hidden_layers);
+            let Ok((l, h)) = executor.forward_batch_logits_and_tap_hidden(&verify_batch, taps)
+            else {
+                scheduler.kv_mgr.truncate_sequence(seq_id, pre_ctx_len);
+                return None;
+            };
+            (l, h, 3 * h_size)
+        } else if is_eagle {
+            let Ok((l, h)) = executor.forward_batch_logits_and_hidden(&verify_batch) else {
+                scheduler.kv_mgr.truncate_sequence(seq_id, pre_ctx_len);
+                return None;
+            };
+            (l, h, h_size)
+        } else {
+            let Ok(l) = executor.forward_batch(&verify_batch) else {
+                scheduler.kv_mgr.truncate_sequence(seq_id, pre_ctx_len);
+                return None;
+            };
+            (l, Vec::new(), 0)
         };
+
         let res = if temperature <= 0.0 {
             verify_draft_tree_greedy(&logits_rows, vocab_size, &tree)
         } else {
@@ -2767,18 +2819,26 @@ fn try_speculative_decode_step(
         scheduler
             .kv_mgr
             .truncate_sequence(seq_id, pre_ctx_len + 1 + res.accepted_node_indices.len());
-        let h_start = res.bonus_node_idx * h_size;
-        if hidden_rows.len() >= h_start + h_size {
-            eagle_hidden_cache.insert(seq_id, hidden_rows[h_start..h_start + h_size].to_vec());
+        if is_eagle && h_stride > 0 {
+            let h_start = res.bonus_node_idx * h_stride;
+            if hidden_rows.len() >= h_start + h_stride {
+                eagle_hidden_cache
+                    .insert(seq_id, hidden_rows[h_start..h_start + h_stride].to_vec());
+            }
+        }
+
+        let emitted: Vec<u32> = res
+            .accepted_tokens
+            .into_iter()
+            .chain(std::iter::once(res.bonus_token))
+            .collect();
+        if matches!(spec_cfg, SpeculativeConfig::Suffix { .. }) {
+            suffix_drafter.ingest_tokens(&emitted);
         }
 
         let mut finished = false;
         let seq = &mut scheduler.running[0];
-        for tok_id in res
-            .accepted_tokens
-            .into_iter()
-            .chain(std::iter::once(res.bonus_token))
-        {
+        for tok_id in emitted {
             seq.sampler.record_token(tok_id);
             if emit_token_async(seq, tok_id, None, out_tx, tok, eos_ids, metrics) {
                 finished = true;
@@ -2789,7 +2849,9 @@ fn try_speculative_decode_step(
     }
 
     let (draft_tokens, draft_probs): (Vec<u32>, Option<Vec<Vec<f32>>>) = match spec_cfg {
-        SpeculativeConfig::None | SpeculativeConfig::Eagle { .. } => return None,
+        SpeculativeConfig::None
+        | SpeculativeConfig::Eagle { .. }
+        | SpeculativeConfig::Suffix { .. } => return None,
         SpeculativeConfig::NGram {
             max_lookup,
             num_spec_tokens,

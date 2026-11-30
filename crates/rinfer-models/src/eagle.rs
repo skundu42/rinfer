@@ -5,8 +5,21 @@ use rinfer_core::{
     read_f32_elem, write_f32_elem, ComputeBackend, DType, Result, Shape, SingleDeviceComm, Tensor,
 };
 use rinfer_formats::SafetensorsArchive;
+use std::collections::BinaryHeap;
 use std::path::Path;
 use std::sync::Arc;
+
+/// Computes the 3 transformer layer indices tapped for EAGLE-3 feature fusion (`[low, mid, high]`).
+pub fn eagle3_tap_layers(num_layers: usize) -> [usize; 3] {
+    if num_layers == 0 {
+        return [0, 0, 0];
+    }
+    let last = num_layers - 1;
+    let l0 = 2.min(last);
+    let l1 = (num_layers / 2).min(last);
+    let l2 = num_layers.saturating_sub(3).min(last);
+    [l0, l1, l2]
+}
 
 /// Dynamic speculative draft tree proposed by EAGLE-2 / EAGLE-3 (`N` total nodes, node `0` = root).
 #[derive(Debug, Clone)]
@@ -48,14 +61,17 @@ pub struct EagleDraftModel {
     pub num_heads: usize,
     pub num_kv_heads: usize,
     pub head_dim: usize,
+    /// True when the EAGLE fusion layer (`fc`) expects 3-layer fused target hidden features (`3 * H` or `4 * H`).
+    pub is_eagle3: bool,
 }
 
 impl EagleDraftModel {
-    /// Deterministic synthetic EAGLE draft model matching `config` for testing & benchmarks.
-    pub fn from_synthetic(
+    fn from_synthetic_with_fc_in(
         config: &ModelConfig,
         backend: Arc<dyn ComputeBackend>,
         seed: u64,
+        fc_in_mult: usize,
+        is_eagle3: bool,
     ) -> Result<Self> {
         let h = config.hidden_size;
         let inter = config.intermediate_size;
@@ -93,7 +109,7 @@ impl EagleDraftModel {
             vocab_size: v,
             draft_vocab_size: v,
             rms_norm_eps: config.rms_norm_eps,
-            fc: mk(h, 2 * h, 0x201)?,
+            fc: mk(h, fc_in_mult * h, 0x201)?,
             w_q: mk(q_dim, h, 0x202)?,
             w_k: mk(kv_dim, h, 0x203)?,
             w_v: mk(kv_dim, h, 0x204)?,
@@ -108,7 +124,26 @@ impl EagleDraftModel {
             num_heads,
             num_kv_heads,
             head_dim,
+            is_eagle3,
         })
+    }
+
+    /// Deterministic synthetic EAGLE-2 draft model matching `config` for testing & benchmarks.
+    pub fn from_synthetic(
+        config: &ModelConfig,
+        backend: Arc<dyn ComputeBackend>,
+        seed: u64,
+    ) -> Result<Self> {
+        Self::from_synthetic_with_fc_in(config, backend, seed, 2, false)
+    }
+
+    /// Deterministic synthetic EAGLE-3 draft model (`fc: 3*H -> H`) matching `config` for testing.
+    pub fn from_synthetic_eagle3(
+        config: &ModelConfig,
+        backend: Arc<dyn ComputeBackend>,
+        seed: u64,
+    ) -> Result<Self> {
+        Self::from_synthetic_with_fc_in(config, backend, seed, 3, true)
     }
 
     /// Loads an EAGLE-2 / EAGLE-3 safetensors checkpoint directory, falling back to synthetic
@@ -140,6 +175,7 @@ impl EagleDraftModel {
         if let Some(t) = find_tensor(&["fc.weight", "model.fc.weight"], true)? {
             model.fc = Linear::from_dense(t, None, ParallelMode::Replicated)?;
         }
+        model.is_eagle3 = model.fc.in_features >= 3 * model.hidden_size;
         if let Some(t) = find_tensor(&[
             "midlayer.self_attn.q_proj.weight",
             "model.layers.0.self_attn.q_proj.weight",
@@ -233,11 +269,40 @@ impl EagleDraftModel {
 
         let fc_in_dim = self.fc.in_features;
         let mut fused_f32 = vec![0.0f32; fc_in_dim];
-        for i in 0..h.min(fc_in_dim) {
-            fused_f32[i] = read_f32_elem(&emb_bytes, i, comp_dt);
-        }
-        for i in 0..h.min(fc_in_dim.saturating_sub(h)) {
-            fused_f32[h + i] = prev_hidden_f32.get(i).copied().unwrap_or(0.0);
+        let mut add_emb_to_hid = false;
+        if fc_in_dim >= 4 * h {
+            // EAGLE-3 [emb(h), tap0(h), tap1(h), tap2(h)] -> H
+            for i in 0..h {
+                fused_f32[i] = read_f32_elem(&emb_bytes, i, comp_dt);
+            }
+            if prev_hidden_f32.len() >= 3 * h {
+                fused_f32[h..h + 3 * h].copy_from_slice(&prev_hidden_f32[..3 * h]);
+            } else {
+                for rep in 0..3 {
+                    for i in 0..h.min(prev_hidden_f32.len()) {
+                        fused_f32[h + rep * h + i] = prev_hidden_f32[i];
+                    }
+                }
+            }
+        } else if fc_in_dim >= 3 * h {
+            // EAGLE-3 3-layer feature fusion [tap0, tap1, tap2] -> H (+ residual token embedding)
+            if prev_hidden_f32.len() >= 3 * h {
+                fused_f32[..3 * h].copy_from_slice(&prev_hidden_f32[..3 * h]);
+            } else {
+                for rep in 0..3 {
+                    for i in 0..h.min(prev_hidden_f32.len()) {
+                        fused_f32[rep * h + i] = prev_hidden_f32[i];
+                    }
+                }
+            }
+            add_emb_to_hid = true;
+        } else {
+            for i in 0..h.min(fc_in_dim) {
+                fused_f32[i] = read_f32_elem(&emb_bytes, i, comp_dt);
+            }
+            for i in 0..h.min(fc_in_dim.saturating_sub(h)) {
+                fused_f32[h + i] = prev_hidden_f32.get(i).copied().unwrap_or(0.0);
+            }
         }
 
         let in_f32_t = b.from_host_bytes(
@@ -256,6 +321,9 @@ impl EagleDraftModel {
         b.begin_step()?;
         let mut hid = b.alloc(Shape::new(&[1, h])?, comp_dt)?;
         self.fc.forward(b, &comm, &in_dt_t, &mut hid)?;
+        if add_emb_to_hid {
+            b.add_inplace(&mut hid, &emb_t)?;
+        }
 
         let q_dim = self.num_heads * self.head_dim;
         let kv_dim = self.num_kv_heads * self.head_dim;
@@ -412,101 +480,115 @@ impl EagleDraftModel {
             parent_probs: Vec::new(),
         }];
 
-        let mut frontier: Vec<usize> = vec![0];
-        for d in 1..=depth {
-            if nodes.len() >= max_nodes || frontier.is_empty() {
-                break;
+        #[derive(Clone, Copy)]
+        struct FrontierNode {
+            score: f32,
+            node_idx: usize,
+        }
+        impl PartialEq for FrontierNode {
+            fn eq(&self, other: &Self) -> bool {
+                self.score == other.score && self.node_idx == other.node_idx
             }
-            struct Cand {
-                parent_idx: usize,
-                tok: u32,
-                score: f32,
-                hidden: Vec<f32>,
-                kv_chain: Vec<(Vec<f32>, Vec<f32>)>,
-                probs: Vec<f32>,
+        }
+        impl Eq for FrontierNode {}
+        impl PartialOrd for FrontierNode {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
             }
-            let mut cands: Vec<Cand> = Vec::new();
-            for &p_idx in &frontier {
-                let (ptok, phid, pkvs, pscore) = (
-                    nodes[p_idx].token_id,
-                    nodes[p_idx].hidden.clone(),
-                    nodes[p_idx].kv_chain.clone(),
-                    nodes[p_idx].cum_logprob,
-                );
-                let (next_h, raw_logits, k_cur, v_cur) =
-                    self.forward_single_step(ptok, &phid, &pkvs)?;
-                let max_l = raw_logits
-                    .iter()
-                    .copied()
-                    .filter(|v| v.is_finite())
-                    .fold(f32::NEG_INFINITY, f32::max);
-                let mut probs = vec![0.0f32; self.vocab_size];
-                let mut sum = 0.0f32;
-                for (i, &l) in raw_logits.iter().enumerate() {
-                    if l.is_finite() {
-                        let e = ((l - max_l) * inv_t).exp();
-                        probs[i] = e;
-                        sum += e;
-                    }
-                }
-                if sum > 0.0 {
-                    for p in &mut probs {
-                        *p /= sum;
-                    }
-                } else if !probs.is_empty() {
-                    probs[0] = 1.0;
-                }
+        }
+        impl Ord for FrontierNode {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                self.score
+                    .partial_cmp(&other.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }
+        }
 
-                let mut ranked: Vec<(u32, f32)> = probs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &p)| (i as u32, p))
-                    .collect();
-                let take_k = top_k.min(ranked.len());
-                if take_k < ranked.len() {
-                    ranked.select_nth_unstable_by(take_k, |a, b| {
-                        b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
-                    });
-                    ranked.truncate(take_k);
+        let mut pq = BinaryHeap::new();
+        pq.push(FrontierNode {
+            score: 0.0,
+            node_idx: 0,
+        });
+
+        while nodes.len() < max_nodes {
+            let Some(FrontierNode { node_idx: p_idx, .. }) = pq.pop() else {
+                break;
+            };
+            let p_depth = nodes[p_idx].depth_off as usize;
+            if p_depth >= depth {
+                continue;
+            }
+            let (ptok, phid, pkvs, pscore) = (
+                nodes[p_idx].token_id,
+                nodes[p_idx].hidden.clone(),
+                nodes[p_idx].kv_chain.clone(),
+                nodes[p_idx].cum_logprob,
+            );
+            let (next_h, raw_logits, k_cur, v_cur) =
+                self.forward_single_step(ptok, &phid, &pkvs)?;
+            let max_l = raw_logits
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite())
+                .fold(f32::NEG_INFINITY, f32::max);
+            let mut probs = vec![0.0f32; self.vocab_size];
+            let mut sum = 0.0f32;
+            for (i, &l) in raw_logits.iter().enumerate() {
+                if l.is_finite() {
+                    let e = ((l - max_l) * inv_t).exp();
+                    probs[i] = e;
+                    sum += e;
                 }
-                ranked.sort_unstable_by(|a, b| {
+            }
+            if sum > 0.0 {
+                for p in &mut probs {
+                    *p /= sum;
+                }
+            } else if !probs.is_empty() {
+                probs[0] = 1.0;
+            }
+
+            let mut ranked: Vec<(u32, f32)> = probs
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| (i as u32, p))
+                .collect();
+            let take_k = top_k.min(ranked.len());
+            if take_k < ranked.len() {
+                ranked.select_nth_unstable_by(take_k, |a, b| {
                     b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
                 });
+                ranked.truncate(take_k);
+            }
+            ranked.sort_unstable_by(|a, b| {
+                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+            });
 
-                let mut child_kvs = pkvs;
-                child_kvs.push((k_cur, v_cur));
-                for (tok, p) in ranked {
-                    cands.push(Cand {
-                        parent_idx: p_idx,
-                        tok,
-                        score: pscore + p.max(1e-12).ln(),
-                        hidden: next_h.clone(),
-                        kv_chain: child_kvs.clone(),
-                        probs: probs.clone(),
+            let mut child_kvs = pkvs;
+            child_kvs.push((k_cur, v_cur));
+            let next_depth = (p_depth + 1) as i32;
+            for (tok, p) in ranked {
+                if nodes.len() >= max_nodes {
+                    break;
+                }
+                let child_score = pscore + p.max(1e-12).ln();
+                let id = nodes.len();
+                nodes.push(NodeMeta {
+                    token_id: tok,
+                    parent: p_idx as i32,
+                    depth_off: next_depth,
+                    cum_logprob: child_score,
+                    hidden: next_h.clone(),
+                    kv_chain: child_kvs.clone(),
+                    parent_probs: probs.clone(),
+                });
+                if (next_depth as usize) < depth {
+                    pq.push(FrontierNode {
+                        score: child_score,
+                        node_idx: id,
                     });
                 }
             }
-
-            cands.sort_unstable_by(|a, b| {
-                b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal)
-            });
-            let room = max_nodes - nodes.len();
-            let take = top_k.min(room).min(cands.len());
-            let mut next_frontier = Vec::with_capacity(take);
-            for cand in cands.into_iter().take(take) {
-                let id = nodes.len();
-                nodes.push(NodeMeta {
-                    token_id: cand.tok,
-                    parent: cand.parent_idx as i32,
-                    depth_off: d as i32,
-                    cum_logprob: cand.score,
-                    hidden: cand.hidden,
-                    kv_chain: cand.kv_chain,
-                    parent_probs: cand.probs,
-                });
-                next_frontier.push(id);
-            }
-            frontier = next_frontier;
         }
 
         let n = nodes.len();

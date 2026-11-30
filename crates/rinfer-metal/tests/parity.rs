@@ -1452,6 +1452,50 @@ mod metal_parity {
             assert!([900, 901].contains(&m_ids[2]), "mtl min_p picked {}", m_ids[2]);
             assert_eq!(c_ids, m_ids, "CPU and Metal SplitMix64 sampling mismatch for seed_base={seed_base}");
         }
+
+        // Large vocab (V=151936) Split-V + Rejection sampling parity (peaked + flat uniform)
+        let big_v = 151936usize;
+        let big_b = 3usize;
+        let mut big_logits = vec![-30.0f32; big_b * big_v];
+        big_logits[70001] = 7.5;
+        big_logits[123] = 7.1;
+        big_logits[big_v + 40000] = 6.2;
+        big_logits[big_v + 80000] = 5.9;
+        big_logits[big_v + 120000] = 5.4;
+        big_logits[big_v + 150000] = 4.9;
+        // Row 2 left flat -30.0 (all 151936 ties -> fallback Gumbel-Max over Split-V chunks)
+        let b_temps = vec![0.0f32, 0.85, 1.0];
+        let b_ks = vec![0u32, 4, 32];
+        let b_ps = vec![1.0f32, 0.95, 0.9];
+        let b_mps = vec![0.0f32, 0.05, 0.05];
+        let b_seeds = vec![11u64, 777, 999];
+        let cbl = upload_f32_as(&cpu, &big_logits, &[big_b, big_v], DType::F32);
+        let mbl = upload_f32_as(&mtl, &big_logits, &[big_b, big_v], DType::F32);
+        let mut cbo = cpu.alloc_zeros(Shape::from_dims(&[big_b]), DType::U32).unwrap();
+        let mut mbo = mtl.alloc_zeros(Shape::from_dims(&[big_b]), DType::U32).unwrap();
+        cpu.sample_logits(
+            &cbl,
+            &cpu.from_host_bytes(bytemuck::cast_slice(&b_temps), Shape::from_dims(&[big_b]), DType::F32).unwrap(),
+            &cpu.from_host_bytes(bytemuck::cast_slice(&b_ks), Shape::from_dims(&[big_b]), DType::U32).unwrap(),
+            &cpu.from_host_bytes(bytemuck::cast_slice(&b_ps), Shape::from_dims(&[big_b]), DType::F32).unwrap(),
+            &cpu.from_host_bytes(bytemuck::cast_slice(&b_mps), Shape::from_dims(&[big_b]), DType::F32).unwrap(),
+            &cpu.from_host_bytes(bytemuck::cast_slice(&b_seeds), Shape::from_dims(&[big_b]), DType::I64).unwrap(),
+            &mut cbo,
+        ).unwrap();
+        mtl.sample_logits(
+            &mbl,
+            &mtl.from_host_bytes(bytemuck::cast_slice(&b_temps), Shape::from_dims(&[big_b]), DType::F32).unwrap(),
+            &mtl.from_host_bytes(bytemuck::cast_slice(&b_ks), Shape::from_dims(&[big_b]), DType::U32).unwrap(),
+            &mtl.from_host_bytes(bytemuck::cast_slice(&b_ps), Shape::from_dims(&[big_b]), DType::F32).unwrap(),
+            &mtl.from_host_bytes(bytemuck::cast_slice(&b_mps), Shape::from_dims(&[big_b]), DType::F32).unwrap(),
+            &mtl.from_host_bytes(bytemuck::cast_slice(&b_seeds), Shape::from_dims(&[big_b]), DType::I64).unwrap(),
+            &mut mbo,
+        ).unwrap();
+        let c_big: Vec<u32> = bytemuck::cast_slice(&cpu.copy_to_host(&cbo).unwrap()).to_vec();
+        let m_big: Vec<u32> = bytemuck::cast_slice(&mtl.copy_to_host(&mbo).unwrap()).to_vec();
+        assert_eq!(m_big[0], 70001);
+        assert_eq!(m_big[1], c_big[1], "peaked V=151936 exact parity");
+        assert!((m_big[2] as usize) < big_v);
     }
 
     #[test]
@@ -1669,6 +1713,613 @@ mod metal_parity {
                     diff < tol,
                     "NVFP4 parity mismatch dt={dt} m={m}: diff={diff}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn parity_gptq_matmul_fast_and_gemm() {
+        let cpu = CpuBackend::new();
+        let mtl = MetalBackend::new(0).unwrap();
+
+        let n = 128usize;
+        let k = 128usize;
+        let gs = 32usize;
+        let k8 = k / 8;
+        let n8 = n / 8;
+        let groups = k / gs;
+
+        let qw: Vec<u32> = (0..k8 * n)
+            .map(|i| (i as u32).wrapping_mul(2246822519).wrapping_add(0x13579BDF))
+            .collect();
+        let qz: Vec<u32> = (0..groups * n8)
+            .map(|i| (i as u32).wrapping_mul(3266489917) & 0x77777777)
+            .collect();
+        let sc_vals: Vec<f32> = (0..groups * n)
+            .map(|i| 0.02 + ((i % 13) as f32) * 0.005)
+            .collect();
+        let gidx_vals: Vec<i32> = (0..k).map(|i| ((i * 7) % groups) as i32).collect();
+
+        for dt in [DType::F16, DType::BF16] {
+            let cw = QuantizedTensor::GptqInt4 {
+                qweight: cpu
+                    .from_host_bytes(bytemuck::cast_slice(&qw), Shape::from_dims(&[k8, n]), DType::U32)
+                    .unwrap(),
+                qzeros: cpu
+                    .from_host_bytes(bytemuck::cast_slice(&qz), Shape::from_dims(&[groups, n8]), DType::U32)
+                    .unwrap(),
+                scales: upload_f32_as(&cpu, &sc_vals, &[groups, n], dt),
+                g_idx: None,
+                group_size: gs,
+                out_features: n,
+                in_features: k,
+            };
+            let mw = QuantizedTensor::GptqInt4 {
+                qweight: mtl
+                    .from_host_bytes(bytemuck::cast_slice(&qw), Shape::from_dims(&[k8, n]), DType::U32)
+                    .unwrap(),
+                qzeros: mtl
+                    .from_host_bytes(bytemuck::cast_slice(&qz), Shape::from_dims(&[groups, n8]), DType::U32)
+                    .unwrap(),
+                scales: upload_f32_as(&mtl, &sc_vals, &[groups, n], dt),
+                g_idx: None,
+                group_size: gs,
+                out_features: n,
+                in_features: k,
+            };
+
+            for m in [1usize, 4, 8, 64] {
+                let a_vals: Vec<f32> = (0..m * k)
+                    .map(|i| ((i % 29) as f32 - 14.0) * 0.04)
+                    .collect();
+                let ca = upload_f32_as(&cpu, &a_vals, &[m, k], dt);
+                let ma = upload_f32_as(&mtl, &a_vals, &[m, k], dt);
+                let mut co = cpu.alloc_zeros(Shape::from_dims(&[m, n]), dt).unwrap();
+                let mut mo = mtl.alloc_zeros(Shape::from_dims(&[m, n]), dt).unwrap();
+                cpu.quant_matmul(&ca, &cw, &mut co).unwrap();
+                mtl.quant_matmul(&ma, &mw, &mut mo).unwrap();
+                let diff = max_abs_diff(&cpu, &mtl, &co, &mo);
+                assert!(
+                    diff < 5e-2,
+                    "GPTQ parity mismatch dt={dt} m={m}: diff={diff}"
+                );
+            }
+
+            // Also verify desc_act (g_idx = Some) with M=64 GEMM path
+            let cw_gi = QuantizedTensor::GptqInt4 {
+                qweight: cpu
+                    .from_host_bytes(bytemuck::cast_slice(&qw), Shape::from_dims(&[k8, n]), DType::U32)
+                    .unwrap(),
+                qzeros: cpu
+                    .from_host_bytes(bytemuck::cast_slice(&qz), Shape::from_dims(&[groups, n8]), DType::U32)
+                    .unwrap(),
+                scales: upload_f32_as(&cpu, &sc_vals, &[groups, n], dt),
+                g_idx: Some(
+                    cpu.from_host_bytes(bytemuck::cast_slice(&gidx_vals), Shape::from_dims(&[k]), DType::I32)
+                        .unwrap(),
+                ),
+                group_size: gs,
+                out_features: n,
+                in_features: k,
+            };
+            let mw_gi = QuantizedTensor::GptqInt4 {
+                qweight: mtl
+                    .from_host_bytes(bytemuck::cast_slice(&qw), Shape::from_dims(&[k8, n]), DType::U32)
+                    .unwrap(),
+                qzeros: mtl
+                    .from_host_bytes(bytemuck::cast_slice(&qz), Shape::from_dims(&[groups, n8]), DType::U32)
+                    .unwrap(),
+                scales: upload_f32_as(&mtl, &sc_vals, &[groups, n], dt),
+                g_idx: Some(
+                    mtl.from_host_bytes(bytemuck::cast_slice(&gidx_vals), Shape::from_dims(&[k]), DType::I32)
+                        .unwrap(),
+                ),
+                group_size: gs,
+                out_features: n,
+                in_features: k,
+            };
+            let a_vals: Vec<f32> = (0..64 * k).map(|i| ((i % 19) as f32 - 9.0) * 0.05).collect();
+            let ca = upload_f32_as(&cpu, &a_vals, &[64, k], dt);
+            let ma = upload_f32_as(&mtl, &a_vals, &[64, k], dt);
+            let mut co = cpu.alloc_zeros(Shape::from_dims(&[64, n]), dt).unwrap();
+            let mut mo = mtl.alloc_zeros(Shape::from_dims(&[64, n]), dt).unwrap();
+            cpu.quant_matmul(&ca, &cw_gi, &mut co).unwrap();
+            mtl.quant_matmul(&ma, &mw_gi, &mut mo).unwrap();
+            let diff = max_abs_diff(&cpu, &mtl, &co, &mo);
+            assert!(diff < 5e-2, "GPTQ desc_act M=64 dt={dt} diff={diff}");
+        }
+    }
+
+    #[test]
+    fn parity_prefill_flash_mma() {
+        let cpu = CpuBackend::new();
+        let mtl = MetalBackend::new(0).unwrap();
+
+        let num_q_heads = 4usize;
+        let num_kv_heads = 2usize;
+        let block_size = 16usize;
+        let num_blocks = 12usize;
+        // Seq 0: prefix 16 + query 40 = 56 tokens (4 blocks: 0..4)
+        // Seq 1: prefix 8 + query 24 = 32 tokens (2 blocks: 4..6)
+        let q0_len = 40usize;
+        let q1_len = 24usize;
+        let total_q = q0_len + q1_len; // 64 (>= 16 triggers MMA prefill)
+        let qs = [0i32, q0_len as i32, total_q as i32];
+        let sl = [56i32, 32];
+        let bt = [
+            0i32, 1, 2, 3,
+            4, 5, 0, 0,
+        ];
+        let mut slots = Vec::with_capacity(56 + 32);
+        for p in 0..56usize {
+            slots.push((bt[p / block_size] as usize * block_size + (p % block_size)) as i32);
+        }
+        for p in 0..32usize {
+            slots.push((bt[4 + p / block_size] as usize * block_size + (p % block_size)) as i32);
+        }
+
+        for head_dim in [64usize, 128] {
+            let scale = 1.0f32 / (head_dim as f32).sqrt();
+            for kv_dt in [DType::BF16, DType::F16] {
+                let n_kv_tok = 56 + 32;
+                let k_data: Vec<f32> = (0..n_kv_tok * num_kv_heads * head_dim)
+                    .map(|i| ((i % 37) as f32 - 18.0) * 0.04)
+                    .collect();
+                let v_data: Vec<f32> = (0..n_kv_tok * num_kv_heads * head_dim)
+                    .map(|i| ((i % 31) as f32 - 15.0) * 0.04)
+                    .collect();
+                let q_data: Vec<f32> = (0..total_q * num_q_heads * head_dim)
+                    .map(|i| ((i % 41) as f32 - 20.0) * 0.04)
+                    .collect();
+
+                let mut c_kc = cpu
+                    .alloc_zeros(Shape::from_dims(&[num_blocks, num_kv_heads, block_size, head_dim]), kv_dt)
+                    .unwrap();
+                let mut c_vc = cpu
+                    .alloc_zeros(Shape::from_dims(&[num_blocks, num_kv_heads, block_size, head_dim]), kv_dt)
+                    .unwrap();
+                let ck = upload_f32_as(&cpu, &k_data, &[n_kv_tok, num_kv_heads, head_dim], kv_dt);
+                let cv = upload_f32_as(&cpu, &v_data, &[n_kv_tok, num_kv_heads, head_dim], kv_dt);
+                let c_sl_map = cpu
+                    .from_host_bytes(bytemuck::cast_slice(&slots), Shape::from_dims(&[n_kv_tok]), DType::I32)
+                    .unwrap();
+                cpu.reshape_and_cache(&ck, &cv, &mut c_kc, &mut c_vc, &c_sl_map, None)
+                    .unwrap();
+
+                let cq = upload_f32_as(&cpu, &q_data, &[total_q, num_q_heads, head_dim], kv_dt);
+                let c_bt = cpu
+                    .from_host_bytes(bytemuck::cast_slice(&bt), Shape::from_dims(&[2, 4]), DType::I32)
+                    .unwrap();
+                let c_qs = cpu
+                    .from_host_bytes(bytemuck::cast_slice(&qs), Shape::from_dims(&[3]), DType::I32)
+                    .unwrap();
+                let c_sl = cpu
+                    .from_host_bytes(bytemuck::cast_slice(&sl), Shape::from_dims(&[2]), DType::I32)
+                    .unwrap();
+                let mut c_out = cpu
+                    .alloc_zeros(Shape::from_dims(&[total_q, num_q_heads, head_dim]), kv_dt)
+                    .unwrap();
+                cpu.paged_attention_prefill(
+                    &cq,
+                    &c_kc,
+                    &c_vc,
+                    &c_bt,
+                    &c_qs,
+                    &c_sl,
+                    scale,
+                    Some(32),
+                    Some(25.0),
+                    None,
+                    &mut c_out,
+                )
+                .unwrap();
+
+                mtl.begin_step().unwrap();
+                let mut m_kc = mtl
+                    .alloc_zeros(Shape::from_dims(&[num_blocks, num_kv_heads, block_size, head_dim]), kv_dt)
+                    .unwrap();
+                let mut m_vc = mtl
+                    .alloc_zeros(Shape::from_dims(&[num_blocks, num_kv_heads, block_size, head_dim]), kv_dt)
+                    .unwrap();
+                let mk = upload_f32_as(&mtl, &k_data, &[n_kv_tok, num_kv_heads, head_dim], kv_dt);
+                let mv = upload_f32_as(&mtl, &v_data, &[n_kv_tok, num_kv_heads, head_dim], kv_dt);
+                let m_sl_map = mtl
+                    .from_host_bytes(bytemuck::cast_slice(&slots), Shape::from_dims(&[n_kv_tok]), DType::I32)
+                    .unwrap();
+                mtl.reshape_and_cache(&mk, &mv, &mut m_kc, &mut m_vc, &m_sl_map, None)
+                    .unwrap();
+
+                let mq = upload_f32_as(&mtl, &q_data, &[total_q, num_q_heads, head_dim], kv_dt);
+                let m_bt = mtl
+                    .from_host_bytes(bytemuck::cast_slice(&bt), Shape::from_dims(&[2, 4]), DType::I32)
+                    .unwrap();
+                let m_qs = mtl
+                    .from_host_bytes(bytemuck::cast_slice(&qs), Shape::from_dims(&[3]), DType::I32)
+                    .unwrap();
+                let m_sl = mtl
+                    .from_host_bytes(bytemuck::cast_slice(&sl), Shape::from_dims(&[2]), DType::I32)
+                    .unwrap();
+                let mut m_out = mtl
+                    .alloc_zeros(Shape::from_dims(&[total_q, num_q_heads, head_dim]), kv_dt)
+                    .unwrap();
+                mtl.paged_attention_prefill(
+                    &mq,
+                    &m_kc,
+                    &m_vc,
+                    &m_bt,
+                    &m_qs,
+                    &m_sl,
+                    scale,
+                    Some(32),
+                    Some(25.0),
+                    None,
+                    &mut m_out,
+                )
+                .unwrap();
+                mtl.end_step_and_sync().unwrap();
+
+                let diff = max_abs_diff(&cpu, &mtl, &c_out, &m_out);
+                assert!(
+                    diff < 3e-2,
+                    "prefill_flash_mma mismatch hd={head_dim} dt={kv_dt}: diff={diff}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parity_fused_qkv_norm_rope_cache() {
+        let cpu = CpuBackend::new();
+        let mtl = MetalBackend::new(0).unwrap();
+
+        let t = 5usize;
+        let num_q_heads = 4usize;
+        let num_kv_heads = 2usize;
+        let head_dim = 64usize;
+        let block_size = 16usize;
+        let num_blocks = 2usize;
+        let q_dim = num_q_heads * head_dim;
+        let kv_dim = num_kv_heads * head_dim;
+        let total_dim = q_dim + 2 * kv_dim;
+
+        let qkv_vals: Vec<f32> = (0..t * total_dim)
+            .map(|i| ((i % 43) as f32 - 21.0) * 0.05)
+            .collect();
+        let qn_vals: Vec<f32> = (0..head_dim).map(|i| 0.9 + (i as f32) * 0.005).collect();
+        let kn_vals: Vec<f32> = (0..head_dim).map(|i| 1.1 - (i as f32) * 0.004).collect();
+        let pos_vals = [0i32, 128, 512, 1024, 4096];
+        let slot_vals = [0i32, 3, -1, 17, 29];
+        let rope = RopeConfig {
+            theta: 500000.0,
+            rotary_dim: head_dim,
+            style: RopeStyle::NeoX,
+            scaling: rinfer_core::RopeScaling::None,
+        };
+        let temp_tuning = Some((0.1f32, 256.0f32));
+        let kv_scale = Some((1.25f32, 0.8f32));
+
+        for dt in [DType::F32, DType::BF16] {
+            // CPU unfused reference + CPU fused vs Metal fused
+            let c_qkv = upload_f32_as(&cpu, &qkv_vals, &[t, total_dim], dt);
+            let c_qn = upload_f32_as(&cpu, &qn_vals, &[head_dim], dt);
+            let c_kn = upload_f32_as(&cpu, &kn_vals, &[head_dim], dt);
+            let c_pos = cpu
+                .from_host_bytes(bytemuck::cast_slice(&pos_vals), Shape::from_dims(&[t]), DType::I32)
+                .unwrap();
+            let c_slot = cpu
+                .from_host_bytes(bytemuck::cast_slice(&slot_vals), Shape::from_dims(&[t]), DType::I32)
+                .unwrap();
+
+            // 1) CPU reference pipeline
+            let mut ref_q = cpu.alloc_zeros(Shape::from_dims(&[t, q_dim]), dt).unwrap();
+            let mut ref_k = cpu.alloc_zeros(Shape::from_dims(&[t, kv_dim]), dt).unwrap();
+            let mut ref_v = cpu.alloc_zeros(Shape::from_dims(&[t, kv_dim]), dt).unwrap();
+            cpu.split_qkv(&c_qkv, q_dim, kv_dim, kv_dim, &mut ref_q, &mut ref_k, &mut ref_v).unwrap();
+            let mut ref_q3 = ref_q.view_reshape(&[t, num_q_heads, head_dim]).unwrap();
+            let mut ref_k3 = ref_k.view_reshape(&[t, num_kv_heads, head_dim]).unwrap();
+            let ref_v3 = ref_v.view_reshape(&[t, num_kv_heads, head_dim]).unwrap();
+            cpu.qk_norm_rope(&mut ref_q3, &mut ref_k3, Some(&c_qn), Some(&c_kn), &c_pos, &rope, 1e-6).unwrap();
+            // Manual temperature tuning on ref_q3
+            let rb = cpu.copy_to_host(&ref_q3).unwrap();
+            let mut scaled = vec![0u8; rb.len()];
+            for ti in 0..t {
+                let p = pos_vals[ti] as f32;
+                let mult = 1.0 + 0.1f32 * (((p + 1.0) / 256.0f32).floor().max(1.0)).ln().max(0.0);
+                for elem in 0..q_dim {
+                    let idx = ti * q_dim + elem;
+                    rinfer_core::write_f32_elem(&mut scaled, idx, dt, rinfer_core::read_f32_elem(&rb, idx, dt) * mult);
+                }
+            }
+            ref_q3 = cpu.from_host_bytes(&scaled, Shape::from_dims(&[t, num_q_heads, head_dim]), dt).unwrap();
+            let mut ref_kc = cpu
+                .alloc_zeros(Shape::from_dims(&[num_blocks, num_kv_heads, block_size, head_dim]), DType::F8E4M3)
+                .unwrap();
+            let mut ref_vc = cpu
+                .alloc_zeros(Shape::from_dims(&[num_blocks, num_kv_heads, block_size, head_dim]), DType::F8E4M3)
+                .unwrap();
+            cpu.reshape_and_cache(&ref_k3, &ref_v3, &mut ref_kc, &mut ref_vc, &c_slot, kv_scale).unwrap();
+
+            // 2) CPU fused
+            let mut cf_q = cpu.alloc_zeros(Shape::from_dims(&[t, num_q_heads, head_dim]), dt).unwrap();
+            let mut cf_kc = cpu
+                .alloc_zeros(Shape::from_dims(&[num_blocks, num_kv_heads, block_size, head_dim]), DType::F8E4M3)
+                .unwrap();
+            let mut cf_vc = cpu
+                .alloc_zeros(Shape::from_dims(&[num_blocks, num_kv_heads, block_size, head_dim]), DType::F8E4M3)
+                .unwrap();
+            cpu.fused_qkv_norm_rope_cache(
+                &c_qkv,
+                Some(&c_qn),
+                Some(&c_kn),
+                &c_pos,
+                &c_slot,
+                &rope,
+                1e-6,
+                temp_tuning,
+                kv_scale,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                &mut cf_q,
+                &mut cf_kc,
+                &mut cf_vc,
+            )
+            .unwrap();
+
+            // 3) Metal fused
+            let m_qkv = upload_f32_as(&mtl, &qkv_vals, &[t, total_dim], dt);
+            let m_qn = upload_f32_as(&mtl, &qn_vals, &[head_dim], dt);
+            let m_kn = upload_f32_as(&mtl, &kn_vals, &[head_dim], dt);
+            let m_pos = mtl
+                .from_host_bytes(bytemuck::cast_slice(&pos_vals), Shape::from_dims(&[t]), DType::I32)
+                .unwrap();
+            let m_slot = mtl
+                .from_host_bytes(bytemuck::cast_slice(&slot_vals), Shape::from_dims(&[t]), DType::I32)
+                .unwrap();
+            let mut mf_q = mtl.alloc_zeros(Shape::from_dims(&[t, num_q_heads, head_dim]), dt).unwrap();
+            let mut mf_kc = mtl
+                .alloc_zeros(Shape::from_dims(&[num_blocks, num_kv_heads, block_size, head_dim]), DType::F8E4M3)
+                .unwrap();
+            let mut mf_vc = mtl
+                .alloc_zeros(Shape::from_dims(&[num_blocks, num_kv_heads, block_size, head_dim]), DType::F8E4M3)
+                .unwrap();
+            mtl.fused_qkv_norm_rope_cache(
+                &m_qkv,
+                Some(&m_qn),
+                Some(&m_kn),
+                &m_pos,
+                &m_slot,
+                &rope,
+                1e-6,
+                temp_tuning,
+                kv_scale,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                &mut mf_q,
+                &mut mf_kc,
+                &mut mf_vc,
+            )
+            .unwrap();
+
+            let q_tol = if dt == DType::F32 { 1e-3 } else { 2e-2 };
+            let r_bytes = cpu.copy_to_host(&ref_q3).unwrap();
+            let c_bytes = cpu.copy_to_host(&cf_q).unwrap();
+            let q_ref_diff = (0..ref_q3.numel())
+                .map(|i| (rinfer_core::read_f32_elem(&r_bytes, i, dt) - rinfer_core::read_f32_elem(&c_bytes, i, dt)).abs())
+                .fold(0.0f32, f32::max);
+            let q_mtl_diff = max_abs_diff(&cpu, &mtl, &cf_q, &mf_q);
+            let kc_mtl_diff = max_abs_diff(&cpu, &mtl, &cf_kc, &mf_kc);
+            let vc_mtl_diff = max_abs_diff(&cpu, &mtl, &cf_vc, &mf_vc);
+            assert!(q_ref_diff < q_tol, "cpu fused Q diff={q_ref_diff}");
+            assert!(q_mtl_diff < q_tol, "metal fused Q dt={dt} diff={q_mtl_diff}");
+            assert!(kc_mtl_diff < 2e-1, "metal fused K_cache dt={dt} diff={kc_mtl_diff}");
+            assert!(vc_mtl_diff < 2e-1, "metal fused V_cache dt={dt} diff={vc_mtl_diff}");
+        }
+    }
+
+    #[test]
+    fn parity_turboquant3_kv_attention() {
+        let cpu = CpuBackend::new();
+        let mtl = MetalBackend::new(0).unwrap();
+
+        let num_q_heads = 4usize;
+        let num_kv_heads = 2usize;
+        let block_size = 16usize;
+        let num_blocks = 4usize;
+        let ctx_len = 48usize;
+        let bt = [0i32, 1, 2];
+        let slots: Vec<i32> = (0..ctx_len)
+            .map(|p| bt[p / block_size] * block_size as i32 + (p % block_size) as i32)
+            .collect();
+
+        for head_dim in [64usize, 128] {
+            let scale = 1.0f32 / (head_dim as f32).sqrt();
+            let kr = rinfer_core::tq3_k_row_bytes(head_dim);
+            let vr = rinfer_core::tq3_v_row_bytes(head_dim);
+            let prand = |idx: usize, salt: u32| -> f32 {
+                let mut x = (idx as u32)
+                    .wrapping_mul(2_654_435_761)
+                    .wrapping_add(salt.wrapping_mul(2_246_822_519));
+                x = (x ^ (x >> 16)).wrapping_mul(0x45d9_f3b);
+                x ^= x >> 16;
+                let u1 = ((x & 0xFFFF) as f32 / 32768.0) - 1.0;
+                let u2 = (((x >> 16) & 0xFFFF) as f32 / 32768.0) - 1.0;
+                (u1 + u2) * 0.7
+            };
+            let k_vals: Vec<f32> = (0..ctx_len * num_kv_heads * head_dim)
+                .map(|i| prand(i, 1))
+                .collect();
+            let v_vals: Vec<f32> = (0..ctx_len * num_kv_heads * head_dim)
+                .map(|i| prand(i, 2))
+                .collect();
+            let q_vals: Vec<f32> = (0..ctx_len * num_q_heads * head_dim)
+                .map(|i| {
+                    let qh = (i / head_dim) % num_q_heads;
+                    let h_kv = qh / (num_q_heads / num_kv_heads);
+                    let d = i % head_dim;
+                    // Partially align query with key 5 so softmax focuses cleanly like real attention
+                    let k5 = k_vals[(5 * num_kv_heads + h_kv) * head_dim + d];
+                    1.2 * k5 + 0.4 * prand(i, 3)
+                })
+                .collect();
+
+            // Exact FP32 reference for cosine-similarity check
+            let mut ref_kc = cpu
+                .alloc_zeros(Shape::from_dims(&[num_blocks, num_kv_heads, block_size, head_dim]), DType::F32)
+                .unwrap();
+            let mut ref_vc = cpu
+                .alloc_zeros(Shape::from_dims(&[num_blocks, num_kv_heads, block_size, head_dim]), DType::F32)
+                .unwrap();
+            let rk = upload_f32_as(&cpu, &k_vals, &[ctx_len, num_kv_heads, head_dim], DType::F32);
+            let rv = upload_f32_as(&cpu, &v_vals, &[ctx_len, num_kv_heads, head_dim], DType::F32);
+            let r_slots = cpu
+                .from_host_bytes(bytemuck::cast_slice(&slots), Shape::from_dims(&[ctx_len]), DType::I32)
+                .unwrap();
+            cpu.reshape_and_cache(&rk, &rv, &mut ref_kc, &mut ref_vc, &r_slots, None)
+                .unwrap();
+            let rq = upload_f32_as(&cpu, &q_vals[..num_q_heads * head_dim], &[1, num_q_heads, head_dim], DType::F32);
+            let rbt = cpu.from_host_bytes(bytemuck::cast_slice(&bt), Shape::from_dims(&[1, 3]), DType::I32).unwrap();
+            let rcl = cpu.from_host_bytes(bytemuck::cast_slice(&[ctx_len as i32]), Shape::from_dims(&[1]), DType::I32).unwrap();
+            let mut r_dec = cpu.alloc_zeros(Shape::from_dims(&[1, num_q_heads, head_dim]), DType::F32).unwrap();
+            cpu.paged_attention_decode(&rq, &ref_kc, &ref_vc, &rbt, &rcl, scale, None, None, None, &mut r_dec).unwrap();
+            let ref_bytes = cpu.copy_to_host(&r_dec).unwrap();
+            let ref_f32: &[f32] = bytemuck::cast_slice(&ref_bytes);
+
+            for dt in [DType::F32, DType::BF16] {
+                let mut c_kc = cpu
+                    .alloc_zeros(Shape::from_dims(&[num_blocks, num_kv_heads, block_size, kr]), DType::U8)
+                    .unwrap();
+                let mut c_vc = cpu
+                    .alloc_zeros(Shape::from_dims(&[num_blocks, num_kv_heads, block_size, vr]), DType::U8)
+                    .unwrap();
+                let ck = upload_f32_as(&cpu, &k_vals, &[ctx_len, num_kv_heads, head_dim], dt);
+                let cv = upload_f32_as(&cpu, &v_vals, &[ctx_len, num_kv_heads, head_dim], dt);
+                cpu.reshape_and_cache_tq3(&ck, &cv, &mut c_kc, &mut c_vc, &r_slots, head_dim).unwrap();
+                let cq = upload_f32_as(&cpu, &q_vals, &[ctx_len, num_q_heads, head_dim], dt);
+                let cq_dec = upload_f32_as(&cpu, &q_vals[..num_q_heads * head_dim], &[1, num_q_heads, head_dim], dt);
+                let c_qs = cpu.from_host_bytes(bytemuck::cast_slice(&[0i32, ctx_len as i32]), Shape::from_dims(&[2]), DType::I32).unwrap();
+                let mut c_pref = cpu.alloc_zeros(Shape::from_dims(&[ctx_len, num_q_heads, head_dim]), dt).unwrap();
+                let mut c_dec = cpu.alloc_zeros(Shape::from_dims(&[1, num_q_heads, head_dim]), dt).unwrap();
+                cpu.paged_attention_tq3_prefill(&cq, &c_kc, &c_vc, &rbt, &c_qs, &rcl, head_dim, scale, None, None, &mut c_pref).unwrap();
+                cpu.paged_attention_tq3_decode(&cq_dec, &c_kc, &c_vc, &rbt, &rcl, head_dim, scale, None, None, &mut c_dec).unwrap();
+
+                mtl.begin_step().unwrap();
+                let mut m_kc = mtl
+                    .alloc_zeros(Shape::from_dims(&[num_blocks, num_kv_heads, block_size, kr]), DType::U8)
+                    .unwrap();
+                let mut m_vc = mtl
+                    .alloc_zeros(Shape::from_dims(&[num_blocks, num_kv_heads, block_size, vr]), DType::U8)
+                    .unwrap();
+                let mk = upload_f32_as(&mtl, &k_vals, &[ctx_len, num_kv_heads, head_dim], dt);
+                let mv = upload_f32_as(&mtl, &v_vals, &[ctx_len, num_kv_heads, head_dim], dt);
+                let m_slots = mtl.from_host_bytes(bytemuck::cast_slice(&slots), Shape::from_dims(&[ctx_len]), DType::I32).unwrap();
+                mtl.reshape_and_cache_tq3(&mk, &mv, &mut m_kc, &mut m_vc, &m_slots, head_dim).unwrap();
+                let mq = upload_f32_as(&mtl, &q_vals, &[ctx_len, num_q_heads, head_dim], dt);
+                let mq_dec = upload_f32_as(&mtl, &q_vals[..num_q_heads * head_dim], &[1, num_q_heads, head_dim], dt);
+                let mbt = mtl.from_host_bytes(bytemuck::cast_slice(&bt), Shape::from_dims(&[1, 3]), DType::I32).unwrap();
+                let mcl = mtl.from_host_bytes(bytemuck::cast_slice(&[ctx_len as i32]), Shape::from_dims(&[1]), DType::I32).unwrap();
+                let m_qs = mtl.from_host_bytes(bytemuck::cast_slice(&[0i32, ctx_len as i32]), Shape::from_dims(&[2]), DType::I32).unwrap();
+                let mut m_pref = mtl.alloc_zeros(Shape::from_dims(&[ctx_len, num_q_heads, head_dim]), dt).unwrap();
+                let mut m_dec = mtl.alloc_zeros(Shape::from_dims(&[1, num_q_heads, head_dim]), dt).unwrap();
+                mtl.paged_attention_tq3_prefill(&mq, &m_kc, &m_vc, &mbt, &m_qs, &mcl, head_dim, scale, None, None, &mut m_pref).unwrap();
+                mtl.paged_attention_tq3_decode(&mq_dec, &m_kc, &m_vc, &mbt, &mcl, head_dim, scale, None, None, &mut m_dec).unwrap();
+                mtl.end_step_and_sync().unwrap();
+
+                let tol = if dt == DType::F32 { 1e-3 } else { 2e-2 };
+                let pref_diff = max_abs_diff(&cpu, &mtl, &c_pref, &m_pref);
+                let dec_diff = max_abs_diff(&cpu, &mtl, &c_dec, &m_dec);
+                assert!(pref_diff < tol, "tq3 prefill hd={head_dim} dt={dt} diff={pref_diff}");
+                assert!(dec_diff < tol, "tq3 decode hd={head_dim} dt={dt} diff={dec_diff}");
+
+                // Cosine similarity vs exact FP32 attention
+                let mb = mtl.copy_to_host(&m_dec).unwrap();
+                let mut dot = 0.0f64;
+                let mut nr = 0.0f64;
+                let mut nm = 0.0f64;
+                for i in 0..num_q_heads * head_dim {
+                    let a = ref_f32[i] as f64;
+                    let b = rinfer_core::read_f32_elem(&mb, i, dt) as f64;
+                    dot += a * b;
+                    nr += a * a;
+                    nm += b * b;
+                }
+                let cos = dot / (nr.sqrt() * nm.sqrt()).max(1e-12);
+                assert!(cos > 0.96, "tq3 cosine similarity hd={head_dim} dt={dt} too low: {cos}");
+            }
+        }
+    }
+
+    #[test]
+    fn parity_cascade_attention_decode() {
+        let cpu = CpuBackend::new();
+        let mtl = MetalBackend::new(0).unwrap();
+
+        let num_seqs = 4usize;
+        let num_q_heads = 4usize;
+        let num_kv_heads = 2usize;
+        let block_size = 16usize;
+        let prefix_blocks = 4usize;
+        let prefix_len = prefix_blocks * block_size; // 64
+        let ctx_lens_v = [70i32, 80, 95, 112];
+        let max_blks = 8usize;
+        let num_blocks = 32usize;
+
+        // Shared prefix blocks [0,1,2,3], per-seq suffix blocks distinct
+        let mut bt = vec![0i32; num_seqs * max_blks];
+        let mut next_blk = 4i32;
+        for s in 0..num_seqs {
+            for b in 0..prefix_blocks {
+                bt[s * max_blks + b] = b as i32;
+            }
+            let needed = (ctx_lens_v[s] as usize).div_ceil(block_size);
+            for b in prefix_blocks..needed {
+                bt[s * max_blks + b] = next_blk;
+                next_blk += 1;
+            }
+        }
+        let shared_bt: Vec<i32> = (0..prefix_blocks as i32).collect();
+
+        for head_dim in [64usize, 128] {
+            let scale = 1.0f32 / (head_dim as f32).sqrt();
+            for dt in [DType::F32, DType::BF16] {
+                let kc_vals: Vec<f32> = (0..num_blocks * num_kv_heads * block_size * head_dim)
+                    .map(|i| ((i % 47) as f32 - 23.0) * 0.04)
+                    .collect();
+                let vc_vals: Vec<f32> = (0..num_blocks * num_kv_heads * block_size * head_dim)
+                    .map(|i| ((i % 53) as f32 - 26.0) * 0.04)
+                    .collect();
+                let q_vals: Vec<f32> = (0..num_seqs * num_q_heads * head_dim)
+                    .map(|i| ((i % 31) as f32 - 15.0) * 0.05)
+                    .collect();
+
+                // Standard CPU decode reference
+                let cq = upload_f32_as(&cpu, &q_vals, &[num_seqs, num_q_heads, head_dim], dt);
+                let ckc = upload_f32_as(&cpu, &kc_vals, &[num_blocks, num_kv_heads, block_size, head_dim], dt);
+                let cvc = upload_f32_as(&cpu, &vc_vals, &[num_blocks, num_kv_heads, block_size, head_dim], dt);
+                let cbt = cpu.from_host_bytes(bytemuck::cast_slice(&bt), Shape::from_dims(&[num_seqs, max_blks]), DType::I32).unwrap();
+                let ccl = cpu.from_host_bytes(bytemuck::cast_slice(&ctx_lens_v), Shape::from_dims(&[num_seqs]), DType::I32).unwrap();
+                let mut c_std = cpu.alloc_zeros(Shape::from_dims(&[num_seqs, num_q_heads, head_dim]), dt).unwrap();
+                cpu.paged_attention_decode(&cq, &ckc, &cvc, &cbt, &ccl, scale, None, Some(20.0), None, &mut c_std).unwrap();
+
+                // Metal Cascade Stage 1 + Stage 2
+                mtl.begin_step().unwrap();
+                let mq = upload_f32_as(&mtl, &q_vals, &[num_seqs, num_q_heads, head_dim], dt);
+                let mkc = upload_f32_as(&mtl, &kc_vals, &[num_blocks, num_kv_heads, block_size, head_dim], dt);
+                let mvc = upload_f32_as(&mtl, &vc_vals, &[num_blocks, num_kv_heads, block_size, head_dim], dt);
+                let mbt = mtl.from_host_bytes(bytemuck::cast_slice(&bt), Shape::from_dims(&[num_seqs, max_blks]), DType::I32).unwrap();
+                let mcl = mtl.from_host_bytes(bytemuck::cast_slice(&ctx_lens_v), Shape::from_dims(&[num_seqs]), DType::I32).unwrap();
+                let msbt = mtl.from_host_bytes(bytemuck::cast_slice(&shared_bt), Shape::from_dims(&[prefix_blocks]), DType::I32).unwrap();
+                let mut p_out = mtl.alloc_zeros(Shape::from_dims(&[num_seqs, num_q_heads, head_dim]), DType::F32).unwrap();
+                let mut p_lse = mtl.alloc_zeros(Shape::from_dims(&[num_seqs, num_q_heads]), DType::F32).unwrap();
+                let mut m_cas = mtl.alloc_zeros(Shape::from_dims(&[num_seqs, num_q_heads, head_dim]), dt).unwrap();
+                mtl.paged_attention_cascade_prefix(&mq, &mkc, &mvc, &msbt, prefix_len, scale, Some(20.0), None, &mut p_out, &mut p_lse).unwrap();
+                mtl.paged_attention_cascade_suffix_merge(&mq, &mkc, &mvc, &mbt, &mcl, prefix_len, &p_out, &p_lse, scale, Some(20.0), None, &mut m_cas).unwrap();
+                mtl.end_step_and_sync().unwrap();
+
+                let diff = max_abs_diff(&cpu, &mtl, &c_std, &m_cas);
+                let tol = if dt == DType::F32 { 1e-4 } else { 2e-2 };
+                assert!(diff < tol, "cascade mismatch hd={head_dim} dt={dt} diff={diff}");
             }
         }
     }

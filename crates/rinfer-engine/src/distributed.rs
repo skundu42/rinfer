@@ -1,7 +1,7 @@
 use crossbeam_channel::{bounded, Receiver, Sender};
 use rinfer_core::{
-    Communicator, ComputeBackend, DType, DeviceId, LocalChannelComm, Result, RinferError,
-    SingleDeviceComm, StepHandle, SyncStepHandle, TcpCommunicator, Tensor,
+    Communicator, ComputeBackend, DType, DeviceId, KvCacheMode, LocalChannelComm, Result,
+    RinferError, SingleDeviceComm, StepHandle, SyncStepHandle, TcpCommunicator, Tensor,
 };
 use rinfer_cpu::CpuBackend;
 use rinfer_formats::WeightSource;
@@ -220,6 +220,25 @@ pub trait ModelExecutor: Send {
         Ok((logits, vec![0.0f32; rows * self.config().hidden_size]))
     }
 
+    /// Returns logits `[rows * V]` F32 and 3-layer tapped hidden states `[rows * 3 * H]` F32 (EAGLE-3).
+    fn forward_batch_logits_and_tap_hidden(
+        &mut self,
+        batch: &ForwardBatch,
+        _tap_layers: [usize; 3],
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let (logits, hidden) = self.forward_batch_logits_and_hidden(batch)?;
+        let h = self.config().hidden_size;
+        let rows = if h > 0 { hidden.len() / h } else { 0 };
+        let mut fused = Vec::with_capacity(rows * 3 * h);
+        for r in 0..rows {
+            let sl = &hidden[r * h..(r + 1) * h];
+            fused.extend_from_slice(sl);
+            fused.extend_from_slice(sl);
+            fused.extend_from_slice(sl);
+        }
+        Ok((logits, fused))
+    }
+
     /// Compacts accepted KV cache slots (`src_slots[i]` -> `dst_slots[i]`) after tree verification.
     fn compact_kv_slots(&mut self, src_slots: &[i32], dst_slots: &[i32]) -> Result<()> {
         let b = Arc::clone(self.primary_backend());
@@ -331,6 +350,7 @@ pub fn build_prefill_eval_batch(token_ids: &[u32], block_size: usize) -> Forward
         lora_ids: None,
         tree_attn_mask: None,
         tree_mask_words: 0,
+        decode_shared_prefix_len: 0,
     }
 }
 
@@ -426,6 +446,26 @@ impl SingleDeviceExecutor {
         gpu_mem_util: f32,
         max_kv_blocks: Option<usize>,
     ) -> Result<Self> {
+        Self::new_with_mode(
+            config,
+            source,
+            device,
+            kv_dtype,
+            KvCacheMode::Standard,
+            gpu_mem_util,
+            max_kv_blocks,
+        )
+    }
+
+    pub fn new_with_mode(
+        config: ModelConfig,
+        source: &WeightSource,
+        device: DeviceId,
+        kv_dtype: DType,
+        kv_cache_mode: KvCacheMode,
+        gpu_mem_util: f32,
+        max_kv_blocks: Option<usize>,
+    ) -> Result<Self> {
         let backend = make_backend(device)?;
         let comm = Arc::new(SingleDeviceComm);
         let model = DecoderTransformer::load(
@@ -435,7 +475,7 @@ impl SingleDeviceExecutor {
             Arc::clone(&comm) as _,
             comm,
         )?;
-        let layer_specs = model.kv_layer_specs();
+        let layer_specs = model.kv_layer_specs_with_mode(kv_cache_mode);
         let num_blocks = KvBlockPool::estimate_num_blocks_per_layer(
             backend.as_ref(),
             &layer_specs,
@@ -513,6 +553,14 @@ impl ModelExecutor for SingleDeviceExecutor {
     ) -> Result<(Vec<f32>, Vec<f32>)> {
         self.model
             .forward_logits_and_hidden(batch, &mut self.kv_pool)
+    }
+    fn forward_batch_logits_and_tap_hidden(
+        &mut self,
+        batch: &ForwardBatch,
+        tap_layers: [usize; 3],
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        self.model
+            .forward_logits_and_tap_hidden(batch, &mut self.kv_pool, tap_layers)
     }
     fn embed_tokens_f32(&self, token_ids: &[u32]) -> Result<Vec<f32>> {
         self.model.embed_tokens_f32(token_ids)
@@ -836,6 +884,7 @@ pub fn split_batch_into_microbatches(
             lora_ids: mb_lora_ids,
             tree_attn_mask: None,
             tree_mask_words: 0,
+            decode_shared_prefix_len: 0,
         });
         out_maps.push(out_map);
     }
@@ -1043,6 +1092,26 @@ impl MultiDeviceExecutor {
         gpu_mem_util: f32,
         max_kv_blocks: Option<usize>,
     ) -> Result<Self> {
+        Self::load_from_source_with_mode(
+            config,
+            source,
+            parallel,
+            kv_dtype,
+            KvCacheMode::Standard,
+            gpu_mem_util,
+            max_kv_blocks,
+        )
+    }
+
+    pub fn load_from_source_with_mode(
+        config: ModelConfig,
+        source: &WeightSource,
+        parallel: &ParallelConfig,
+        kv_dtype: DType,
+        kv_cache_mode: KvCacheMode,
+        gpu_mem_util: f32,
+        max_kv_blocks: Option<usize>,
+    ) -> Result<Self> {
         let ep_size = parallel.ep_size.max(1);
         let world = parallel.tp_size * parallel.pp_size * ep_size;
         let mut devices = parallel.devices.clone();
@@ -1125,7 +1194,8 @@ impl MultiDeviceExecutor {
             .num_hidden_layers
             .div_ceil(parallel.pp_size)
             .min(config.num_hidden_layers);
-        let layer_specs_0 = config.kv_layer_specs(0, local_layers_0, parallel.tp_size);
+        let layer_specs_0 =
+            config.kv_layer_specs_with_mode(0, local_layers_0, parallel.tp_size, kv_cache_mode);
         let num_blocks = KvBlockPool::estimate_num_blocks_per_layer(
             backends[0].as_ref(),
             &layer_specs_0,
@@ -1160,7 +1230,7 @@ impl MultiDeviceExecutor {
                         pp_comm,
                         ep_comm,
                     )?;
-                    let layer_specs = model.kv_layer_specs();
+                    let layer_specs = model.kv_layer_specs_with_mode(kv_cache_mode);
                     let kv_pool = KvBlockPool::allocate_per_layer(
                         backend.as_ref(),
                         &layer_specs,

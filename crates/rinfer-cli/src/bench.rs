@@ -1,7 +1,7 @@
 use half::f16;
 use rinfer_core::{
-    f32_to_e4m3, ComputeBackend, DType, DeviceId, QuantizedTensor, Result, RinferError, Shape,
-    StepAttentionHints, Tensor,
+    f32_to_e4m3, ComputeBackend, DType, DeviceId, KvCacheMode, QuantizedTensor, Result,
+    RinferError, Shape, StepAttentionHints, Tensor,
 };
 use rinfer_engine::{
     make_backend, EngineConfig, EngineHandle, GenerateRequest, InferenceEngine, PromptInput,
@@ -548,6 +548,7 @@ async fn run_e2e(
     model: &str,
     device: DeviceId,
     kv_dtype: DType,
+    kv_cache_mode: KvCacheMode,
     max_kv_blocks: Option<usize>,
     trials: usize,
     warmup: usize,
@@ -557,6 +558,7 @@ async fn run_e2e(
         model: model.to_string(),
         device,
         kv_dtype,
+        kv_cache_mode,
         max_kv_blocks,
         enable_prefix_cache: false,
         auto_download: download,
@@ -566,7 +568,11 @@ async fn run_e2e(
     let t_load = Instant::now();
     let engine = InferenceEngine::load(cfg)?;
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
-    println!("Loaded '{model}' on {device} (kv={kv_dtype}) in {load_ms:.1} ms");
+    let kv_label = match kv_cache_mode {
+        KvCacheMode::TurboQuant3 => "tq3".to_string(),
+        KvCacheMode::Standard => kv_dtype.to_string(),
+    };
+    println!("Loaded '{model}' on {device} (kv={kv_label}) in {load_ms:.1} ms");
 
     let prompt_ids: Vec<u32> = engine
         .handle
@@ -621,6 +627,7 @@ pub async fn cmd_bench(
     model: Option<String>,
     device: DeviceId,
     kv_dtype: DType,
+    kv_cache_mode: KvCacheMode,
     max_kv_blocks: Option<usize>,
     trials: usize,
     warmup: usize,
@@ -643,7 +650,17 @@ pub async fn cmd_bench(
         let m = model.ok_or_else(|| {
             RinferError::InvalidArgument("--model <PATH> is required for --mode e2e|all".into())
         })?;
-        run_e2e(&m, device, kv_dtype, max_kv_blocks, trials, warmup, download).await?;
+        run_e2e(
+            &m,
+            device,
+            kv_dtype,
+            kv_cache_mode,
+            max_kv_blocks,
+            trials,
+            warmup,
+            download,
+        )
+        .await?;
     }
     Ok(())
 }

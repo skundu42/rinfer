@@ -671,6 +671,124 @@ kernel void qk_norm_rope_kernel(
     }
 }
 
+struct FusedQkvCacheParams {
+    uint num_tokens;
+    uint num_q_heads;
+    uint num_kv_heads;
+    uint head_dim;
+    uint block_size;
+    uint has_q_norm;
+    uint has_k_norm;
+    float temp_scale;
+    float floor_scale;
+    float k_inv_scale;
+    float v_inv_scale;
+    int qkv_dtype;
+    int q_out_dtype;
+    int cache_dtype;
+    int q_norm_dtype;
+    int k_norm_dtype;
+    int pos_dtype;
+};
+
+// Grid: (num_q_heads + 2 * num_kv_heads, num_tokens, 1), TG: (32, 1, 1)
+kernel void fused_qkv_norm_rope_cache_kernel(
+    device const uchar* Qkv [[buffer(0)]],
+    device const uchar* q_norm_w [[buffer(1)]],
+    device const uchar* k_norm_w [[buffer(2)]],
+    device const uchar* positions [[buffer(3)]],
+    device const int* slot_mapping [[buffer(4)]],
+    device uchar* Q_out [[buffer(5)]],
+    device uchar* k_cache [[buffer(6)]],
+    device uchar* v_cache [[buffer(7)]],
+    constant RopeParams& rp [[buffer(8)]],
+    constant FusedQkvCacheParams& p [[buffer(9)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    uint h = tgid.x;
+    uint tok = tgid.y;
+    uint total_heads = p.num_q_heads + 2u * p.num_kv_heads;
+    if (h >= total_heads || tok >= p.num_tokens) return;
+
+    uint qkv_stride = total_heads * p.head_dim;
+    uint src_base = tok * qkv_stride + h * p.head_dim;
+
+    if (h >= p.num_q_heads + p.num_kv_heads) {
+        int slot = slot_mapping[tok];
+        if (slot < 0) return;
+        uint kvh = h - p.num_q_heads - p.num_kv_heads;
+        uint blk = uint(slot) / p.block_size;
+        uint off = uint(slot) % p.block_size;
+        uint dst_base = ((blk * p.num_kv_heads + kvh) * p.block_size + off) * p.head_dim;
+        for (uint d = lane; d < p.head_dim; d += 32u) {
+            float vv = load_elem(Qkv, src_base + d, p.qkv_dtype) * p.v_inv_scale;
+            store_elem(v_cache, dst_base + d, p.cache_dtype, vv);
+        }
+        return;
+    }
+
+    bool is_q = (h < p.num_q_heads);
+    int slot = is_q ? 0 : slot_mapping[tok];
+    if (!is_q && slot < 0) return;
+
+    float pos = float(read_pos_i32(positions, tok, p.pos_dtype));
+    threadgroup float vals[256];
+    float ss = 0.0f;
+    for (uint d = lane; d < p.head_dim; d += 32u) {
+        float v = load_elem(Qkv, src_base + d, p.qkv_dtype);
+        vals[d] = v;
+        ss += v * v;
+    }
+    uint has_norm = is_q ? p.has_q_norm : p.has_k_norm;
+    if (has_norm != 0u) {
+        device const uchar* nw = is_q ? q_norm_w : k_norm_w;
+        int ndt = is_q ? p.q_norm_dtype : p.k_norm_dtype;
+        ss = simd_sum(ss);
+        float inv = rsqrt(ss / float(p.head_dim) + rp.eps);
+        for (uint d = lane; d < p.head_dim; d += 32u) {
+            vals[d] = vals[d] * inv * load_elem(nw, d, ndt);
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint half_rot = rp.rotary_dim >> 1;
+    for (uint pr = lane; pr < half_rot; pr += 32u) {
+        float inv_f, mscale;
+        compute_inv_freq(pr, rp, inv_f, mscale);
+        float angle = pos * inv_f;
+        float s = sin(angle);
+        float c = cos(angle);
+        uint i0 = (rp.style == 0u) ? pr : (2u * pr);
+        uint i1 = (rp.style == 0u) ? (pr + half_rot) : (2u * pr + 1u);
+        float x0 = vals[i0];
+        float x1 = vals[i1];
+        vals[i0] = (x0 * c - x1 * s) * mscale;
+        vals[i1] = (x0 * s + x1 * c) * mscale;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (is_q) {
+        float mult = 1.0f;
+        if (p.temp_scale > 0.0f) {
+            float inner = max(1.0f, floor((pos + 1.0f) / p.floor_scale));
+            mult = 1.0f + p.temp_scale * max(0.0f, log(inner));
+        }
+        uint dst_base = (tok * p.num_q_heads + h) * p.head_dim;
+        for (uint d = lane; d < p.head_dim; d += 32u) {
+            store_elem(Q_out, dst_base + d, p.q_out_dtype, vals[d] * mult);
+        }
+    } else {
+        uint kvh = h - p.num_q_heads;
+        uint blk = uint(slot) / p.block_size;
+        uint off = uint(slot) % p.block_size;
+        uint dst_base = ((blk * p.num_kv_heads + kvh) * p.block_size + off) * p.head_dim;
+        for (uint d = lane; d < p.head_dim; d += 32u) {
+            store_elem(k_cache, dst_base + d, p.cache_dtype, vals[d] * p.k_inv_scale);
+        }
+    }
+}
+
 kernel void mrope_kernel(
     device uchar* X [[buffer(0)]],
     device const uchar* norm_w [[buffer(1)]],
@@ -2446,4 +2564,587 @@ kernel void sample_logits_kernel(
     if (tid == 0u) {
         OutTokens[b] = sh_picked;
     }
+}
+
+// ============================================================================
+// FlashInfer-Style Split-V + Rejection/Candidate-Sort Sampling (V >= 8192)
+// ============================================================================
+struct SplitVSampleParams {
+    uint batch_size;
+    uint vocab_size;
+    uint chunk_size;
+    uint num_chunks;
+    int logits_dtype;
+};
+
+constant uint SPLITV_MAX_CAND = 2048u;
+
+inline float splitmix64_open01_metal(ulong x) {
+    float u = splitmix64_f32_metal(x);
+    return clamp(u, 1e-7f, 1.0f - 1e-7f);
+}
+
+// Grid: (num_chunks, batch_size, 1), TG: (256, 1, 1)
+// Stats layout per (b, c): slot = b * num_chunks + c
+//   stats_f [3 slots per (b,c)]: [0]=max, [1]=sum, [2]=gumbel_v
+//   stats_u [2 slots per (b,c)]: [0]=argmax, [1]=gumbel_i
+//   row_meta [2 u32 per b]: [0]=cand_cnt, [1]=kept_sum_bits
+kernel void sample_splitv_stats_kernel(
+    device const uchar* Logits [[buffer(0)]],
+    device const float* Temps [[buffer(1)]],
+    device float* StatsF [[buffer(2)]],
+    device uint* StatsU [[buffer(3)]],
+    device atomic_uint* RowMeta [[buffer(4)]],
+    constant SplitVSampleParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint c = tgid.x;
+    uint b = tgid.y;
+    if (b >= p.batch_size || c >= p.num_chunks) return;
+
+    if (c == 0u && tid == 0u) {
+        atomic_store_explicit(&RowMeta[b * 2u], 0u, memory_order_relaxed);
+        atomic_store_explicit(&RowMeta[b * 2u + 1u], 0u, memory_order_relaxed);
+    }
+
+    uint row_off = b * p.vocab_size;
+    uint c_start = c * p.chunk_size;
+    uint c_end = min(c_start + p.chunk_size, p.vocab_size);
+    float temp = Temps[b];
+    float inv_temp = (temp > 0.0f) ? (1.0f / max(temp, 1e-5f)) : 1.0f;
+
+    float lm = -INFINITY;
+    uint li = 0u;
+    float ls = 0.0f;
+    for (uint v = c_start + tid; v < c_end; v += 256u) {
+        float x = load_elem(Logits, row_off + v, p.logits_dtype) * inv_temp;
+        if (isfinite(x)) {
+            if (x > lm) {
+                ls = ls * exp(lm - x) + 1.0f;
+                lm = x;
+                li = v;
+            } else {
+                if (x == lm && v < li) li = v;
+                ls += exp(x - lm);
+            }
+        }
+    }
+
+    threadgroup float wm[8];
+    threadgroup uint wi[8];
+    threadgroup float ws[8];
+
+    float m_cur = lm;
+    uint i_cur = li;
+    for (ushort off = 16; off > 0; off >>= 1) {
+        float om = simd_shuffle_down(m_cur, off);
+        uint oi = simd_shuffle_down(i_cur, off);
+        if (om > m_cur || (om == m_cur && oi < i_cur)) {
+            m_cur = om;
+            i_cur = oi;
+        }
+    }
+    float sg_max = simd_broadcast(m_cur, 0);
+    float sg_sum = simd_sum(isfinite(lm) ? ls * exp(lm - sg_max) : 0.0f);
+    if ((tid & 31u) == 0u) {
+        uint sg = tid >> 5;
+        wm[sg] = sg_max;
+        wi[sg] = i_cur;
+        ws[sg] = sg_sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 32u) {
+        float mv = (tid < 8u) ? wm[tid] : -INFINITY;
+        uint mi = (tid < 8u) ? wi[tid] : 0u;
+        float sv = (tid < 8u) ? ws[tid] : 0.0f;
+        float mm = mv;
+        uint mii = mi;
+        for (ushort off = 4; off > 0; off >>= 1) {
+            float om = simd_shuffle_down(mm, off);
+            uint oi = simd_shuffle_down(mii, off);
+            if (om > mm || (om == mm && oi < mii)) {
+                mm = om;
+                mii = oi;
+            }
+        }
+        float gm = simd_broadcast(mm, 0);
+        uint gi = simd_broadcast(mii, 0);
+        float gs = simd_sum(isfinite(mv) ? sv * exp(mv - gm) : 0.0f);
+        if (tid == 0u) {
+            uint slot = b * p.num_chunks + c;
+            StatsF[slot * 3u] = gm;
+            StatsF[slot * 3u + 1u] = gs;
+            StatsF[slot * 3u + 2u] = -INFINITY;
+            StatsU[slot * 2u] = gi;
+            StatsU[slot * 2u + 1u] = gi;
+        }
+    }
+}
+
+// Grid: (num_chunks, batch_size, 1), TG: (256, 1, 1)
+kernel void sample_splitv_compact_kernel(
+    device const uchar* Logits [[buffer(0)]],
+    device const float* Temps [[buffer(1)]],
+    device const float* MinPs [[buffer(2)]],
+    device const ulong* Seeds [[buffer(3)]],
+    device float* StatsF [[buffer(4)]],
+    device uint* StatsU [[buffer(5)]],
+    device atomic_uint* RowMeta [[buffer(6)]],
+    device float* CandLogits [[buffer(7)]],
+    device uint* CandIds [[buffer(8)]],
+    device uint* OutTokens [[buffer(9)]],
+    constant SplitVSampleParams& p [[buffer(10)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint c = tgid.x;
+    uint b = tgid.y;
+    if (b >= p.batch_size || c >= p.num_chunks) return;
+
+    threadgroup float tg_row_max;
+    threadgroup uint tg_row_idx;
+    threadgroup float tg_row_sum;
+    threadgroup float warp_f[8];
+    threadgroup float warp_g[8];
+    threadgroup uint warp_u[8];
+
+    // Reduce <= 64 chunks in first 64 lanes across 2 simdgroups
+    float cm = -INFINITY;
+    uint ci = 0u;
+    float cs = 0.0f;
+    if (tid < p.num_chunks) {
+        uint slot = b * p.num_chunks + tid;
+        cm = StatsF[slot * 3u];
+        cs = StatsF[slot * 3u + 1u];
+        ci = StatsU[slot * 2u];
+    }
+    float wm = cm;
+    uint wi = ci;
+    for (ushort off = 16; off > 0; off >>= 1) {
+        float om = simd_shuffle_down(wm, off);
+        uint oi = simd_shuffle_down(wi, off);
+        if (om > wm || (om == wm && oi < wi)) {
+            wm = om;
+            wi = oi;
+        }
+    }
+    float sm_sg = simd_broadcast(wm, 0);
+    float ss_sg = simd_sum(isfinite(cm) ? cs * exp(cm - sm_sg) : 0.0f);
+    if ((tid & 31u) == 0u && tid < 64u) {
+        uint sg = tid >> 5;
+        warp_f[sg] = sm_sg;
+        warp_u[sg] = wi;
+        warp_f[sg + 4u] = ss_sg;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float m0 = warp_f[0];
+        uint i0 = warp_u[0];
+        float s0 = warp_f[4];
+        if (p.num_chunks > 32u) {
+            float m1 = warp_f[1];
+            uint i1 = warp_u[1];
+            float s1 = warp_f[5];
+            if (m1 > m0 || (m1 == m0 && i1 < i0)) {
+                tg_row_max = m1;
+                tg_row_idx = i1;
+                tg_row_sum = s1 + (isfinite(m0) ? s0 * exp(m0 - m1) : 0.0f);
+            } else {
+                tg_row_max = m0;
+                tg_row_idx = i0;
+                tg_row_sum = s0 + (isfinite(m1) ? s1 * exp(m1 - m0) : 0.0f);
+            }
+        } else {
+            tg_row_max = m0;
+            tg_row_idx = i0;
+            tg_row_sum = s0;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float row_max = tg_row_max;
+    uint row_idx = tg_row_idx;
+    float row_sum = tg_row_sum;
+    float temp = Temps[b];
+    if (temp <= 0.0f || !isfinite(row_max) || row_sum <= 0.0f) {
+        if (c == 0u && tid == 0u) OutTokens[b] = row_idx;
+        return;
+    }
+
+    float inv_temp = 1.0f / max(temp, 1e-5f);
+    float p_max = 1.0f / row_sum;
+    float min_p = MinPs[b];
+    float min_p_thresh = (min_p > 0.0f) ? (min_p * p_max) : 0.0f;
+    float compact_p = max(min_p_thresh, 1e-4f);
+    float log_compact = row_max + log(max(compact_p * row_sum, 1e-30f));
+    float log_minp = (min_p_thresh > 0.0f) ? (row_max + log(max(min_p_thresh * row_sum, 1e-30f))) : -1e30f;
+
+    ulong seed = Seeds[b];
+    uint row_off = b * p.vocab_size;
+    uint c_start = c * p.chunk_size;
+    uint c_end = min(c_start + p.chunk_size, p.vocab_size);
+    uint cand_base = b * SPLITV_MAX_CAND;
+
+    float local_kept = 0.0f;
+    float best_g = -INFINITY;
+    uint best_gi = row_idx;
+
+    for (uint v = c_start + tid; v < c_end; v += 256u) {
+        float l = load_elem(Logits, row_off + v, p.logits_dtype) * inv_temp;
+        if (isfinite(l)) {
+            if (l >= log_compact) {
+                float pv = exp(l - row_max) * p_max;
+                local_kept += pv;
+                uint dst = atomic_fetch_add_explicit(&RowMeta[b * 2u], 1u, memory_order_relaxed);
+                if (dst < SPLITV_MAX_CAND) {
+                    CandLogits[cand_base + dst] = l;
+                    CandIds[cand_base + dst] = v;
+                }
+            }
+            if (l >= log_minp) {
+                float u = splitmix64_open01_metal(seed ^ (ulong(v) * 0x9E3779B97F4A7C15UL));
+                float g = l - log(-log(u));
+                if (g > best_g || (g == best_g && v < best_gi)) {
+                    best_g = g;
+                    best_gi = v;
+                }
+            }
+        }
+    }
+
+    float sg_kept = simd_sum(local_kept);
+    float mg = best_g;
+    uint mgi = best_gi;
+    for (ushort off = 16; off > 0; off >>= 1) {
+        float og = simd_shuffle_down(mg, off);
+        uint ogi = simd_shuffle_down(mgi, off);
+        if (og > mg || (og == mg && ogi < mgi)) {
+            mg = og;
+            mgi = ogi;
+        }
+    }
+    if ((tid & 31u) == 0u) {
+        uint sg = tid >> 5;
+        warp_f[sg] = sg_kept;
+        warp_g[sg] = mg;
+        warp_u[sg] = mgi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        float kv = (tid < 8u) ? warp_f[tid] : 0.0f;
+        float tot_kept = simd_sum(kv);
+        float gv = (tid < 8u) ? warp_g[tid] : -INFINITY;
+        uint gi = (tid < 8u) ? warp_u[tid] : row_idx;
+        for (ushort off = 4; off > 0; off >>= 1) {
+            float og = simd_shuffle_down(gv, off);
+            uint ogi = simd_shuffle_down(gi, off);
+            if (og > gv || (og == gv && ogi < gi)) {
+                gv = og;
+                gi = ogi;
+            }
+        }
+        if (tid == 0u) {
+            uint slot = b * p.num_chunks + c;
+            StatsF[slot * 3u + 2u] = gv;
+            StatsU[slot * 2u + 1u] = gi;
+            if (tot_kept > 0.0f) {
+                uint old_u = atomic_load_explicit(&RowMeta[b * 2u + 1u], memory_order_relaxed);
+                while (true) {
+                    uint new_u = as_type<uint>(as_type<float>(old_u) + tot_kept);
+                    if (atomic_compare_exchange_weak_explicit(
+                        &RowMeta[b * 2u + 1u], &old_u, new_u, memory_order_relaxed, memory_order_relaxed
+                    )) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Grid: (batch_size, 1, 1), TG: (256, 1, 1)
+kernel void sample_splitv_finalize_kernel(
+    device const float* Temps [[buffer(0)]],
+    device const uint* TopKs [[buffer(1)]],
+    device const float* TopPs [[buffer(2)]],
+    device const float* MinPs [[buffer(3)]],
+    device const ulong* Seeds [[buffer(4)]],
+    device const float* StatsF [[buffer(5)]],
+    device const uint* StatsU [[buffer(6)]],
+    device const uint* RowMeta [[buffer(7)]],
+    device const float* CandLogits [[buffer(8)]],
+    device const uint* CandIds [[buffer(9)]],
+    device uint* OutTokens [[buffer(10)]],
+    constant SplitVSampleParams& p [[buffer(11)]],
+    uint b [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (b >= p.batch_size) return;
+
+    threadgroup float cand_l[SPLITV_MAX_CAND];
+    threadgroup uint cand_i[SPLITV_MAX_CAND];
+    threadgroup float wf[8];
+    threadgroup uint wu[8];
+    threadgroup float scan_sum[8];
+    threadgroup float scan_excl[8];
+    threadgroup float tg_rmax;
+    threadgroup float tg_rsum;
+    threadgroup uint tg_ridx;
+    threadgroup uint tg_cut;
+
+    float cm = -INFINITY;
+    uint ci = 0u;
+    float cs = 0.0f;
+    float cg = -INFINITY;
+    uint cgi = 0u;
+    if (tid < p.num_chunks) {
+        uint slot = b * p.num_chunks + tid;
+        cm = StatsF[slot * 3u];
+        cs = StatsF[slot * 3u + 1u];
+        cg = StatsF[slot * 3u + 2u];
+        ci = StatsU[slot * 2u];
+        cgi = StatsU[slot * 2u + 1u];
+    }
+    float wm = cm;
+    uint wi = ci;
+    float wg = cg;
+    uint wgi = cgi;
+    for (ushort off = 16; off > 0; off >>= 1) {
+        float om = simd_shuffle_down(wm, off);
+        uint oi = simd_shuffle_down(wi, off);
+        if (om > wm || (om == wm && oi < wi)) {
+            wm = om;
+            wi = oi;
+        }
+        float og = simd_shuffle_down(wg, off);
+        uint ogi = simd_shuffle_down(wgi, off);
+        if (og > wg || (og == wg && ogi < wgi)) {
+            wg = og;
+            wgi = ogi;
+        }
+    }
+    float sm_sg = simd_broadcast(wm, 0);
+    float ss_sg = simd_sum(isfinite(cm) ? cs * exp(cm - sm_sg) : 0.0f);
+    if ((tid & 31u) == 0u && tid < 64u) {
+        uint sg = tid >> 5;
+        wf[sg] = sm_sg;
+        wu[sg] = wi;
+        wf[sg + 2u] = ss_sg;
+        wf[sg + 4u] = wg;
+        wu[sg + 4u] = wgi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float m0 = wf[0]; uint i0 = wu[0]; float s0 = wf[2];
+        if (p.num_chunks > 32u) {
+            float m1 = wf[1]; uint i1 = wu[1]; float s1 = wf[3];
+            if (m1 > m0 || (m1 == m0 && i1 < i0)) {
+                tg_rmax = m1; tg_ridx = i1;
+                tg_rsum = s1 + (isfinite(m0) ? s0 * exp(m0 - m1) : 0.0f);
+            } else {
+                tg_rmax = m0; tg_ridx = i0;
+                tg_rsum = s0 + (isfinite(m1) ? s1 * exp(m1 - m0) : 0.0f);
+            }
+        } else {
+            tg_rmax = m0; tg_ridx = i0; tg_rsum = s0;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float row_max = tg_rmax;
+    uint row_idx = tg_ridx;
+    float row_sum = tg_rsum;
+    float temp = Temps[b];
+    if (temp <= 0.0f || !isfinite(row_max) || row_sum <= 0.0f) {
+        return;
+    }
+
+    uint top_k = TopKs[b];
+    float top_p = TopPs[b];
+    float min_p = MinPs[b];
+    uint cnt = RowMeta[b * 2u];
+    float kept_prob = as_type<float>(RowMeta[b * 2u + 1u]);
+
+    bool cand_complete = (cnt > 0u && cnt <= SPLITV_MAX_CAND)
+        && (top_p <= 0.0f || top_p >= 1.0f || kept_prob >= top_p)
+        && (top_k == 0u || top_k >= p.vocab_size || cnt >= top_k);
+
+    if (!cand_complete) {
+        if (tid == 0u) {
+            float gbest = wf[4];
+            uint gidx = wu[4];
+            if (p.num_chunks > 32u && (wf[5] > gbest || (wf[5] == gbest && wu[5] < gidx))) {
+                gbest = wf[5];
+                gidx = wu[5];
+            }
+            OutTokens[b] = isfinite(gbest) ? gidx : row_idx;
+        }
+        return;
+    }
+
+    uint n_pad = 256u;
+    while (n_pad < cnt) n_pad <<= 1u;
+    uint cand_base = b * SPLITV_MAX_CAND;
+    for (uint i = tid; i < n_pad; i += 256u) {
+        if (i < cnt) {
+            cand_l[i] = CandLogits[cand_base + i];
+            cand_i[i] = CandIds[cand_base + i];
+        } else {
+            cand_l[i] = -INFINITY;
+            cand_i[i] = 0xFFFFFFFFu;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint k = 2u; k <= n_pad; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            for (uint i = tid; i < n_pad; i += 256u) {
+                uint ixj = i ^ j;
+                if (ixj > i) {
+                    float la = cand_l[i];
+                    uint ia = cand_i[i];
+                    float lb = cand_l[ixj];
+                    uint ib = cand_i[ixj];
+                    bool gt = (la > lb) || (la == lb && ia < ib);
+                    bool dir_desc = ((i & k) == 0u);
+                    if (dir_desc ? !gt : gt) {
+                        cand_l[i] = lb; cand_i[i] = ib;
+                        cand_l[ixj] = la; cand_i[ixj] = ia;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    uint keep = (top_k > 0u && top_k < cnt) ? top_k : cnt;
+    float m0 = cand_l[0];
+    float ksum = 0.0f;
+    for (uint i = tid; i < keep; i += 256u) {
+        float w = exp(cand_l[i] - m0);
+        cand_l[i] = w;
+        ksum += w;
+    }
+    ksum = simd_sum(ksum);
+    if ((tid & 31u) == 0u) scan_sum[tid >> 5] = ksum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float s = 0.0f;
+        for (uint w = 0u; w < 8u; w++) s += scan_sum[w];
+        float denom = (top_k > 0u && top_k < p.vocab_size) ? s : row_sum;
+        tg_rsum = max(denom, 1e-12f);
+        tg_cut = keep;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float denom = tg_rsum;
+    float p_thresh = (min_p > 0.0f) ? (min_p / denom) : 0.0f;
+    // Apply min_p & top_p truncation across sorted descending probabilities
+    if (min_p > 0.0f || (top_p > 0.0f && top_p < 1.0f)) {
+        if (tid == 0u) tg_cut = keep;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (min_p > 0.0f) {
+            uint first_drop = keep;
+            for (uint i = tid; i < keep; i += 256u) {
+                float pi = cand_l[i] / denom;
+                if (pi < p_thresh) {
+                    first_drop = min(first_drop, max(i, 1u));
+                    break;
+                }
+            }
+            for (ushort off = 16; off > 0; off >>= 1) first_drop = min(first_drop, simd_shuffle_down(first_drop, off));
+            if ((tid & 31u) == 0u) wu[tid >> 5] = first_drop;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                uint mn = keep;
+                for (uint w = 0u; w < 8u; w++) mn = min(mn, wu[w]);
+                tg_cut = mn;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            keep = tg_cut;
+        }
+        if (top_p > 0.0f && top_p < 1.0f) {
+            float running_p = 0.0f;
+            uint cut_p = keep;
+            for (uint base = 0u; base < keep; base += 256u) {
+                uint i = base + tid;
+                float pi = (i < keep) ? (cand_l[i] / denom) : 0.0f;
+                float ws = simd_prefix_inclusive_sum(pi);
+                if ((tid & 31u) == 31u) scan_sum[tid >> 5] = ws;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid < 32u) {
+                    float w = (tid < 8u) ? scan_sum[tid] : 0.0f;
+                    float ex = simd_prefix_exclusive_sum(w);
+                    if (tid < 8u) scan_excl[tid] = ex;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float inc = running_p + ws + scan_excl[tid >> 5];
+                uint hit = (i < keep && inc >= top_p) ? (i + 1u) : keep;
+                for (ushort off = 16; off > 0; off >>= 1) hit = min(hit, simd_shuffle_down(hit, off));
+                if ((tid & 31u) == 0u) wu[tid >> 5] = hit;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == 0u) {
+                    uint mn = keep;
+                    for (uint w = 0u; w < 8u; w++) mn = min(mn, wu[w]);
+                    tg_cut = mn;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                cut_p = tg_cut;
+                running_p += scan_excl[7] + scan_sum[7];
+                if (cut_p < keep || running_p >= top_p) break;
+            }
+            keep = max(cut_p, 1u);
+        }
+    }
+
+    float kept_sum_w = 0.0f;
+    for (uint i = tid; i < keep; i += 256u) kept_sum_w += cand_l[i];
+    kept_sum_w = simd_sum(kept_sum_w);
+    if ((tid & 31u) == 0u) scan_sum[tid >> 5] = kept_sum_w;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float s = 0.0f;
+        for (uint w = 0u; w < 8u; w++) s += scan_sum[w];
+        tg_rsum = max(s, 1e-12f);
+        wu[0] = cand_i[0];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float target = splitmix64_f32_metal(Seeds[b]) * tg_rsum;
+    float running = 0.0f;
+    uint picked = wu[0];
+    for (uint base = 0u; base < keep; base += 256u) {
+        uint i = base + tid;
+        float wv = (i < keep) ? cand_l[i] : 0.0f;
+        float ws = simd_prefix_inclusive_sum(wv);
+        if ((tid & 31u) == 31u) scan_sum[tid >> 5] = ws;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 32u) {
+            float w = (tid < 8u) ? scan_sum[tid] : 0.0f;
+            float ex = simd_prefix_exclusive_sum(w);
+            if (tid < 8u) scan_excl[tid] = ex;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float ctot = scan_excl[7] + scan_sum[7];
+        if (running + ctot >= target) {
+            float inc = running + ws + scan_excl[tid >> 5];
+            float prev = inc - wv;
+            uint crossed = (wv > 0.0f && prev <= target && inc >= target) ? i : 0xFFFFFFFFu;
+            for (ushort off = 16; off > 0; off >>= 1) crossed = min(crossed, simd_shuffle_down(crossed, off));
+            if ((tid & 31u) == 0u) wu[tid >> 5] = crossed;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                uint mn = 0xFFFFFFFFu;
+                for (uint w = 0u; w < 8u; w++) mn = min(mn, wu[w]);
+                if (mn != 0xFFFFFFFFu) OutTokens[b] = cand_i[mn];
+                else OutTokens[b] = cand_i[0];
+            }
+            return;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        running += ctot;
+    }
+    if (tid == 0u) OutTokens[b] = picked;
 }

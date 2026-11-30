@@ -918,3 +918,423 @@ async fn test_eagle_tree_speculative_greedy_and_stochastic_parity() {
     .await;
     assert_eq!(base_toks, eagle_toks, "EAGLE greedy must match baseline losslessly");
 }
+
+#[tokio::test]
+async fn test_suffix_decoding_tree_lossless_parity() {
+    use rinfer_engine::{
+        EngineConfig, GenerateRequest, InferenceEngine, PromptInput, SingleDeviceExecutor,
+        SpeculativeConfig, SuffixTreeDrafter,
+    };
+    use tokenizers::Tokenizer;
+
+    // Unit check: SuffixTreeDrafter builds valid DraftTree and scales depth with match length
+    let mut drafter = SuffixTreeDrafter::new(8);
+    drafter.ingest_tokens(&[10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+    let tree = drafter
+        .propose_tree(&[99, 11, 12, 13], 16, 8, 2.0)
+        .expect("suffix tree must propose on matching 3-token suffix");
+    assert!(tree.token_ids.len() >= 4);
+    assert_eq!(tree.token_ids[0], 13);
+    assert_eq!(tree.token_ids[1], 14);
+    assert_eq!(tree.token_ids[2], 15);
+
+    let mut vocab = serde_json::Map::new();
+    for i in 0..64usize {
+        let name = match i {
+            0 => "<unk>".to_string(),
+            1 => "<s>".to_string(),
+            2 => "</s>".to_string(),
+            k => format!("w{k}"),
+        };
+        vocab.insert(name, serde_json::json!(i));
+    }
+    let tok_json = serde_json::json!({
+        "version": "1.0",
+        "model": { "type": "WordLevel", "vocab": vocab, "unk_token": "<unk>" }
+    })
+    .to_string();
+    let tok = Tokenizer::from_bytes(tok_json.as_bytes()).unwrap();
+    let rtok = Arc::new(RinferTokenizer::from_hf_tokenizer(tok, None));
+
+    let mut cfg = test_cfg();
+    cfg.vocab_size = 64;
+    cfg.eos_token_ids = vec![];
+    let backend: Arc<dyn ComputeBackend> = Arc::new(CpuBackend::new());
+
+    let mk_target = || {
+        let m = DecoderTransformer::from_synthetic(
+            cfg.clone(),
+            Arc::clone(&backend),
+            Arc::new(SingleDeviceComm),
+            Arc::new(SingleDeviceComm),
+            809,
+        )
+        .unwrap();
+        let specs = m.kv_layer_specs();
+        let p = KvBlockPool::allocate_per_layer(backend.as_ref(), &specs, 32, 4, DType::F32).unwrap();
+        Box::new(SingleDeviceExecutor::from_parts(m, Arc::clone(&backend), p))
+    };
+
+    let run_with_spec = |spec: SpeculativeConfig| {
+        let rt = Arc::clone(&rtok);
+        let target = mk_target();
+        async move {
+            let ecfg = EngineConfig {
+                speculative: spec,
+                ..Default::default()
+            };
+            let eng = InferenceEngine::start_with_executor(
+                "synth-suffix".into(),
+                target,
+                rt,
+                ecfg,
+                None,
+                None,
+            )
+            .unwrap();
+            let mut rx = eng
+                .handle
+                .submit(GenerateRequest {
+                    prompt: PromptInput::Tokens(vec![5, 6, 7, 8, 5, 6, 7, 8]),
+                    sampling: SamplingParams {
+                        temperature: 0.0,
+                        max_tokens: 10,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .unwrap();
+            let mut toks = Vec::new();
+            while let Some(d) = rx.recv().await {
+                if let Some(id) = d.token_id {
+                    toks.push(id);
+                }
+                if d.finish_reason.is_some() {
+                    break;
+                }
+            }
+            toks
+        }
+    };
+
+    let base_toks = run_with_spec(SpeculativeConfig::None).await;
+    let suffix_toks = run_with_spec(SpeculativeConfig::Suffix {
+        max_depth: 6,
+        max_tree_nodes: 16,
+        max_spec_factor: 2.0,
+    })
+    .await;
+    assert_eq!(base_toks, suffix_toks, "SuffixDecoding greedy must match baseline losslessly");
+}
+
+#[tokio::test]
+async fn test_eagle3_three_layer_fusion_tree_parity() {
+    use rinfer_engine::{
+        EngineConfig, GenerateRequest, InferenceEngine, PromptInput, SingleDeviceExecutor,
+        SpeculativeConfig,
+    };
+    use rinfer_models::{eagle3_tap_layers, EagleDraftModel};
+    use tokenizers::Tokenizer;
+
+    assert_eq!(eagle3_tap_layers(32), [2, 16, 29]);
+
+    let mut vocab = serde_json::Map::new();
+    for i in 0..64usize {
+        let name = match i {
+            0 => "<unk>".to_string(),
+            1 => "<s>".to_string(),
+            2 => "</s>".to_string(),
+            k => format!("t{k}"),
+        };
+        vocab.insert(name, serde_json::json!(i));
+    }
+    let tok_json = serde_json::json!({
+        "version": "1.0",
+        "model": { "type": "WordLevel", "vocab": vocab, "unk_token": "<unk>" }
+    })
+    .to_string();
+    let tok = Tokenizer::from_bytes(tok_json.as_bytes()).unwrap();
+    let rtok = Arc::new(RinferTokenizer::from_hf_tokenizer(tok, None));
+
+    let mut cfg = test_cfg();
+    cfg.vocab_size = 64;
+    cfg.num_hidden_layers = 4;
+    cfg.eos_token_ids = vec![];
+    let backend: Arc<dyn ComputeBackend> = Arc::new(CpuBackend::new());
+
+    let mk_target = || {
+        let m = DecoderTransformer::from_synthetic(
+            cfg.clone(),
+            Arc::clone(&backend),
+            Arc::new(SingleDeviceComm),
+            Arc::new(SingleDeviceComm),
+            810,
+        )
+        .unwrap();
+        let specs = m.kv_layer_specs();
+        let p = KvBlockPool::allocate_per_layer(backend.as_ref(), &specs, 32, 4, DType::F32).unwrap();
+        Box::new(SingleDeviceExecutor::from_parts(m, Arc::clone(&backend), p))
+    };
+
+    let run_with_cfg = |spec: SpeculativeConfig, eagle: Option<EagleDraftModel>| {
+        let rt = Arc::clone(&rtok);
+        let target = mk_target();
+        async move {
+            let ecfg = EngineConfig {
+                speculative: spec,
+                ..Default::default()
+            };
+            let eng = InferenceEngine::start_with_executor_and_eagle(
+                "synth-eagle3".into(),
+                target,
+                rt,
+                ecfg,
+                None,
+                None,
+                None,
+                eagle,
+            )
+            .unwrap();
+            let mut rx = eng
+                .handle
+                .submit(GenerateRequest {
+                    prompt: PromptInput::Tokens(vec![9, 10, 11, 12]),
+                    sampling: SamplingParams {
+                        temperature: 0.0,
+                        max_tokens: 8,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .unwrap();
+            let mut toks = Vec::new();
+            while let Some(d) = rx.recv().await {
+                if let Some(id) = d.token_id {
+                    toks.push(id);
+                }
+                if d.finish_reason.is_some() {
+                    break;
+                }
+            }
+            toks
+        }
+    };
+
+    let base_toks = run_with_cfg(SpeculativeConfig::None, None).await;
+    let eagle3 = EagleDraftModel::from_synthetic_eagle3(&cfg, Arc::clone(&backend), 777).unwrap();
+    assert!(eagle3.is_eagle3);
+    assert_eq!(eagle3.fc.in_features, 3 * cfg.hidden_size);
+    let eagle3_toks = run_with_cfg(
+        SpeculativeConfig::Eagle {
+            model_path: "synthetic-e3".into(),
+            depth: 3,
+            top_k: 2,
+            max_tree_nodes: 10,
+        },
+        Some(eagle3),
+    )
+    .await;
+    assert_eq!(base_toks, eagle3_toks, "EAGLE-3 3-layer fusion greedy must match baseline losslessly");
+}
+
+#[tokio::test]
+async fn test_turboquant3_and_cascade_engine_e2e() {
+    use rinfer_core::KvCacheMode;
+    use rinfer_engine::{
+        EngineConfig, GenerateRequest, InferenceEngine, PromptInput, SingleDeviceExecutor,
+    };
+    use tokenizers::Tokenizer;
+
+    let mut vocab = serde_json::Map::new();
+    for i in 0..64usize {
+        let name = match i {
+            0 => "<unk>".to_string(),
+            1 => "<s>".to_string(),
+            2 => "</s>".to_string(),
+            k => format!("v{k}"),
+        };
+        vocab.insert(name, serde_json::json!(i));
+    }
+    let tok_json = serde_json::json!({
+        "version": "1.0",
+        "model": { "type": "WordLevel", "vocab": vocab, "unk_token": "<unk>" }
+    })
+    .to_string();
+    let tok = Tokenizer::from_bytes(tok_json.as_bytes()).unwrap();
+    let rtok = Arc::new(RinferTokenizer::from_hf_tokenizer(tok, None));
+
+    // head_dim = 32 (valid power of 2 in [16, 256])
+    let mut cfg = test_cfg();
+    cfg.hidden_size = 128;
+    cfg.intermediate_size = 256;
+    cfg.num_attention_heads = 4;
+    cfg.num_key_value_heads = 2;
+    cfg.head_dim = 32;
+    cfg.vocab_size = 64;
+    cfg.eos_token_ids = vec![];
+    let backend: Arc<dyn ComputeBackend> = Arc::new(CpuBackend::new());
+
+    let mk_std = DecoderTransformer::from_synthetic(
+        cfg.clone(),
+        Arc::clone(&backend),
+        Arc::new(SingleDeviceComm),
+        Arc::new(SingleDeviceComm),
+        404,
+    )
+    .unwrap();
+    let std_specs = mk_std.kv_layer_specs_with_mode(KvCacheMode::Standard);
+    let std_pool = KvBlockPool::allocate_per_layer(backend.as_ref(), &std_specs, 64, 4, DType::BF16).unwrap();
+
+    let mk_tq3 = DecoderTransformer::from_synthetic(
+        cfg.clone(),
+        Arc::clone(&backend),
+        Arc::new(SingleDeviceComm),
+        Arc::new(SingleDeviceComm),
+        404,
+    )
+    .unwrap();
+    let tq3_specs = mk_tq3.kv_layer_specs_with_mode(KvCacheMode::TurboQuant3);
+    let tq3_pool = KvBlockPool::allocate_per_layer(backend.as_ref(), &tq3_specs, 64, 4, DType::BF16).unwrap();
+
+    // 1) Memory footprint reduction check (BF16 128B/tok vs TQ3 36B/tok -> >3.2x smaller)
+    assert!(
+        tq3_pool.total_bytes() * 3 < std_pool.total_bytes(),
+        "expected TQ3 KV bytes ({}) < BF16/3 ({})",
+        tq3_pool.total_bytes(),
+        std_pool.total_bytes() / 3
+    );
+
+    // 2) Full Engine E2E generation with TurboQuant3 KV cache
+    let exec_tq3 = Box::new(SingleDeviceExecutor::from_parts(mk_tq3, Arc::clone(&backend), tq3_pool));
+    let eng_tq3 = InferenceEngine::start_with_executor(
+        "synth-tq3".into(),
+        exec_tq3,
+        Arc::clone(&rtok),
+        EngineConfig {
+            kv_cache_mode: KvCacheMode::TurboQuant3,
+            ..Default::default()
+        },
+        None,
+        None,
+    )
+    .unwrap();
+    let mut rx_tq3 = eng_tq3
+        .handle
+        .submit(GenerateRequest {
+            prompt: PromptInput::Tokens(vec![3, 7, 11, 15, 19, 23]),
+            sampling: SamplingParams {
+                temperature: 0.0,
+                max_tokens: 6,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    let mut out_tq3 = Vec::new();
+    while let Some(d) = rx_tq3.recv().await {
+        if let Some(id) = d.token_id {
+            out_tq3.push(id);
+        }
+        if d.finish_reason.is_some() {
+            break;
+        }
+    }
+    assert_eq!(out_tq3.len(), 6);
+
+    // 3) Cascade Attention shared-prefix batch decode lossless parity vs sequential baseline
+    let shared_prefix: Vec<u32> = (0..12).map(|i| (i * 3 + 5) % 60).collect();
+    let run_std_batch = |enable_apc: bool| {
+        let m = DecoderTransformer::from_synthetic(
+            cfg.clone(),
+            Arc::clone(&backend),
+            Arc::new(SingleDeviceComm),
+            Arc::new(SingleDeviceComm),
+            505,
+        )
+        .unwrap();
+        let specs = m.kv_layer_specs();
+        let pool = KvBlockPool::allocate_per_layer(backend.as_ref(), &specs, 64, 4, DType::F32).unwrap();
+        let exec = Box::new(SingleDeviceExecutor::from_parts(m, Arc::clone(&backend), pool));
+        InferenceEngine::start_with_executor(
+            "synth-cascade".into(),
+            exec,
+            Arc::clone(&rtok),
+            EngineConfig {
+                enable_prefix_cache: enable_apc,
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap()
+    };
+
+    let eng_single = run_std_batch(false);
+    let eng_cascade = run_std_batch(true);
+
+    let mut prompts = Vec::new();
+    for s in 0..4usize {
+        let mut p = shared_prefix.clone();
+        p.push(40 + s as u32);
+        prompts.push(p);
+    }
+
+    let mut seq_ref = Vec::new();
+    for p in &prompts {
+        let mut rx = eng_single
+            .handle
+            .submit(GenerateRequest {
+                prompt: PromptInput::Tokens(p.clone()),
+                sampling: SamplingParams {
+                    temperature: 0.0,
+                    max_tokens: 5,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        let mut toks = Vec::new();
+        while let Some(d) = rx.recv().await {
+            if let Some(id) = d.token_id {
+                toks.push(id);
+            }
+            if d.finish_reason.is_some() {
+                break;
+            }
+        }
+        seq_ref.push(toks);
+    }
+
+    // Seed prefix once then launch 3 concurrent shared-prefix decode requests
+    let mut rxs = Vec::new();
+    for p in &prompts {
+        rxs.push(
+            eng_cascade
+                .handle
+                .submit(GenerateRequest {
+                    prompt: PromptInput::Tokens(p.clone()),
+                    sampling: SamplingParams {
+                        temperature: 0.0,
+                        max_tokens: 5,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .unwrap(),
+        );
+    }
+    let mut cas_out = Vec::new();
+    for mut rx in rxs {
+        let mut toks = Vec::new();
+        while let Some(d) = rx.recv().await {
+            if let Some(id) = d.token_id {
+                toks.push(id);
+            }
+            if d.finish_reason.is_some() {
+                break;
+            }
+        }
+        cas_out.push(toks);
+    }
+    assert_eq!(seq_ref, cas_out, "Cascade shared-prefix batched decode must match baseline");
+}

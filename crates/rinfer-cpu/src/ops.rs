@@ -393,6 +393,158 @@ pub fn qk_norm_rope(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn fused_qkv_norm_rope_cache(
+    qkv: &Tensor,
+    q_norm_w: Option<&Tensor>,
+    k_norm_w: Option<&Tensor>,
+    positions: &Tensor,
+    slot_mapping: &Tensor,
+    rope: &RopeConfig,
+    rms_eps: f32,
+    attn_temp_tuning: Option<(f32, f32)>,
+    kv_scale: Option<(f32, f32)>,
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    q_out: &mut Tensor,
+    k_cache: &mut Tensor,
+    v_cache: &mut Tensor,
+) -> Result<()> {
+    let t = qkv.shape.dim(0)?;
+    if t == 0 {
+        return Ok(());
+    }
+    let qkv_stride = (num_q_heads + 2 * num_kv_heads) * head_dim;
+    if qkv.shape.dim(1)? != qkv_stride
+        || q_out.shape.as_slice() != [t, num_q_heads, head_dim]
+        || positions.numel() != t
+        || slot_mapping.numel() != t
+    {
+        return Err(RinferError::ShapeMismatch(
+            "fused_qkv_norm_rope_cache shape mismatch".into(),
+        ));
+    }
+    let block_size = k_cache.shape.dim(2)?;
+    let (k_inv_scale, v_inv_scale) = kv_scale
+        .map(|(ks, vs)| (1.0f32 / ks, 1.0f32 / vs))
+        .unwrap_or((1.0f32, 1.0f32));
+
+    let qkv_bytes = cpu_bytes(qkv)?;
+    let qkv_dt = qkv.dtype;
+    let q_out_dt = q_out.dtype;
+    let cache_dt = k_cache.dtype;
+    let pos_bytes = cpu_bytes(positions)?;
+    let pos_dt = positions.dtype;
+    let slots: &[i32] = bytemuck::cast_slice(cpu_bytes(slot_mapping)?);
+    let qn = match q_norm_w {
+        Some(n) => Some((cpu_bytes(n)?, n.dtype)),
+        None => None,
+    };
+    let kn = match k_norm_w {
+        Some(n) => Some((cpu_bytes(n)?, n.dtype)),
+        None => None,
+    };
+    let half_rot = rope.rotary_dim / 2;
+
+    let q_out_bytes = cpu_bytes_mut(q_out)?;
+    let q_tok_bytes = num_q_heads * head_dim * q_out_dt.size_bytes();
+
+    // Parallelize Q normalization + RoPE + temperature scaling -> q_out
+    q_out_bytes
+        .par_chunks_mut(q_tok_bytes)
+        .enumerate()
+        .try_for_each(|(ti, dst_tok)| -> Result<()> {
+            let pos = read_id(pos_bytes, ti, pos_dt)? as f32;
+            let mult = match attn_temp_tuning {
+                Some((sf, fl)) => {
+                    1.0f32 + sf * (((pos + 1.0f32) / fl).floor().max(1.0f32)).ln().max(0.0f32)
+                }
+                None => 1.0f32,
+            };
+            let mut vals = vec![0.0f32; head_dim];
+            for h in 0..num_q_heads {
+                let src_base = ti * qkv_stride + h * head_dim;
+                for i in 0..head_dim {
+                    vals[i] = read_f32_elem(qkv_bytes, src_base + i, qkv_dt);
+                }
+                if let Some((nw, n_dt)) = qn {
+                    let ss: f32 = vals.iter().map(|v| v * v).sum();
+                    let inv = 1.0f32 / (ss / head_dim as f32 + rms_eps).sqrt();
+                    for i in 0..head_dim {
+                        vals[i] = vals[i] * inv * read_f32_elem(nw, i, n_dt);
+                    }
+                }
+                for p in 0..half_rot {
+                    let (inv_freq, mscale) = rope_inv_freq(p, rope);
+                    let angle = pos * inv_freq;
+                    let (sin_a, cos_a) = angle.sin_cos();
+                    let (i0, i1) = match rope.style {
+                        RopeStyle::NeoX => (p, p + half_rot),
+                        RopeStyle::GptJ => (2 * p, 2 * p + 1),
+                    };
+                    let x0 = vals[i0];
+                    let x1 = vals[i1];
+                    vals[i0] = (x0 * cos_a - x1 * sin_a) * mscale;
+                    vals[i1] = (x0 * sin_a + x1 * cos_a) * mscale;
+                }
+                let dst_base = h * head_dim;
+                for i in 0..head_dim {
+                    write_f32_elem(dst_tok, dst_base + i, q_out_dt, vals[i] * mult);
+                }
+            }
+            Ok(())
+        })?;
+
+    // K norm + RoPE + scale -> k_cache, V scale -> v_cache
+    let k_cache_bytes = cpu_bytes_mut(k_cache)?;
+    let v_cache_bytes = cpu_bytes_mut(v_cache)?;
+    let mut vals = vec![0.0f32; head_dim];
+    for ti in 0..t {
+        let slot = slots[ti];
+        if slot < 0 {
+            continue;
+        }
+        let pos = read_id(pos_bytes, ti, pos_dt)? as f32;
+        let blk = (slot as usize) / block_size;
+        let off = (slot as usize) % block_size;
+        for kvh in 0..num_kv_heads {
+            let k_src_base = ti * qkv_stride + (num_q_heads + kvh) * head_dim;
+            let v_src_base = ti * qkv_stride + (num_q_heads + num_kv_heads + kvh) * head_dim;
+            let cache_base = ((blk * num_kv_heads + kvh) * block_size + off) * head_dim;
+            for i in 0..head_dim {
+                vals[i] = read_f32_elem(qkv_bytes, k_src_base + i, qkv_dt);
+            }
+            if let Some((nw, n_dt)) = kn {
+                let ss: f32 = vals.iter().map(|v| v * v).sum();
+                let inv = 1.0f32 / (ss / head_dim as f32 + rms_eps).sqrt();
+                for i in 0..head_dim {
+                    vals[i] = vals[i] * inv * read_f32_elem(nw, i, n_dt);
+                }
+            }
+            for p in 0..half_rot {
+                let (inv_freq, mscale) = rope_inv_freq(p, rope);
+                let angle = pos * inv_freq;
+                let (sin_a, cos_a) = angle.sin_cos();
+                let (i0, i1) = match rope.style {
+                    RopeStyle::NeoX => (p, p + half_rot),
+                    RopeStyle::GptJ => (2 * p, 2 * p + 1),
+                };
+                let x0 = vals[i0];
+                let x1 = vals[i1];
+                vals[i0] = (x0 * cos_a - x1 * sin_a) * mscale;
+                vals[i1] = (x0 * sin_a + x1 * cos_a) * mscale;
+            }
+            for i in 0..head_dim {
+                write_f32_elem(k_cache_bytes, cache_base + i, cache_dt, vals[i] * k_inv_scale);
+                let vv = read_f32_elem(qkv_bytes, v_src_base + i, qkv_dt) * v_inv_scale;
+                write_f32_elem(v_cache_bytes, cache_base + i, cache_dt, vv);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 3D M-RoPE for Qwen2.5-VL & Qwen3-VL (`positions_3d [3, T]`).
 pub fn mrope(
     q: &mut Tensor,

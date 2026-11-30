@@ -1,6 +1,6 @@
 mod bench;
 use clap::{Parser, Subcommand};
-use rinfer_core::{DType, DeviceId, Result, RinferError};
+use rinfer_core::{tq3_k_row_bytes, tq3_v_row_bytes, DType, DeviceId, KvCacheMode, Result, RinferError};
 use rinfer_diffusion::{DiffusionEngine, SchedulerKind};
 use rinfer_engine::{
     default_auto_device, make_backend, ChatMessage, EngineConfig, EngineHandle, EngineRole,
@@ -302,14 +302,15 @@ fn parse_device(s: &str) -> Result<DeviceId> {
     )))
 }
 
-fn parse_kv_dtype(s: &str) -> Result<DType> {
+fn parse_kv_dtype(s: &str) -> Result<(DType, KvCacheMode)> {
     match s.to_ascii_lowercase().as_str() {
-        "bf16" | "bfloat16" => Ok(DType::BF16),
-        "f16" | "fp16" | "float16" => Ok(DType::F16),
-        "f32" | "fp32" | "float32" => Ok(DType::F32),
-        "fp8" | "f8e4m3" | "e4m3" => Ok(DType::F8E4M3),
+        "bf16" | "bfloat16" => Ok((DType::BF16, KvCacheMode::Standard)),
+        "f16" | "fp16" | "float16" => Ok((DType::F16, KvCacheMode::Standard)),
+        "f32" | "fp32" | "float32" => Ok((DType::F32, KvCacheMode::Standard)),
+        "fp8" | "f8e4m3" | "e4m3" => Ok((DType::F8E4M3, KvCacheMode::Standard)),
+        "tq3" | "turboquant3" | "polarquant3" => Ok((DType::BF16, KvCacheMode::TurboQuant3)),
         other => Err(RinferError::InvalidArgument(format!(
-            "unsupported kv-dtype '{other}' (expected bf16|f16|f32|fp8)"
+            "unsupported kv-dtype '{other}' (expected bf16|f16|f32|fp8|tq3)"
         ))),
     }
 }
@@ -325,6 +326,27 @@ fn parse_speculative(
             max_lookup: 5,
             num_spec_tokens: num_tokens.max(1),
         }),
+        "suffix" => Ok(SpeculativeConfig::Suffix {
+            max_depth: num_tokens.max(8),
+            max_tree_nodes: 32,
+            max_spec_factor: 2.0,
+        }),
+        other if other.starts_with("suffix:") => {
+            let parts: Vec<&str> = method.split(':').collect();
+            let depth = parts
+                .get(1)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or_else(|| num_tokens.max(8));
+            let nodes = parts
+                .get(2)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(32);
+            Ok(SpeculativeConfig::Suffix {
+                max_depth: depth.clamp(1, 32),
+                max_tree_nodes: nodes.clamp(2, 128),
+                max_spec_factor: 2.0,
+            })
+        }
         "mtp" => Ok(SpeculativeConfig::Mtp {
             num_spec_tokens: num_tokens.max(1),
         }),
@@ -379,7 +401,7 @@ fn parse_speculative(
             })
         }
         other => Err(RinferError::InvalidArgument(format!(
-            "unknown --speculative-method '{other}' (expected none|ngram|draft|mtp|eagle)"
+            "unknown --speculative-method '{other}' (expected none|ngram|suffix|draft|mtp|eagle)"
         ))),
     }
 }
@@ -470,7 +492,7 @@ async fn real_main() -> Result<()> {
             kv_offload_max_gb,
         } => {
             let dev = parse_device(&device)?;
-            let kv_dt = parse_kv_dtype(&kv_dtype)?;
+            let (kv_dt, kv_mode) = parse_kv_dtype(&kv_dtype)?;
             let spec = parse_speculative(
                 &speculative_method,
                 speculative_model,
@@ -480,6 +502,7 @@ async fn real_main() -> Result<()> {
                 model: model.clone(),
                 device: dev,
                 kv_dtype: kv_dt,
+                kv_cache_mode: kv_mode,
                 enable_prefix_cache: !no_prefix_cache,
                 parallel: build_parallel(
                     dev,
@@ -707,7 +730,7 @@ async fn real_main() -> Result<()> {
             kv_offload_max_gb,
         } => {
             let dev = parse_device(&device)?;
-            let kv_dt = parse_kv_dtype(&kv_dtype)?;
+            let (kv_dt, kv_mode) = parse_kv_dtype(&kv_dtype)?;
             let parsed_task = EngineTask::parse(&task)?;
             let parsed_role = EngineRole::parse(&role)?;
             let spec = parse_speculative(
@@ -729,6 +752,7 @@ async fn real_main() -> Result<()> {
                         model: m.clone(),
                         device: dp_dev,
                         kv_dtype: kv_dt,
+                        kv_cache_mode: kv_mode,
                         max_num_seqs,
                         max_num_batched_tokens: max_batched_tokens,
                         gpu_memory_utilization: gpu_mem_util,
@@ -830,13 +854,14 @@ async fn real_main() -> Result<()> {
         } => {
             let _ = dp;
             let dev = parse_device(&device)?;
-            let kv_dt = parse_kv_dtype(&kv_dtype)?;
+            let (kv_dt, kv_mode) = parse_kv_dtype(&kv_dtype)?;
             if !mode.eq_ignore_ascii_case("sweep") {
                 return bench::cmd_bench(
                     &mode,
                     model,
                     dev,
                     kv_dt,
+                    kv_mode,
                     max_kv_blocks,
                     trials,
                     warmup,
@@ -860,6 +885,7 @@ async fn real_main() -> Result<()> {
                 model: model.clone(),
                 device: dev,
                 kv_dtype: kv_dt,
+                kv_cache_mode: kv_mode,
                 enable_prefix_cache: false,
                 parallel: build_parallel(dev, tp, pp, ep, 0, 1, None, devices.as_deref())?,
                 speculative: spec,
@@ -1305,6 +1331,10 @@ fn cmd_inspect(model: &str) -> Result<()> {
                 num_kv_heads,
                 head_dim,
             } => 2 * num_kv_heads * head_dim * cfg.compute_dtype.size_bytes(),
+            KvLayerSpec::TurboQuant3 {
+                num_kv_heads,
+                head_dim,
+            } => num_kv_heads * (tq3_k_row_bytes(*head_dim) + tq3_v_row_bytes(*head_dim)),
             KvLayerSpec::MlaLatent {
                 kv_lora_rank,
                 qk_rope_head_dim,
