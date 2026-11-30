@@ -99,6 +99,117 @@ impl ResnetBlock2D {
     }
 }
 
+/// Converts raw element bytes between `[B, C, H, W]` (`NCHW`) and `[B, H*W, C]` (`NHWC`).
+pub fn permute_nchw_to_nhwc(
+    src: &[u8],
+    batch: usize,
+    ch: usize,
+    h: usize,
+    w: usize,
+    elem_bytes: usize,
+) -> Vec<u8> {
+    let hw = h * w;
+    let mut dst = vec![0u8; src.len()];
+    for bi in 0..batch {
+        for yx in 0..hw {
+            for c in 0..ch {
+                let s = ((bi * ch + c) * hw + yx) * elem_bytes;
+                let d = ((bi * hw + yx) * ch + c) * elem_bytes;
+                dst[d..d + elem_bytes].copy_from_slice(&src[s..s + elem_bytes]);
+            }
+        }
+    }
+    dst
+}
+
+/// Converts raw element bytes between `[B, H*W, C]` (`NHWC`) and `[B, C, H, W]` (`NCHW`).
+pub fn permute_nhwc_to_nchw(
+    src: &[u8],
+    batch: usize,
+    ch: usize,
+    h: usize,
+    w: usize,
+    elem_bytes: usize,
+) -> Vec<u8> {
+    let hw = h * w;
+    let mut dst = vec![0u8; src.len()];
+    for bi in 0..batch {
+        for yx in 0..hw {
+            for c in 0..ch {
+                let s = ((bi * hw + yx) * ch + c) * elem_bytes;
+                let d = ((bi * ch + c) * hw + yx) * elem_bytes;
+                dst[d..d + elem_bytes].copy_from_slice(&src[s..s + elem_bytes]);
+            }
+        }
+    }
+    dst
+}
+
+struct MidAttention2D {
+    norm_w: Tensor,
+    norm_b: Tensor,
+    q_w: Tensor,
+    q_b: Option<Tensor>,
+    k_w: Tensor,
+    k_b: Option<Tensor>,
+    v_w: Tensor,
+    v_b: Option<Tensor>,
+    o_w: Tensor,
+    o_b: Option<Tensor>,
+    num_groups: usize,
+    num_heads: usize,
+}
+
+impl MidAttention2D {
+    fn forward(&self, b: &dyn ComputeBackend, x: &Tensor) -> Result<Tensor> {
+        let batch = x.shape.dim(0)?;
+        let c = x.shape.dim(1)?;
+        let h = x.shape.dim(2)?;
+        let w = x.shape.dim(3)?;
+        let hw = h * w;
+        let dt = x.dtype;
+        let hd = (c / self.num_heads.max(1)).max(1);
+        let nh = c / hd;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+
+        let mut gn = b.alloc(x.shape, dt)?;
+        b.group_norm(x, self.num_groups, Some(&self.norm_w), Some(&self.norm_b), 1e-6, &mut gn)?;
+        b.end_step_and_sync()?;
+        let nhwc_bytes = permute_nchw_to_nhwc(&b.copy_to_host(&gn)?, batch, c, h, w, dt.size_bytes());
+        b.begin_step()?;
+
+        let tok_in = b.from_host_bytes(&nhwc_bytes, Shape::new(&[batch * hw, c])?, dt)?;
+        let mut q = b.alloc(Shape::new(&[batch * hw, c])?, dt)?;
+        let mut k = b.alloc(Shape::new(&[batch * hw, c])?, dt)?;
+        let mut v = b.alloc(Shape::new(&[batch * hw, c])?, dt)?;
+        b.matmul(&tok_in, &self.q_w, &mut q)?;
+        if let Some(qb) = &self.q_b { b.add_bias_inplace(&mut q, qb)?; }
+        b.matmul(&tok_in, &self.k_w, &mut k)?;
+        if let Some(kb) = &self.k_b { b.add_bias_inplace(&mut k, kb)?; }
+        b.matmul(&tok_in, &self.v_w, &mut v)?;
+        if let Some(vb) = &self.v_b { b.add_bias_inplace(&mut v, vb)?; }
+
+        let q4 = q.view_reshape(&[batch, hw, nh, hd])?;
+        let k4 = k.view_reshape(&[batch, hw, nh, hd])?;
+        let v4 = v.view_reshape(&[batch, hw, nh, hd])?;
+        let mut ao4 = b.alloc(Shape::new(&[batch, hw, nh, hd])?, dt)?;
+        b.full_attention(&q4, &k4, &v4, scale, false, &mut ao4)?;
+
+        let ao2 = ao4.view_reshape(&[batch * hw, c])?;
+        let mut proj = b.alloc(Shape::new(&[batch * hw, c])?, dt)?;
+        b.matmul(&ao2, &self.o_w, &mut proj)?;
+        if let Some(ob) = &self.o_b { b.add_bias_inplace(&mut proj, ob)?; }
+
+        b.end_step_and_sync()?;
+        let nchw_bytes = permute_nhwc_to_nchw(&b.copy_to_host(&proj)?, batch, c, h, w, dt.size_bytes());
+        b.begin_step()?;
+
+        let mut out = b.from_host_bytes(&nchw_bytes, x.shape, dt)?;
+        b.add_inplace(&mut out, x)?;
+        Ok(out)
+    }
+}
+
 struct UpDecoderBlock {
     resnets: Vec<ResnetBlock2D>,
     upsample_conv_w: Option<Tensor>,
@@ -108,9 +219,12 @@ struct UpDecoderBlock {
 /// AutoencoderKL Decoder (supports 4ch SD1.5/SDXL and 16ch FLUX.1 latents).
 pub struct AutoencoderKlDecoder {
     pub cfg: VaeConfig,
+    post_quant_conv_w: Option<Tensor>,
+    post_quant_conv_b: Option<Tensor>,
     conv_in_w: Tensor,
     conv_in_b: Tensor,
     mid_res1: ResnetBlock2D,
+    mid_attn: Option<MidAttention2D>,
     mid_res2: ResnetBlock2D,
     up_blocks: Vec<UpDecoderBlock>,
     conv_norm_out_w: Tensor,
@@ -162,6 +276,20 @@ impl AutoencoderKlDecoder {
         let conv_in_w = fill(&[top_c, cfg.latent_channels, 3, 3], 0.02)?;
         let conv_in_b = fill(&[top_c], 0.0)?;
         let mid_res1 = mk_res(top_c, top_c)?;
+        let mid_attn = Some(MidAttention2D {
+            norm_w: fill(&[top_c], 1.0)?,
+            norm_b: fill(&[top_c], 0.0)?,
+            q_w: fill(&[top_c, top_c], 0.02)?,
+            q_b: None,
+            k_w: fill(&[top_c, top_c], 0.02)?,
+            k_b: None,
+            v_w: fill(&[top_c, top_c], 0.02)?,
+            v_b: None,
+            o_w: fill(&[top_c, top_c], 0.02)?,
+            o_b: None,
+            num_groups: cfg.norm_num_groups,
+            num_heads: 1,
+        });
         let mid_res2 = mk_res(top_c, top_c)?;
 
         let mut up_blocks = Vec::new();
@@ -190,9 +318,12 @@ impl AutoencoderKlDecoder {
         }
 
         Ok(Self {
+            post_quant_conv_w: None,
+            post_quant_conv_b: None,
             conv_in_w,
             conv_in_b,
             mid_res1,
+            mid_attn,
             mid_res2,
             up_blocks,
             conv_norm_out_w: fill(&[prev_c], 1.0)?,
@@ -206,17 +337,14 @@ impl AutoencoderKlDecoder {
 
     pub fn load(cfg: VaeConfig, source: &WeightSource, b: &dyn ComputeBackend, dt: DType) -> Result<Self> {
         let lt = |k: &str| source.load_tensor(k, b);
+        let opt = |k: &str| -> Result<Option<Tensor>> {
+            if source.contains(k) {
+                Ok(Some(lt(k)?))
+            } else {
+                Ok(None)
+            }
+        };
         let load_res = |p: &str| -> Result<ResnetBlock2D> {
-            let sc_w = if source.contains(&format!("{p}.conv_shortcut.weight")) {
-                Some(lt(&format!("{p}.conv_shortcut.weight"))?)
-            } else {
-                None
-            };
-            let sc_b = if source.contains(&format!("{p}.conv_shortcut.bias")) {
-                Some(lt(&format!("{p}.conv_shortcut.bias"))?)
-            } else {
-                None
-            };
             Ok(ResnetBlock2D {
                 norm1_w: lt(&format!("{p}.norm1.weight"))?,
                 norm1_b: lt(&format!("{p}.norm1.bias"))?,
@@ -226,15 +354,54 @@ impl AutoencoderKlDecoder {
                 norm2_b: lt(&format!("{p}.norm2.bias"))?,
                 conv2_w: lt(&format!("{p}.conv2.weight"))?,
                 conv2_b: lt(&format!("{p}.conv2.bias"))?,
-                shortcut_w: sc_w,
-                shortcut_b: sc_b,
+                shortcut_w: opt(&format!("{p}.conv_shortcut.weight"))?,
+                shortcut_b: opt(&format!("{p}.conv_shortcut.bias"))?,
                 num_groups: cfg.norm_num_groups,
             })
         };
 
+        let post_quant_conv_w = opt("post_quant_conv.weight")?;
+        let post_quant_conv_b = opt("post_quant_conv.bias")?;
         let conv_in_w = lt("decoder.conv_in.weight")?;
         let conv_in_b = lt("decoder.conv_in.bias")?;
         let mid_res1 = load_res("decoder.mid_block.resnets.0")?;
+        let mid_ap = "decoder.mid_block.attentions.0";
+        let mid_attn = if source.contains(&format!("{mid_ap}.group_norm.weight"))
+            || source.contains(&format!("{mid_ap}.norm.weight"))
+        {
+            let norm_w = lt(&format!("{mid_ap}.group_norm.weight"))
+                .or_else(|_| lt(&format!("{mid_ap}.norm.weight")))?;
+            let norm_b = lt(&format!("{mid_ap}.group_norm.bias"))
+                .or_else(|_| lt(&format!("{mid_ap}.norm.bias")))?;
+            let q_w = lt(&format!("{mid_ap}.to_q.weight"))
+                .or_else(|_| lt(&format!("{mid_ap}.query.weight")))?;
+            let q_b = opt(&format!("{mid_ap}.to_q.bias"))?.or(opt(&format!("{mid_ap}.query.bias"))?);
+            let k_w = lt(&format!("{mid_ap}.to_k.weight"))
+                .or_else(|_| lt(&format!("{mid_ap}.key.weight")))?;
+            let k_b = opt(&format!("{mid_ap}.to_k.bias"))?.or(opt(&format!("{mid_ap}.key.bias"))?);
+            let v_w = lt(&format!("{mid_ap}.to_v.weight"))
+                .or_else(|_| lt(&format!("{mid_ap}.value.weight")))?;
+            let v_b = opt(&format!("{mid_ap}.to_v.bias"))?.or(opt(&format!("{mid_ap}.value.bias"))?);
+            let o_w = lt(&format!("{mid_ap}.to_out.0.weight"))
+                .or_else(|_| lt(&format!("{mid_ap}.proj_attn.weight")))?;
+            let o_b = opt(&format!("{mid_ap}.to_out.0.bias"))?.or(opt(&format!("{mid_ap}.proj_attn.bias"))?);
+            Some(MidAttention2D {
+                norm_w,
+                norm_b,
+                q_w,
+                q_b,
+                k_w,
+                k_b,
+                v_w,
+                v_b,
+                o_w,
+                o_b,
+                num_groups: cfg.norm_num_groups,
+                num_heads: 1,
+            })
+        } else {
+            None
+        };
         let mid_res2 = load_res("decoder.mid_block.resnets.1")?;
 
         let mut up_blocks = Vec::new();
@@ -262,9 +429,12 @@ impl AutoencoderKlDecoder {
         }
 
         Ok(Self {
+            post_quant_conv_w,
+            post_quant_conv_b,
             conv_in_w,
             conv_in_b,
             mid_res1,
+            mid_attn,
             mid_res2,
             up_blocks,
             conv_norm_out_w: lt("decoder.conv_norm_out.weight")?,
@@ -290,6 +460,17 @@ impl AutoencoderKlDecoder {
         )?;
         let mut x = b.alloc(lat_f32.shape, self.compute_dtype)?;
         b.cast_dtype(&lat_f32, &mut x)?;
+        if let Some(pq_w) = &self.post_quant_conv_w {
+            let mut pq_out = b.alloc(x.shape, self.compute_dtype)?;
+            b.conv2d(
+                &x,
+                pq_w,
+                self.post_quant_conv_b.as_ref(),
+                Conv2dParams::default(),
+                &mut pq_out,
+            )?;
+            x = pq_out;
+        }
 
         let top_c = self.conv_in_w.shape.dim(0)?;
         let mut h = b.alloc(Shape::new(&[batch, top_c, lh, lw])?, self.compute_dtype)?;
@@ -306,6 +487,9 @@ impl AutoencoderKlDecoder {
             &mut h,
         )?;
         h = self.mid_res1.forward(b, &h)?;
+        if let Some(ma) = &self.mid_attn {
+            h = ma.forward(b, &h)?;
+        }
         h = self.mid_res2.forward(b, &h)?;
 
         for ub in &self.up_blocks {

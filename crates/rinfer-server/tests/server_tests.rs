@@ -82,7 +82,7 @@ fn build_test_engine() -> InferenceEngine {
     ));
     let diff = Arc::new(DiffusionEngine::new_synthetic_flux(cpu, DType::F32).unwrap());
 
-    InferenceEngine::start_with_executor(
+    let mut eng = InferenceEngine::start_with_executor(
         "test-model".into(),
         exec,
         rtok,
@@ -90,7 +90,9 @@ fn build_test_engine() -> InferenceEngine {
         None,
         Some(diff),
     )
-    .unwrap()
+    .unwrap();
+    eng.handle.diffusion_model_name = Some("synthetic-flux".into());
+    eng
 }
 
 #[tokio::test]
@@ -140,12 +142,14 @@ async fn test_openai_server_endpoints() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // 4. POST /v1/images/generations
+    // 4. POST /v1/images/generations (batch n=2 + base64 PNG decode verification)
     let img_body = serde_json::json!({
         "prompt": "neon skyline",
         "size": "16x16",
         "steps": 2,
-        "seed": 1
+        "guidance_scale": 3.5,
+        "seed": 1,
+        "n": 2
     });
     let resp = app
         .clone()
@@ -164,7 +168,14 @@ async fn test_openai_server_endpoints() {
         .await
         .unwrap();
     let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert!(v["data"][0]["b64_json"].as_str().unwrap().len() > 20);
+    let arr = v["data"].as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    for item in arr {
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+        let raw_png = BASE64.decode(item["b64_json"].as_str().unwrap()).unwrap();
+        let im = image::load_from_memory(&raw_png).unwrap();
+        assert_eq!((im.width(), im.height()), (16, 16));
+    }
 
     // 5. GET /metrics
     let resp = app

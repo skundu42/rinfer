@@ -11,6 +11,6 @@ pub use schedulers::{
     DdimScheduler, DpmSolverMultistepScheduler, EulerDiscreteScheduler,
     FlowMatchEulerDiscreteScheduler, SchedulerKind,
 };
-pub use text_encoder::PromptTextEncoder;
+pub use text_encoder::{ClipConfig, ClipTextEncoder, EncodedPrompt, PromptTextEncoder, T5TextEncoder};
 pub use unet::{sinusoidal_timestep_embedding, UNet2DConditionModel, UNetConfig};
 pub use vae::{AutoencoderKlDecoder, VaeConfig};

@@ -150,6 +150,7 @@ pub struct EngineHandle {
     pub tokenizer: Option<Arc<RinferTokenizer>>,
     pub vision: Option<Arc<dyn VisionEncoder>>,
     pub diffusion: Option<Arc<dyn DiffusionPipeline>>,
+    pub diffusion_model_name: Option<String>,
     pub metrics: Arc<EngineMetrics>,
     cmd_tx: Option<mpsc::UnboundedSender<EngineCmd>>,
     next_seq_id: Arc<AtomicU64>,
@@ -671,6 +672,7 @@ impl InferenceEngine {
                 tokenizer: Some(tokenizer),
                 vision,
                 diffusion,
+                diffusion_model_name: None,
                 metrics,
                 cmd_tx: Some(cmd_tx),
                 next_seq_id: Arc::new(AtomicU64::new(1)),
@@ -683,12 +685,13 @@ impl InferenceEngine {
     pub fn diffusion_only(model_name: String, diffusion: Arc<dyn DiffusionPipeline>) -> Self {
         Self {
             handle: EngineHandle {
-                model_name,
+                model_name: model_name.clone(),
                 model_config: None,
                 backend: None,
                 tokenizer: None,
                 vision: None,
                 diffusion: Some(diffusion),
+                diffusion_model_name: Some(model_name),
                 metrics: Arc::new(EngineMetrics::default()),
                 cmd_tx: None,
                 next_seq_id: Arc::new(AtomicU64::new(1)),

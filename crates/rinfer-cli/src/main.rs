@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 use rinfer_core::{DType, DeviceId, Result, RinferError};
-use rinfer_diffusion::DiffusionEngine;
+use rinfer_diffusion::{DiffusionEngine, SchedulerKind};
 use rinfer_engine::{
     default_auto_device, make_backend, ChatMessage, EngineConfig, EngineHandle, GenerateRequest,
     InferenceEngine, ParallelConfig, PromptInput, SamplingParams,
@@ -67,7 +67,8 @@ enum Command {
     },
     /// Start an OpenAI-compatible HTTP / SSE server
     Serve {
-        model: String,
+        #[arg(required_unless_present = "diffusion_model")]
+        model: Option<String>,
         #[arg(long, default_value = "0.0.0.0")]
         host: String,
         #[arg(long, default_value_t = 8000)]
@@ -90,6 +91,8 @@ enum Command {
         devices: Option<String>,
         #[arg(long)]
         diffusion_model: Option<String>,
+        #[arg(long, default_value_t = false)]
+        diffusion_offload: bool,
         #[arg(long, default_value_t = false)]
         no_prefix_cache: bool,
     },
@@ -136,9 +139,26 @@ enum Command {
         device: String,
         #[arg(long, default_value_t = false)]
         offload: bool,
+        #[arg(long, default_value = "auto")]
+        scheduler: String,
+        #[arg(long, default_value_t = 1)]
+        n: usize,
         #[arg(short, long, default_value = "out.png")]
         output: PathBuf,
     },
+}
+
+fn parse_scheduler(s: &str) -> Result<Option<SchedulerKind>> {
+    match s.to_ascii_lowercase().as_str() {
+        "auto" => Ok(None),
+        "flowmatch" | "flow_match" | "flux" => Ok(Some(SchedulerKind::FlowMatchEuler)),
+        "euler" => Ok(Some(SchedulerKind::EulerDiscrete)),
+        "ddim" => Ok(Some(SchedulerKind::Ddim)),
+        "dpm++" | "dpm" | "dpm_solver" => Ok(Some(SchedulerKind::DpmSolverMultistep)),
+        other => Err(RinferError::InvalidArgument(format!(
+            "unknown scheduler '{other}' (expected auto|flowmatch|euler|ddim|dpm++)"
+        ))),
+    }
 }
 
 fn parse_device(s: &str) -> Result<DeviceId> {
@@ -394,31 +414,52 @@ async fn real_main() -> Result<()> {
             pp,
             devices,
             diffusion_model,
+            diffusion_offload,
             no_prefix_cache,
         } => {
             let dev = parse_device(&device)?;
             let kv_dt = parse_kv_dtype(&kv_dtype)?;
-            let eng_cfg = EngineConfig {
-                model: model.clone(),
-                device: dev,
-                kv_dtype: kv_dt,
-                max_num_seqs,
-                max_num_batched_tokens: max_batched_tokens,
-                gpu_memory_utilization: gpu_mem_util,
-                max_kv_blocks: None,
-                enable_prefix_cache: !no_prefix_cache,
-                parallel: build_parallel(dev, tp, pp, devices.as_deref())?,
-            };
-            let mut engine = InferenceEngine::load(eng_cfg)?;
-            if let Some(d_path) = diffusion_model {
+            let mut engine = if let Some(m) = model {
+                let eng_cfg = EngineConfig {
+                    model: m,
+                    device: dev,
+                    kv_dtype: kv_dt,
+                    max_num_seqs,
+                    max_num_batched_tokens: max_batched_tokens,
+                    gpu_memory_utilization: gpu_mem_util,
+                    max_kv_blocks: None,
+                    enable_prefix_cache: !no_prefix_cache,
+                    parallel: build_parallel(dev, tp, pp, devices.as_deref())?,
+                };
+                let mut e = InferenceEngine::load(eng_cfg)?;
+                if let Some(d_spec) = diffusion_model {
+                    let backend = make_backend(dev)?;
+                    let diff = Arc::new(DiffusionEngine::from_model_spec(
+                        &d_spec,
+                        backend,
+                        diffusion_offload,
+                        None,
+                    )?);
+                    e.handle.diffusion = Some(diff);
+                    e.handle.diffusion_model_name = Some(d_spec);
+                }
+                e
+            } else {
+                let d_spec = diffusion_model.ok_or_else(|| {
+                    RinferError::InvalidArgument(
+                        "either <MODEL> or --diffusion-model must be supplied to `rinfer serve`".into(),
+                    )
+                })?;
                 let backend = make_backend(dev)?;
-                let diff = Arc::new(DiffusionEngine::load_from_dir(
-                    &PathBuf::from(&d_path),
+                let diff = Arc::new(DiffusionEngine::from_model_spec(
+                    &d_spec,
                     backend,
-                    false,
+                    diffusion_offload,
+                    None,
                 )?);
-                engine.handle.diffusion = Some(diff);
-            }
+                InferenceEngine::diffusion_only(d_spec, diff)
+            };
+            let _ = &mut engine;
             let addr: SocketAddr = format!("{host}:{port}")
                 .parse()
                 .map_err(|e| RinferError::InvalidArgument(format!("bad addr: {e}")))?;
@@ -518,19 +559,18 @@ async fn real_main() -> Result<()> {
             seed,
             device,
             offload,
+            scheduler,
+            n,
             output,
         } => {
             let dev = parse_device(&device)?;
             let backend = make_backend(dev)?;
+            let sched_ovr = parse_scheduler(&scheduler)?;
             let (w, h) = size
                 .split_once('x')
                 .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
                 .unwrap_or((512, 512));
-            let diff = if model == "synthetic-flux" {
-                DiffusionEngine::new_synthetic_flux(backend, DType::F32)?
-            } else {
-                DiffusionEngine::load_from_dir(&PathBuf::from(&model), backend, offload)?
-            };
+            let diff = DiffusionEngine::from_model_spec(&model, backend, offload, sched_ovr)?;
             let t0 = Instant::now();
             let imgs = diff.generate(&ImageGenRequest {
                 prompt,
@@ -540,16 +580,38 @@ async fn real_main() -> Result<()> {
                 steps,
                 guidance_scale: guidance,
                 seed,
-                n: 1,
+                n: n.max(1),
             })?;
-            std::fs::write(&output, &imgs[0].png_bytes)?;
-            println!(
-                "Generated {}x{} image to {} in {:.2}s",
-                imgs[0].width,
-                imgs[0].height,
-                output.display(),
-                t0.elapsed().as_secs_f64()
-            );
+            let dt_s = t0.elapsed().as_secs_f64();
+            if imgs.len() == 1 {
+                std::fs::write(&output, &imgs[0].png_bytes)?;
+                println!(
+                    "Generated {}x{} image to {} in {:.2}s",
+                    imgs[0].width,
+                    imgs[0].height,
+                    output.display(),
+                    dt_s
+                );
+            } else {
+                let stem = output
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("out");
+                let parent = output.parent().unwrap_or_else(|| std::path::Path::new("."));
+                for (idx, im) in imgs.iter().enumerate() {
+                    let p = parent.join(format!("{stem}_{idx}.png"));
+                    std::fs::write(&p, &im.png_bytes)?;
+                    println!(
+                        "Generated {}x{} image [{}/{}] to {} ({:.2}s total)",
+                        im.width,
+                        im.height,
+                        idx + 1,
+                        imgs.len(),
+                        p.display(),
+                        dt_s
+                    );
+                }
+            }
             Ok(())
         }
     }

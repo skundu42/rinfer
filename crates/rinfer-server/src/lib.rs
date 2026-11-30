@@ -76,14 +76,34 @@ async fn metrics(State(st): State<AppState>) -> impl IntoResponse {
 }
 
 async fn list_models(State(st): State<AppState>) -> impl IntoResponse {
-    Json(ModelsResponse {
-        object: "list",
-        data: vec![ModelCard {
+    let ts = unix_ts();
+    let mut data = Vec::new();
+    if st.engine.tokenizer.is_some() || st.engine.diffusion.is_none() {
+        data.push(ModelCard {
             id: st.engine.model_name.clone(),
             object: "model",
-            created: unix_ts(),
+            created: ts,
             owned_by: "rinfer",
-        }],
+        });
+    }
+    if st.engine.diffusion.is_some() {
+        let diff_id = st
+            .engine
+            .diffusion_model_name
+            .clone()
+            .unwrap_or_else(|| st.engine.model_name.clone());
+        if !data.iter().any(|m| m.id == diff_id) {
+            data.push(ModelCard {
+                id: diff_id,
+                object: "model",
+                created: ts,
+                owned_by: "rinfer-diffusion",
+            });
+        }
+    }
+    Json(ModelsResponse {
+        object: "list",
+        data,
     })
 }
 
