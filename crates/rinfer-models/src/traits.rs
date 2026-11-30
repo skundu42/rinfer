@@ -42,6 +42,13 @@ pub trait TextModel: Send + Sync {
     /// Executes a full forward pass over `batch` and returns logits `[num_outputs, vocab_size]`
     /// (on the final pipeline stage, or an intermediate hidden-state tensor on earlier stages).
     fn forward(&self, batch: &ForwardBatch, kv_pool: &mut KvBlockPool) -> Result<Tensor>;
+
+    /// Gathers raw text token embeddings `[token_ids.len() * hidden_size]` as F32 for VLM merging.
+    fn embed_tokens_f32(&self, _token_ids: &[u32]) -> Result<Vec<f32>> {
+        Err(rinfer_core::RinferError::Unsupported(
+            "embed_tokens_f32 not implemented".into(),
+        ))
+    }
 }
 
 /// Output of encoding images for a Vision-Language Model.

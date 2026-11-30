@@ -5,7 +5,7 @@ use crate::sampler::{sample_next_token, SamplerState, SamplingParams, StopString
 use crate::scheduler::{ActiveSequence, ContinuousScheduler, MultimodalData, StreamDelta};
 use crate::tokenizer::{ChatMessage, RinferTokenizer, StreamingDecoder};
 use parking_lot::RwLock;
-use rinfer_core::{DType, DeviceId, Result, RinferError};
+use rinfer_core::{ComputeBackend, DType, DeviceId, Result, RinferError, RopeScaling};
 use rinfer_formats::{resolve_model_path, ResolvedModel, WeightSource};
 use rinfer_kv::KvStats;
 use rinfer_models::{DiffusionPipeline, ModelConfig, VisionEncoder};
@@ -138,6 +138,7 @@ impl EngineMetrics {
 
 enum EngineCmd {
     Submit(ActiveSequence),
+    EmbedTokens(Vec<u32>, crossbeam_channel::Sender<Result<Vec<f32>>>),
     Shutdown,
 }
 
@@ -145,6 +146,7 @@ enum EngineCmd {
 pub struct EngineHandle {
     pub model_name: String,
     pub model_config: Option<ModelConfig>,
+    pub backend: Option<Arc<dyn ComputeBackend>>,
     pub tokenizer: Option<Arc<RinferTokenizer>>,
     pub vision: Option<Arc<dyn VisionEncoder>>,
     pub diffusion: Option<Arc<dyn DiffusionPipeline>>,
@@ -187,7 +189,7 @@ impl EngineHandle {
             );
         }
 
-        // Optional VLM image encoding -> replace image_token_id placeholders or prepend visual embeds
+        // Optional VLM image encoding -> replace image_token_id placeholders, merge text+vision embeds, & compute M-RoPE
         let multimodal = if !req.images.is_empty() {
             let vision = self.vision.as_ref().ok_or_else(|| {
                 RinferError::Unsupported(
@@ -195,37 +197,129 @@ impl EngineHandle {
                         .into(),
                 )
             })?;
-            let cpu_tmp = rinfer_cpu::CpuBackend::new();
-            let enc = vision.encode_images(&req.images, &cpu_tmp)?;
+            let vis_backend = self.backend.clone().unwrap_or_else(|| {
+                Arc::new(rinfer_cpu::CpuBackend::new()) as Arc<dyn ComputeBackend>
+            });
+            let enc = vision.encode_images(&req.images, vis_backend.as_ref())?;
             let cfg = self.model_config.as_ref().unwrap();
             let h = cfg.hidden_size;
-            let n_vis = enc.embeddings_f32.len() / h;
+            let n_vis = enc.embeddings_f32.len() / h.max(1);
             let image_tok = cfg.image_token_id.unwrap_or(151655);
 
-            // Expand prompt_tokens if image_tok placeholder appears, else prepend visual placeholders
-            let mut expanded = Vec::with_capacity(prompt_tokens.len() + n_vis);
-            if let Some(pos) = prompt_tokens.iter().position(|&t| t == image_tok) {
-                expanded.extend_from_slice(&prompt_tokens[..pos]);
-                expanded.extend(std::iter::repeat_n(image_tok, n_vis));
-                expanded.extend_from_slice(&prompt_tokens[pos + 1..]);
+            // Compute token count per image from grid_thw
+            let total_raw_patches: usize = enc.grid_thw.iter().map(|g| g[0] * g[1] * g[2]).sum();
+            let spatial_merge = if n_vis > 0 && total_raw_patches >= n_vis {
+                let ratio = total_raw_patches / n_vis;
+                let s = (ratio as f64).sqrt().round() as usize;
+                s.max(1)
             } else {
-                expanded.extend(std::iter::repeat_n(image_tok, n_vis));
-                expanded.extend_from_slice(&prompt_tokens);
+                2
+            };
+            let mut per_img_toks: Vec<usize> = enc
+                .grid_thw
+                .iter()
+                .map(|&[gt, gh, gw]| gt * (gh / spatial_merge).max(1) * (gw / spatial_merge).max(1))
+                .collect();
+            if per_img_toks.iter().sum::<usize>() != n_vis || per_img_toks.is_empty() {
+                per_img_toks = vec![n_vis];
+            }
+
+            // Expand prompt_tokens placeholders cleanly, tracking visual spans (start_pos, len, mm_hash)
+            let mut expanded = Vec::with_capacity(prompt_tokens.len() + n_vis);
+            let mut spans: Vec<(usize, usize, u128)> = Vec::new();
+            let mut img_cursor = 0usize;
+            for &tok in &prompt_tokens {
+                if tok == image_tok && img_cursor < per_img_toks.len() {
+                    let span_start = expanded.len();
+                    let cnt = per_img_toks[img_cursor];
+                    let hash = *enc.mm_hashes.get(img_cursor).unwrap_or(&0);
+                    expanded.extend(std::iter::repeat_n(image_tok, cnt));
+                    spans.push((span_start, cnt, hash));
+                    img_cursor += 1;
+                } else {
+                    expanded.push(tok);
+                }
+            }
+            if img_cursor < per_img_toks.len() {
+                let mut prefix = Vec::new();
+                let mut prefix_spans = Vec::new();
+                while img_cursor < per_img_toks.len() {
+                    let span_start = prefix.len();
+                    let cnt = per_img_toks[img_cursor];
+                    let hash = *enc.mm_hashes.get(img_cursor).unwrap_or(&0);
+                    prefix.extend(std::iter::repeat_n(image_tok, cnt));
+                    prefix_spans.push((span_start, cnt, hash));
+                    img_cursor += 1;
+                }
+                let shift = prefix.len();
+                prefix.extend_from_slice(&expanded);
+                for (st, _, _) in &mut spans {
+                    *st += shift;
+                }
+                prefix_spans.extend(spans);
+                spans = prefix_spans;
+                expanded = prefix;
             }
             prompt_tokens = expanded;
 
-            // Build full prompt embeddings: scatter text embeddings + visual embeddings
-            // For now we pass visual embeddings + token_ids for text via placeholder zero-merge
-            // (or in Phase 3A VisionModel we build exact merged embeddings when embed_tokens is provided).
-            let mut mm_hashes = vec![None; prompt_tokens.len().div_ceil(16)];
-            if let Some(&h0) = enc.mm_hashes.first() {
-                if !mm_hashes.is_empty() {
-                    mm_hashes[0] = Some(h0);
+            // Fetch true text token embeddings and merge visual embeddings into placeholder spans
+            let (emb_tx, emb_rx) = crossbeam_channel::bounded(1);
+            tx_cmd
+                .send(EngineCmd::EmbedTokens(prompt_tokens.clone(), emb_tx))
+                .map_err(|_| RinferError::BackendError("engine worker loop stopped".into()))?;
+            let mut merged = match emb_rx
+                .recv()
+                .map_err(|_| RinferError::BackendError("embed_tokens channel closed".into()))?
+            {
+                Ok(v) => v,
+                Err(_) => vec![0.0f32; prompt_tokens.len() * h],
+            };
+
+            let mut vis_off = 0usize;
+            for &(span_start, cnt, _) in &spans {
+                let end = vis_off + cnt * h;
+                if end <= enc.embeddings_f32.len()
+                    && (span_start + cnt) * h <= merged.len()
+                {
+                    merged[span_start * h..(span_start + cnt) * h]
+                        .copy_from_slice(&enc.embeddings_f32[vis_off..end]);
+                }
+                vis_off = end;
+            }
+
+            let use_mrope = matches!(cfg.rope_scaling, RopeScaling::MRope { .. })
+                || cfg.model_type.contains("vl")
+                || cfg.model_type.contains("qwen3_5")
+                || cfg.model_type.contains("qwen4_exp");
+            let positions_3d = if use_mrope && !enc.grid_thw.is_empty() {
+                Some(rinfer_vision::build_mrope_positions(
+                    &prompt_tokens,
+                    image_tok,
+                    &enc.grid_thw,
+                    spatial_merge,
+                ))
+            } else {
+                None
+            };
+
+            let block_sz = rinfer_kv::DEFAULT_BLOCK_SIZE;
+            let mut mm_hashes = vec![None; prompt_tokens.len().div_ceil(block_sz)];
+            for &(span_start, cnt, hash) in &spans {
+                if cnt == 0 {
+                    continue;
+                }
+                let b0 = span_start / block_sz;
+                let b1 = (span_start + cnt - 1) / block_sz;
+                for blk in b0..=b1.min(mm_hashes.len().saturating_sub(1)) {
+                    mm_hashes[blk] = Some(match mm_hashes[blk] {
+                        Some(prev) => prev ^ hash.rotate_left(17),
+                        None => hash,
+                    });
                 }
             }
             Some(Arc::new(MultimodalData {
-                prompt_embeds_f32: enc.embeddings_f32,
-                positions_3d: None,
+                prompt_embeds_f32: merged,
+                positions_3d,
                 block_mm_hashes: mm_hashes,
             }))
         } else {
@@ -306,7 +400,26 @@ impl InferenceEngine {
             )?)
         };
 
-        Self::start_with_executor(cfg.model.clone(), executor, tokenizer, cfg, None, None)
+        let vision: Option<Arc<dyn VisionEncoder>> = match &resolved {
+            ResolvedModel::SafetensorsDir(dir) => {
+                match rinfer_vision::VisionModel::try_load_from_dir(
+                    dir,
+                    &source,
+                    executor.primary_backend().as_ref(),
+                    model_cfg.compute_dtype,
+                ) {
+                    Ok(Some(vm)) => Some(Arc::new(vm)),
+                    Ok(None) => None,
+                    Err(e) => {
+                        tracing::warn!("vision encoder auto-load skipped: {e}");
+                        None
+                    }
+                }
+            }
+            ResolvedModel::GgufFile(_) => None,
+        };
+
+        Self::start_with_executor(cfg.model.clone(), executor, tokenizer, cfg, vision, None)
     }
 
     pub fn start_with_executor(
@@ -328,6 +441,7 @@ impl InferenceEngine {
         let metrics_bg = Arc::clone(&metrics);
         let tok_bg = Arc::clone(&tokenizer);
 
+        let backend_handle = Arc::clone(executor.primary_backend());
         let worker_thread = std::thread::Builder::new()
             .name("rinfer-engine-loop".into())
             .spawn(move || {
@@ -348,6 +462,10 @@ impl InferenceEngine {
                                 decoders.insert(seq.seq_id, StreamingDecoder::new(&tok_bg));
                                 scheduler.enqueue(seq);
                             }
+                            Some(EngineCmd::EmbedTokens(ids, reply)) => {
+                                let _ = reply.send(executor.embed_tokens_f32(&ids));
+                                continue;
+                            }
                             Some(EngineCmd::Shutdown) | None => break,
                         }
                     }
@@ -356,6 +474,9 @@ impl InferenceEngine {
                             EngineCmd::Submit(seq) => {
                                 decoders.insert(seq.seq_id, StreamingDecoder::new(&tok_bg));
                                 scheduler.enqueue(seq);
+                            }
+                            EngineCmd::EmbedTokens(ids, reply) => {
+                                let _ = reply.send(executor.embed_tokens_f32(&ids));
                             }
                             EngineCmd::Shutdown => return,
                         }
@@ -547,6 +668,7 @@ impl InferenceEngine {
             handle: EngineHandle {
                 model_name,
                 model_config: Some(model_cfg),
+                backend: Some(backend_handle),
                 tokenizer: Some(tokenizer),
                 vision,
                 diffusion,
@@ -564,6 +686,7 @@ impl InferenceEngine {
             handle: EngineHandle {
                 model_name,
                 model_config: None,
+                backend: None,
                 tokenizer: None,
                 vision: None,
                 diffusion: Some(diffusion),

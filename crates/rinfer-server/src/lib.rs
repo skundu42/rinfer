@@ -175,6 +175,10 @@ async fn chat_completions(
                 break;
             }
         }
+        let (reasoning_content, content, tool_calls) = parse_reasoning_and_tools(&full);
+        if tool_calls.is_some() && finish_reason.as_deref() == Some("stop") {
+            finish_reason = Some("tool_calls".into());
+        }
         return Json(ChatCompletionResponse {
             id: req_id,
             object: "chat.completion",
@@ -184,7 +188,9 @@ async fn chat_completions(
                 index: 0,
                 message: ChatResponseMessage {
                     role: "assistant",
-                    content: full,
+                    content,
+                    reasoning_content,
+                    tool_calls,
                 },
                 finish_reason,
             }],
@@ -208,6 +214,8 @@ async fn chat_completions(
             delta: ChatDelta {
                 role: Some("assistant"),
                 content: None,
+                reasoning_content: None,
+                tool_calls: None,
             },
             finish_reason: None,
         }],
@@ -215,8 +223,18 @@ async fn chat_completions(
     };
 
     let s = stream::unfold(
-        (rx, Some(init_chunk), false, req_id, model, created, include_usage),
-        |(mut rx, mut init, mut done, id, model, created, inc_usage)| async move {
+        (
+            rx,
+            Some(init_chunk),
+            StreamTagParser::new(),
+            0usize,
+            false,
+            req_id,
+            model,
+            created,
+            include_usage,
+        ),
+        |(mut rx, mut init, mut parser, mut tool_seq, mut done, id, model, created, inc_usage)| async move {
             if done {
                 return None;
             }
@@ -224,12 +242,47 @@ async fn chat_completions(
                 let data = serde_json::to_string(&ic).unwrap();
                 return Some((
                     Ok::<Event, Infallible>(Event::default().data(data)),
-                    (rx, None, false, id, model, created, inc_usage),
+                    (rx, None, parser, tool_seq, false, id, model, created, inc_usage),
                 ));
             }
             match rx.recv().await {
                 Some(delta) => {
                     let is_last = delta.finish_reason.is_some();
+                    let mut parsed = parser.push(&delta.text);
+                    if is_last {
+                        let tail = parser.finish();
+                        parsed.content.push_str(&tail.content);
+                        parsed.reasoning_content.push_str(&tail.reasoning_content);
+                        parsed.tool_calls.extend(tail.tool_calls);
+                    }
+                    let tc_deltas: Option<Vec<StreamToolCallDelta>> = if parsed.tool_calls.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            parsed
+                                .tool_calls
+                                .into_iter()
+                                .map(|tc| {
+                                    let idx = tool_seq;
+                                    tool_seq += 1;
+                                    StreamToolCallDelta {
+                                        index: idx,
+                                        id: tc.id,
+                                        kind: tc.kind,
+                                        function: StreamToolFunctionDelta {
+                                            name: Some(tc.function.name),
+                                            arguments: Some(tc.function.arguments),
+                                        },
+                                    }
+                                })
+                                .collect(),
+                        )
+                    };
+                    let fin = if tc_deltas.is_some() && delta.finish_reason.as_deref() == Some("stop") {
+                        Some("tool_calls".to_string())
+                    } else {
+                        delta.finish_reason
+                    };
                     let chunk = ChatCompletionChunk {
                         id: id.clone(),
                         object: "chat.completion.chunk",
@@ -239,13 +292,19 @@ async fn chat_completions(
                             index: 0,
                             delta: ChatDelta {
                                 role: None,
-                                content: if delta.text.is_empty() {
+                                content: if parsed.content.is_empty() {
                                     None
                                 } else {
-                                    Some(delta.text)
+                                    Some(parsed.content)
                                 },
+                                reasoning_content: if parsed.reasoning_content.is_empty() {
+                                    None
+                                } else {
+                                    Some(parsed.reasoning_content)
+                                },
+                                tool_calls: tc_deltas,
                             },
-                            finish_reason: delta.finish_reason,
+                            finish_reason: fin,
                         }],
                         usage: if is_last && inc_usage {
                             Some(Usage {
@@ -258,23 +317,16 @@ async fn chat_completions(
                         },
                     };
                     let json = serde_json::to_string(&chunk).unwrap();
-                    if is_last {
-                        // Emit final chunk; next iteration emits [DONE]
-                        return Some((
-                            Ok(Event::default().data(json)),
-                            (rx, None, false, id, model, created, inc_usage),
-                        ));
-                    }
                     Some((
                         Ok(Event::default().data(json)),
-                        (rx, None, false, id, model, created, inc_usage),
+                        (rx, None, parser, tool_seq, false, id, model, created, inc_usage),
                     ))
                 }
                 None => {
                     done = true;
                     Some((
                         Ok(Event::default().data("[DONE]")),
-                        (rx, None, done, id, model, created, inc_usage),
+                        (rx, None, parser, tool_seq, done, id, model, created, inc_usage),
                     ))
                 }
             }

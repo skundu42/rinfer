@@ -177,3 +177,45 @@ async fn test_openai_server_endpoints() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 }
+
+#[test]
+fn test_reasoning_and_tool_call_parsers() {
+    use rinfer_server::openai::{parse_reasoning_and_tools, StreamTagParser};
+
+    let sample = "<think>First reason.\nSecond line.</think>\nSure, checking weather.\n<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Tokyo\"}}</tool_call>";
+    let (reason, content, tools) = parse_reasoning_and_tools(sample);
+    assert_eq!(reason.as_deref(), Some("First reason.\nSecond line."));
+    assert_eq!(content.as_deref(), Some("Sure, checking weather."));
+    let tcs = tools.unwrap();
+    assert_eq!(tcs.len(), 1);
+    assert_eq!(tcs[0].function.name, "get_weather");
+    assert!(tcs[0].function.arguments.contains("Tokyo"));
+
+    // Verify chunked streaming across split tag boundaries
+    let chunks = [
+        "<thi",
+        "nk>Step 1",
+        " done</th",
+        "ink>Result<tool_",
+        "call>{\"name\":\"ping\",\"arguments\":{}}</to",
+        "ol_call>",
+    ];
+    let mut p = StreamTagParser::new();
+    let (mut r_acc, mut c_acc) = (String::new(), String::new());
+    let mut tc_acc = Vec::new();
+    for ch in chunks {
+        let d = p.push(ch);
+        r_acc.push_str(&d.reasoning_content);
+        c_acc.push_str(&d.content);
+        tc_acc.extend(d.tool_calls);
+    }
+    let fin = p.finish();
+    r_acc.push_str(&fin.reasoning_content);
+    c_acc.push_str(&fin.content);
+    tc_acc.extend(fin.tool_calls);
+
+    assert_eq!(r_acc, "Step 1 done");
+    assert_eq!(c_acc, "Result");
+    assert_eq!(tc_acc.len(), 1);
+    assert_eq!(tc_acc[0].function.name, "ping");
+}

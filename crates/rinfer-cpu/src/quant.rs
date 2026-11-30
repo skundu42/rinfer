@@ -287,6 +287,35 @@ pub fn quant_matmul(a: &Tensor, w: &QuantizedTensor, out: &mut Tensor) -> Result
                 });
             }
         }
+        QuantizedTensor::MxFp4 { blocks, scales, .. } => {
+            let blk_bytes = cpu_bytes(blocks)?;
+            let sc_bytes = cpu_bytes(scales)?;
+            let nb = k / 32;
+            let k2 = k / 2;
+            for mi in 0..m {
+                let a_row = &a_f32[mi * k..(mi + 1) * k];
+                let c_row = &mut c_f32[mi * n..(mi + 1) * n];
+                c_row.par_iter_mut().enumerate().for_each(|(ni, dst)| {
+                    let row_blk = &blk_bytes[ni * k2..(ni + 1) * k2];
+                    let row_sc = &sc_bytes[ni * nb..(ni + 1) * nb];
+                    let mut sum = 0.0f32;
+                    for b in 0..nb {
+                        let s = rinfer_core::e8m0_to_f32(row_sc[b]);
+                        let base_b = b * 16;
+                        let base_k = b * 32;
+                        let mut bsum = 0.0f32;
+                        for l in 0..16 {
+                            let byte = row_blk[base_b + l];
+                            let w0 = rinfer_core::FP4_E2M1_LUT[(byte & 0x0F) as usize];
+                            let w1 = rinfer_core::FP4_E2M1_LUT[((byte >> 4) & 0x0F) as usize];
+                            bsum += a_row[base_k + l * 2] * w0 + a_row[base_k + l * 2 + 1] * w1;
+                        }
+                        sum += bsum * s;
+                    }
+                    *dst = sum;
+                });
+            }
+        }
     }
 
     store_out_f32(out, &c_f32)

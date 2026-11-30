@@ -162,3 +162,124 @@ fn test_real_qwen3_chat_template_if_cached() {
         assert!(!ids.is_empty());
     }
 }
+
+#[tokio::test]
+async fn test_vlm_embedding_merge_mrope_and_apc_mm_hash() {
+    use rinfer_engine::{EngineConfig, GenerateRequest, InferenceEngine, PromptInput, SingleDeviceExecutor};
+    use rinfer_vision::{QwenVlVisionConfig, QwenVlVisionEncoder};
+    use tokenizers::Tokenizer;
+
+    let make_png = |r: u8, g: u8, b: u8| -> Vec<u8> {
+        let mut img = image::RgbImage::new(112, 112);
+        for px in img.pixels_mut() {
+            *px = image::Rgb([r, g, b]);
+        }
+        let mut out = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    };
+
+    let tok_json = serde_json::json!({
+        "version": "1.0",
+        "model": {
+            "type": "WordLevel",
+            "vocab": { "<unk>": 0, "<s>": 1, "</s>": 2, "describe": 3, "<|image_pad|>": 15 },
+            "unk_token": "<unk>"
+        },
+        "pre_tokenizer": { "type": "Whitespace" }
+    });
+    let tok = Tokenizer::from_bytes(tok_json.to_string().as_bytes()).unwrap();
+    let rtok = Arc::new(RinferTokenizer::from_hf_tokenizer(tok, None));
+
+    let mut cfg = test_cfg();
+    cfg.num_hidden_layers = 2;
+    cfg.head_dim = 16;
+    cfg.rope_scaling = RopeScaling::MRope {
+        sections: [4, 2, 2],
+        interleaved: false,
+    };
+    cfg.image_token_id = Some(15);
+
+    let cpu = Arc::new(CpuBackend::new());
+    let comm = Arc::new(SingleDeviceComm);
+    let model = DecoderTransformer::from_synthetic(
+        cfg.clone(),
+        cpu.clone(),
+        comm.clone(),
+        comm,
+        123,
+    )
+    .unwrap();
+    let kv_pool = KvBlockPool::allocate(&*cpu, 2, 16, 2, 16, 16, DType::F32).unwrap();
+    let exec = Box::new(SingleDeviceExecutor {
+        model,
+        backend: cpu.clone(),
+        kv_pool,
+    });
+
+    let vis_cfg = QwenVlVisionConfig {
+        depth: 1,
+        hidden_size: 32,
+        out_hidden_size: 32,
+        intermediate_size: 64,
+        num_heads: 4,
+        in_chans: 3,
+        patch_size: 14,
+        temporal_patch_size: 2,
+        spatial_merge_size: 2,
+        hidden_act: "silu".into(),
+        fullatt_block_indexes: vec![0],
+        window_size: 112,
+    };
+    let vision: Arc<dyn rinfer_models::VisionEncoder> = Arc::new(
+        rinfer_vision::VisionModel::QwenVl(
+            QwenVlVisionEncoder::from_synthetic(vis_cfg, &*cpu, DType::F32).unwrap(),
+        ),
+    );
+
+    let engine = InferenceEngine::start_with_executor(
+        "synthetic-vlm".into(),
+        exec,
+        rtok,
+        EngineConfig {
+            enable_prefix_cache: true,
+            ..Default::default()
+        },
+        Some(vision),
+        None,
+    )
+    .unwrap();
+
+    let img_a = make_png(200, 10, 10);
+    let img_b = make_png(10, 200, 10);
+
+    for img in [&img_a, &img_a, &img_b] {
+        let mut rx = engine
+            .handle
+            .submit(GenerateRequest {
+                prompt: PromptInput::Tokens(vec![1, 15, 3]),
+                images: vec![img.clone()],
+                sampling: SamplingParams {
+                    temperature: 0.0,
+                    max_tokens: 3,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        let mut toks = 0;
+        while let Some(d) = rx.recv().await {
+            toks = d.completion_tokens;
+            if d.finish_reason.is_some() {
+                break;
+            }
+        }
+        assert!(toks >= 1);
+    }
+
+    let kv_stats = *engine.handle.metrics.kv_stats.read();
+    assert!(
+        kv_stats.prefix_queries >= 3 && kv_stats.prefix_hits >= 1,
+        "expected APC queries>=3 and hits>=1, got {kv_stats:?}"
+    );
+}

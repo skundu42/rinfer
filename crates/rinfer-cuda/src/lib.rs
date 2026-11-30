@@ -450,6 +450,26 @@ mod cuda_backend {
                             .launch(cfg)
                     }
                 }
+                QuantizedTensor::MxFp4 { blocks, scales, .. } => {
+                    let f = self.rt.func("quant_matmul_mxfp4")?;
+                    let bp = cuda_ptr(blocks)?;
+                    let sp = cuda_ptr(scales)?;
+                    unsafe {
+                        self.rt
+                            .stream
+                            .launch_builder(&f)
+                            .arg(&a_p)
+                            .arg(&bp)
+                            .arg(&sp)
+                            .arg(&c_p)
+                            .arg(&m)
+                            .arg(&n)
+                            .arg(&k)
+                            .arg(&adt)
+                            .arg(&odt)
+                            .launch(cfg)
+                    }
+                }
             }
             .map_err(|e| RinferError::BackendError(format!("cuda quant_matmul: {e:?}")))?;
             Ok(())

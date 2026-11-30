@@ -805,6 +805,27 @@ mod backend_impl {
                         set_bytes(enc, &p, 4);
                     })
                 }
+                QuantizedTensor::MxFp4 { blocks, scales, .. } => {
+                    let p = QuantParams {
+                        m: m as u32,
+                        n: n as u32,
+                        k: k as u32,
+                        group_size: 32,
+                        block_rows: 0,
+                        block_cols: 0,
+                        scale_elems: scales.numel() as u32,
+                        a_dtype: dtype_code(a.dtype)?,
+                        scale_dtype: 0,
+                        out_dtype: dtype_code(out.dtype)?,
+                    };
+                    self.ctx.dispatch("quant_matmul_mxfp4", grid, tg, |enc| unsafe {
+                        let _ = set_tensor(enc, a, 0);
+                        let _ = set_tensor(enc, blocks, 1);
+                        let _ = set_tensor(enc, scales, 2);
+                        let _ = set_tensor(enc, out, 3);
+                        set_bytes(enc, &p, 4);
+                    })
+                }
             }
         }
 

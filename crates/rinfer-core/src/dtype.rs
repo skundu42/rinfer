@@ -64,6 +64,7 @@ pub enum QuantScheme {
     AwqInt4,
     GptqInt4,
     Fp8E4M3,
+    MxFp4,
 }
 
 impl QuantScheme {
@@ -75,7 +76,26 @@ impl QuantScheme {
             QuantScheme::AwqInt4 => "awq_int4",
             QuantScheme::GptqInt4 => "gptq_int4",
             QuantScheme::Fp8E4M3 => "fp8_e4m3",
+            QuantScheme::MxFp4 => "mxfp4",
         }
+    }
+}
+
+/// OCP MXFP4 (FP4 E2M1) lookup table for nibbles `0..16`.
+pub const FP4_E2M1_LUT: [f32; 16] = [
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+];
+
+/// Converts an OCP E8M0 unsigned 8-bit exponent (`2^(e - 127)`) to `f32`.
+#[inline]
+pub const fn e8m0_to_f32(e: u8) -> f32 {
+    if e == 0 {
+        f32::from_bits(0x0040_0000) // 2^-127
+    } else if e == 255 {
+        0.0
+    } else {
+        f32::from_bits((e as u32) << 23)
     }
 }
 

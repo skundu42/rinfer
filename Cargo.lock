@@ -1374,6 +1374,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "crossbeam-channel",
+ "image",
  "minijinja",
  "minijinja-contrib",
  "parking_lot",
@@ -1386,6 +1387,7 @@ dependencies = [
  "rinfer-kv",
  "rinfer-metal",
  "rinfer-models",
+ "rinfer-vision",
  "serde",
  "serde_json",
  "tokenizers",

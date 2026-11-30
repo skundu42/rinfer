@@ -444,6 +444,77 @@ impl SafetensorsArchive {
             }));
         }
 
+        if method == "mxfp4" || method == "fp4" || method == "nvfp4" {
+            let blk_name = if self.contains(&format!("{prefix}.blocks")) {
+                format!("{prefix}.blocks")
+            } else {
+                format!("{prefix}.weight_packed")
+            };
+            let sc_name = if self.contains(&format!("{prefix}.scales")) {
+                format!("{prefix}.scales")
+            } else {
+                format!("{prefix}.weight_scale")
+            };
+            if !self.contains(&blk_name) || !self.contains(&sc_name) {
+                return Ok(None);
+            }
+            let blk_info = self.info(&blk_name).unwrap().clone();
+            let sc_info = self.info(&sc_name).unwrap().clone();
+            let n_full = blk_info.shape[0];
+            let k_full = blk_info.shape[1] * 2;
+            let (blocks, scales, n_out, k_in) = match tp_dim {
+                Some(0) if tp_size > 1 => {
+                    let shard_n = n_full / tp_size;
+                    let blocks = self.load_tensor_slice(
+                        &blk_name,
+                        0,
+                        tp_rank * shard_n,
+                        (tp_rank + 1) * shard_n,
+                        backend,
+                    )?;
+                    let scales = self.load_tensor_slice(
+                        &sc_name,
+                        0,
+                        tp_rank * shard_n,
+                        (tp_rank + 1) * shard_n,
+                        backend,
+                    )?;
+                    (blocks, scales, shard_n, k_full)
+                }
+                Some(1) if tp_size > 1 => {
+                    let k2_shard = blk_info.shape[1] / tp_size;
+                    let sc_shard = sc_info.shape[1] / tp_size;
+                    let blocks = self.load_tensor_slice(
+                        &blk_name,
+                        1,
+                        tp_rank * k2_shard,
+                        (tp_rank + 1) * k2_shard,
+                        backend,
+                    )?;
+                    let scales = self.load_tensor_slice(
+                        &sc_name,
+                        1,
+                        tp_rank * sc_shard,
+                        (tp_rank + 1) * sc_shard,
+                        backend,
+                    )?;
+                    (blocks, scales, n_full, k2_shard * 2)
+                }
+                _ => (
+                    self.load_tensor(&blk_name, backend)?,
+                    self.load_tensor(&sc_name, backend)?,
+                    n_full,
+                    k_full,
+                ),
+            };
+            return Ok(Some(QuantizedTensor::MxFp4 {
+                blocks,
+                scales,
+                out_features: n_out,
+                in_features: k_in,
+            }));
+        }
+
         let _ = QuantScheme::AwqInt4;
         Ok(None)
     }

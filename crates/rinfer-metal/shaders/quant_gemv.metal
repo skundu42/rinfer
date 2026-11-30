@@ -268,3 +268,55 @@ kernel void quant_matmul_fp8(
         store_elem(C, m * p.N + n, p.out_dtype, sum);
     }
 }
+
+constant float FP4_E2M1_LUT[16] = {
+    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+};
+
+inline float e8m0_to_float(uchar e) {
+    if (e == 0u) return as_type<float>(0x00400000u);
+    if (e == 255u) return 0.0f;
+    return as_type<float>(uint(e) << 23);
+}
+
+// OCP MXFP4: blocks [N, K/2] U8 (2 nibbles/byte: even/odd cols), scales [N, K/32] U8 (E8M0)
+kernel void quant_matmul_mxfp4(
+    device const uchar* A [[buffer(0)]],
+    device const uchar* Blocks [[buffer(1)]],
+    device const uchar* Scales [[buffer(2)]],
+    device uchar* C [[buffer(3)]],
+    constant QuantParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    uint m = tgid.y;
+    uint n = tgid.x * 4u + tid.y;
+    if (m >= p.M || n >= p.N) return;
+
+    uint lane = tid.x;
+    uint nb = p.K / 32u;
+    device const uchar* row_blk = Blocks + (n * (p.K / 2u));
+    device const uchar* row_sc = Scales + (n * nb);
+    uint a_base = m * p.K;
+
+    float sum = 0.0f;
+    for (uint b = lane; b < nb; b += 32u) {
+        float sc = e8m0_to_float(row_sc[b]);
+        uint base_b = b * 16u;
+        uint base_k = a_base + b * 32u;
+        float bsum = 0.0f;
+        for (uint l = 0u; l < 16u; l++) {
+            uchar byte_v = row_blk[base_b + l];
+            float w0 = FP4_E2M1_LUT[byte_v & 0x0Fu];
+            float w1 = FP4_E2M1_LUT[(byte_v >> 4) & 0x0Fu];
+            bsum += load_elem(A, base_k + l * 2u, p.a_dtype) * w0
+                  + load_elem(A, base_k + l * 2u + 1u, p.a_dtype) * w1;
+        }
+        sum += bsum * sc;
+    }
+    sum = simd_sum(sum);
+    if (lane == 0u) {
+        store_elem(C, m * p.N + n, p.out_dtype, sum);
+    }
+}

@@ -39,7 +39,11 @@ impl VisionModel {
             .get("model_type")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        if model_type.contains("qwen2_5_vl") || model_type.contains("qwen3_vl") {
+        if model_type.contains("qwen2_5_vl")
+            || model_type.contains("qwen3_vl")
+            || model_type.contains("qwen3_5")
+            || model_type.contains("qwen4_exp")
+        {
             let vcfg: QwenVlVisionConfig = serde_json::from_value(vis_val.clone())
                 .map_err(|e| RinferError::ConfigError(format!("vision_config: {e}")))?;
             Ok(Some(Self::QwenVl(QwenVlVisionEncoder::load(

@@ -76,6 +76,8 @@ pub trait ModelExecutor: Send {
         }
         Ok(out)
     }
+
+    fn embed_tokens_f32(&self, token_ids: &[u32]) -> Result<Vec<f32>>;
 }
 
 pub struct SingleDeviceExecutor {
@@ -150,10 +152,14 @@ impl ModelExecutor for SingleDeviceExecutor {
     fn forward_batch_greedy(&mut self, batch: &ForwardBatch) -> Result<Vec<u32>> {
         self.model.forward_greedy(batch, &mut self.kv_pool)
     }
+    fn embed_tokens_f32(&self, token_ids: &[u32]) -> Result<Vec<f32>> {
+        self.model.embed_tokens_f32(token_ids)
+    }
 }
 
 enum WorkerCmd {
     Forward(ForwardBatch),
+    EmbedTokens(Vec<u32>, Sender<Result<Vec<f32>>>),
     Shutdown,
 }
 
@@ -216,6 +222,9 @@ impl MultiDeviceExecutor {
                                     }
                                 });
                                 let _ = res_tx.send(res);
+                            }
+                            WorkerCmd::EmbedTokens(ids, reply) => {
+                                let _ = reply.send(model.embed_tokens_f32(&ids));
                             }
                             WorkerCmd::Shutdown => break,
                         }
@@ -349,6 +358,13 @@ impl ModelExecutor for MultiDeviceExecutor {
             }
         }
         final_logits.ok_or_else(|| RinferError::CommError("no rank returned logits".into()))
+    }
+    fn embed_tokens_f32(&self, token_ids: &[u32]) -> Result<Vec<f32>> {
+        let (tx, rx) = bounded(1);
+        self.cmd_txs[0]
+            .send(WorkerCmd::EmbedTokens(token_ids.to_vec(), tx))
+            .map_err(|e| RinferError::CommError(e.to_string()))?;
+        rx.recv().map_err(|e| RinferError::CommError(e.to_string()))?
     }
 }
 

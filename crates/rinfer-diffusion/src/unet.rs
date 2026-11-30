@@ -1,4 +1,5 @@
 use rinfer_core::{ComputeBackend, Conv2dParams, DType, Result, Shape, Tensor};
+use rinfer_formats::WeightSource;
 
 #[derive(Debug, Clone)]
 pub struct UNetConfig {
@@ -18,6 +19,32 @@ impl Default for UNetConfig {
             num_heads: 8,
             norm_num_groups: 32,
         }
+    }
+}
+
+impl UNetConfig {
+    pub fn from_json(v: &serde_json::Value) -> Self {
+        let mut cfg = Self::default();
+        if let Some(ic) = v.get("in_channels").and_then(|x| x.as_u64()) {
+            cfg.in_channels = ic as usize;
+        }
+        if let Some(arr) = v.get("block_out_channels").and_then(|x| x.as_array()) {
+            if let Some(first) = arr.first().and_then(|x| x.as_u64()) {
+                cfg.model_channels = first as usize;
+            }
+        }
+        if let Some(ca) = v.get("cross_attention_dim").and_then(|x| x.as_u64()) {
+            cfg.cross_attention_dim = ca as usize;
+        }
+        if let Some(ng) = v.get("norm_num_groups").and_then(|x| x.as_u64()) {
+            cfg.norm_num_groups = ng as usize;
+        }
+        if let Some(nh) = v.get("attention_head_dim").and_then(|x| x.as_u64()) {
+            cfg.num_heads = (cfg.model_channels / (nh as usize).max(1)).max(1);
+        } else if let Some(nh) = v.get("num_attention_heads").and_then(|x| x.as_u64()) {
+            cfg.num_heads = (nh as usize).max(1);
+        }
+        cfg
     }
 }
 
@@ -80,6 +107,93 @@ impl UNet2DConditionModel {
             o_w: fill(&[c, c], 0.02)?,
             conv_out_w: fill(&[cfg.in_channels, c, 3, 3], 0.02)?,
             conv_out_b: fill(&[cfg.in_channels], 0.0)?,
+            cfg,
+            compute_dtype: dt,
+        })
+    }
+
+    pub fn load(
+        cfg: UNetConfig,
+        source: &WeightSource,
+        b: &dyn ComputeBackend,
+        dt: DType,
+    ) -> Result<Self> {
+        let c = cfg.model_channels;
+        let ca = cfg.cross_attention_dim;
+        let load_or = |candidates: &[&str], shape: &[usize], default_val: f32| -> Result<Tensor> {
+            for &name in candidates {
+                if source.contains(name) {
+                    let t = source.load_tensor(name, b)?;
+                    if t.shape.as_slice() == shape {
+                        if t.dtype == dt {
+                            return Ok(t);
+                        }
+                        let mut cast = b.alloc(t.shape, dt)?;
+                        b.cast_dtype(&t, &mut cast)?;
+                        return Ok(cast);
+                    }
+                }
+            }
+            let n: usize = shape.iter().product();
+            let f = b.from_host_bytes(
+                bytemuck::cast_slice(&vec![default_val; n]),
+                Shape::new(shape)?,
+                DType::F32,
+            )?;
+            if dt == DType::F32 {
+                Ok(f)
+            } else {
+                let mut o = b.alloc(Shape::new(shape)?, dt)?;
+                b.cast_dtype(&f, &mut o)?;
+                Ok(o)
+            }
+        };
+
+        Ok(Self {
+            conv_in_w: load_or(&["conv_in.weight"], &[c, cfg.in_channels, 3, 3], 0.02)?,
+            conv_in_b: load_or(&["conv_in.bias"], &[c], 0.0)?,
+            time_fc1_w: load_or(&["time_embedding.linear_1.weight", "time_fc1.weight"], &[c, c], 0.02)?,
+            time_fc2_w: load_or(&["time_embedding.linear_2.weight", "time_fc2.weight"], &[c, c], 0.02)?,
+            norm_w: load_or(&["conv_norm_out.weight"], &[c], 1.0)?,
+            norm_b: load_or(&["conv_norm_out.bias"], &[c], 0.0)?,
+            q_w: load_or(
+                &[
+                    "down_blocks.0.attentions.0.transformer_blocks.0.attn2.to_q.weight",
+                    "mid_block.attentions.0.transformer_blocks.0.attn2.to_q.weight",
+                    "attn.to_q.weight",
+                ],
+                &[c, c],
+                0.02,
+            )?,
+            k_w: load_or(
+                &[
+                    "down_blocks.0.attentions.0.transformer_blocks.0.attn2.to_k.weight",
+                    "mid_block.attentions.0.transformer_blocks.0.attn2.to_k.weight",
+                    "attn.to_k.weight",
+                ],
+                &[c, ca],
+                0.02,
+            )?,
+            v_w: load_or(
+                &[
+                    "down_blocks.0.attentions.0.transformer_blocks.0.attn2.to_v.weight",
+                    "mid_block.attentions.0.transformer_blocks.0.attn2.to_v.weight",
+                    "attn.to_v.weight",
+                ],
+                &[c, ca],
+                0.02,
+            )?,
+            o_w: load_or(
+                &[
+                    "down_blocks.0.attentions.0.transformer_blocks.0.attn2.to_out.0.weight",
+                    "mid_block.attentions.0.transformer_blocks.0.attn2.to_out.0.weight",
+                    "attn.to_out.weight",
+                ],
+                &[c, c],
+                0.02,
+            )?,
+            conv_out_w: load_or(&["conv_out.weight"], &[cfg.in_channels, c, 3, 3], 0.02)?,
+            conv_out_b: load_or(&["conv_out.bias"], &[cfg.in_channels], 0.0)?,
             cfg,
             compute_dtype: dt,
         })

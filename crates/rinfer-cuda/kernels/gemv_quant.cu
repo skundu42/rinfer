@@ -304,3 +304,55 @@ extern "C" __global__ void quant_matmul_fp8(
     }
     if (lane == 0u) store_elem(C, m * N + n, out_dtype, sum);
 }
+
+__device__ __forceinline__ float fp4_e2m1_val(uint32_t nib) {
+    static const float LUT[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+    return LUT[nib & 0xFu];
+}
+
+__device__ __forceinline__ float e8m0_to_float(uint8_t e) {
+    if (e == 0u) return __uint_as_float(0x00400000u);
+    if (e == 255u) return 0.0f;
+    return __uint_as_float((uint32_t)e << 23);
+}
+
+extern "C" __global__ void quant_matmul_mxfp4(
+    const uint8_t* A,
+    const uint8_t* Blocks,
+    const uint8_t* Scales,
+    uint8_t* C,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    int a_dtype,
+    int out_dtype
+) {
+    uint32_t m = blockIdx.y;
+    uint32_t n = blockIdx.x * 4u + threadIdx.y;
+    if (m >= M || n >= N) return;
+
+    uint32_t lane = threadIdx.x;
+    uint32_t nb = K / 32u;
+    const uint8_t* row_blk = Blocks + (size_t)n * (K / 2u);
+    const uint8_t* row_sc = Scales + (size_t)n * nb;
+    uint32_t a_base = m * K;
+
+    float sum = 0.0f;
+    for (uint32_t b = lane; b < nb; b += 32u) {
+        float sc = e8m0_to_float(row_sc[b]);
+        uint32_t base_b = b * 16u;
+        uint32_t base_k = a_base + b * 32u;
+        float bsum = 0.0f;
+        for (uint32_t l = 0u; l < 16u; l++) {
+            uint8_t bv = row_blk[base_b + l];
+            bsum += load_elem(A, base_k + l * 2u, a_dtype) * fp4_e2m1_val(bv & 0xFu)
+                  + load_elem(A, base_k + l * 2u + 1u, a_dtype) * fp4_e2m1_val((bv >> 4) & 0xFu);
+        }
+        sum += bsum * sc;
+    }
+    sum = warp_reduce_sum(sum);
+    if (lane == 0u) store_elem(C, m * N + n, out_dtype, sum);
+}

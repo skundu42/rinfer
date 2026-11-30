@@ -835,4 +835,32 @@ impl TextModel for DecoderTransformer {
         b.end_step_and_sync()?;
         Ok(logits_f32)
     }
+
+    fn embed_tokens_f32(&self, token_ids: &[u32]) -> Result<Vec<f32>> {
+        let Some(emb) = &self.embed_tokens else {
+            return Err(RinferError::Unsupported(
+                "embed_tokens_f32 unavailable on non-pp0 stage".into(),
+            ));
+        };
+        let t = token_ids.len();
+        let h = self.config.hidden_size;
+        if t == 0 {
+            return Ok(Vec::new());
+        }
+        let b = self.backend.as_ref();
+        b.begin_step()?;
+        let ids_t = b.from_host_bytes(bytemuck::cast_slice(token_ids), Shape::new(&[t])?, DType::U32)?;
+        let mut out = b.alloc(Shape::new(&[t, h])?, self.config.compute_dtype)?;
+        b.embedding_gather(emb, &ids_t, &mut out)?;
+        let out_f32 = if out.dtype == DType::F32 {
+            out
+        } else {
+            let mut f = b.alloc(Shape::new(&[t, h])?, DType::F32)?;
+            b.cast_dtype(&out, &mut f)?;
+            f
+        };
+        b.end_step_and_sync()?;
+        let bytes = b.copy_to_host(&out_f32)?;
+        Ok(bytemuck::cast_slice(&bytes).to_vec())
+    }
 }

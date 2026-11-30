@@ -187,6 +187,45 @@ mod metal_parity {
         cpu.quant_matmul(&ca, &cw_fp8, &mut co).unwrap();
         mtl.quant_matmul(&ma, &mw_fp8, &mut mo).unwrap();
         assert!(max_abs_diff(&cpu, &mtl, &co, &mo) < 1e-3);
+
+        // MXFP4 (FP4 E2M1 nibbles + E8M0 block-32 exponents)
+        let mut mx_blk = Vec::with_capacity(n * (k / 2));
+        for ni in 0..n {
+            for b in 0..(k / 2) {
+                let n0 = ((ni + b) & 0x0F) as u8;
+                let n1 = ((ni * 3 + b * 5 + 1) & 0x0F) as u8;
+                mx_blk.push(n0 | (n1 << 4));
+            }
+        }
+        let mut mx_sc = Vec::with_capacity(n * (k / 32));
+        for ni in 0..n {
+            for b in 0..(k / 32) {
+                mx_sc.push(125 + ((ni + b) % 4) as u8); // 2^-2 .. 2^1
+            }
+        }
+        let cw_mx = QuantizedTensor::MxFp4 {
+            blocks: cpu
+                .from_host_bytes(&mx_blk, Shape::from_dims(&[n, k / 2]), DType::U8)
+                .unwrap(),
+            scales: cpu
+                .from_host_bytes(&mx_sc, Shape::from_dims(&[n, k / 32]), DType::U8)
+                .unwrap(),
+            out_features: n,
+            in_features: k,
+        };
+        let mw_mx = QuantizedTensor::MxFp4 {
+            blocks: mtl
+                .from_host_bytes(&mx_blk, Shape::from_dims(&[n, k / 2]), DType::U8)
+                .unwrap(),
+            scales: mtl
+                .from_host_bytes(&mx_sc, Shape::from_dims(&[n, k / 32]), DType::U8)
+                .unwrap(),
+            out_features: n,
+            in_features: k,
+        };
+        cpu.quant_matmul(&ca, &cw_mx, &mut co).unwrap();
+        mtl.quant_matmul(&ma, &mw_mx, &mut mo).unwrap();
+        assert!(max_abs_diff(&cpu, &mtl, &co, &mo) < 1e-3);
     }
 
     #[test]

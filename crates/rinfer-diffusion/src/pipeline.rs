@@ -98,7 +98,7 @@ impl DiffusionEngine {
         })
     }
 
-    /// Loads a diffusers directory (`model_index.json` + `vae/` + `unet/` or `transformer/`).
+    /// Loads a diffusers directory (`model_index.json` + `vae/` + `unet/` or `transformer/` + `text_encoder/`).
     pub fn load_from_dir(
         dir: &Path,
         backend: Arc<dyn ComputeBackend>,
@@ -117,11 +117,19 @@ impl DiffusionEngine {
             .get("_class_name")
             .and_then(|v| v.as_str())
             .unwrap_or("");
+        let is_flux = cls.contains("Flux") || dir.join("transformer").exists();
         let dt = DType::BF16;
 
+        let parse_opt_json = |p: std::path::PathBuf| -> Option<serde_json::Value> {
+            std::fs::read_to_string(p)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+        };
+
+        // 1. VAE Decoder
         let vae_dir = dir.join("vae");
         let vae_source = rinfer_formats::WeightSource::open_safetensors_dir(&vae_dir)?;
-        let vae_cfg = if cls.contains("Flux") {
+        let mut vae_cfg = if is_flux {
             VaeConfig {
                 latent_channels: 16,
                 block_out_channels: vec![128, 256, 512, 512],
@@ -133,15 +141,106 @@ impl DiffusionEngine {
         } else {
             VaeConfig::default()
         };
+        if let Some(vj) = parse_opt_json(vae_dir.join("config.json")) {
+            if let Some(lc) = vj.get("latent_channels").and_then(|x| x.as_u64()) {
+                vae_cfg.latent_channels = lc as usize;
+            }
+            if let Some(arr) = vj.get("block_out_channels").and_then(|x| x.as_array()) {
+                let vec: Vec<usize> = arr.iter().filter_map(|x| x.as_u64().map(|u| u as usize)).collect();
+                if !vec.is_empty() {
+                    vae_cfg.block_out_channels = vec;
+                }
+            }
+            if let Some(lp) = vj.get("layers_per_block").and_then(|x| x.as_u64()) {
+                vae_cfg.layers_per_block = lp as usize;
+            }
+            if let Some(ng) = vj.get("norm_num_groups").and_then(|x| x.as_u64()) {
+                vae_cfg.norm_num_groups = ng as usize;
+            }
+            if let Some(sf) = vj.get("scaling_factor").and_then(|x| x.as_f64()) {
+                vae_cfg.scaling_factor = sf as f32;
+            }
+            if let Some(shf) = vj.get("shift_factor").and_then(|x| x.as_f64()) {
+                vae_cfg.shift_factor = shf as f32;
+            }
+        }
+        let vae_scale_factor = 1usize << vae_cfg.block_out_channels.len().saturating_sub(1);
         let vae = AutoencoderKlDecoder::load(vae_cfg, &vae_source, backend.as_ref(), dt)?;
-        let mut engine = if cls.contains("Flux") {
-            Self::new_synthetic_flux(backend, dt)?
+
+        // 2. Denoiser (FLUX Transformer or SD/SDXL UNet)
+        let (denoiser, cond_dim) = if is_flux {
+            let tr_dir = dir.join("transformer");
+            let mut fcfg = FluxConfig::default();
+            if let Some(tj) = parse_opt_json(tr_dir.join("config.json")) {
+                fcfg = FluxConfig::from_json(&tj);
+            }
+            let cond_d = fcfg.joint_attention_dim;
+            let tr_src = rinfer_formats::WeightSource::open_safetensors_dir(&tr_dir)?;
+            (
+                DenoiserModel::Flux(FluxTransformer::load(fcfg, &tr_src, backend.as_ref(), dt)?),
+                cond_d,
+            )
         } else {
-            Self::new_synthetic_sd(backend, dt, SchedulerKind::EulerDiscrete)?
+            let unet_dir = dir.join("unet");
+            let mut ucfg = UNetConfig::default();
+            if let Some(uj) = parse_opt_json(unet_dir.join("config.json")) {
+                ucfg = UNetConfig::from_json(&uj);
+            }
+            let cond_d = ucfg.cross_attention_dim;
+            let unet_src = rinfer_formats::WeightSource::open_safetensors_dir(&unet_dir)?;
+            (
+                DenoiserModel::UNet(UNet2DConditionModel::load(ucfg, &unet_src, backend.as_ref(), dt)?),
+                cond_d,
+            )
         };
-        engine.vae = vae;
-        engine.offload_stages = offload_stages;
-        Ok(engine)
+
+        // 3. Text Encoder
+        let seq_len = if is_flux { 16 } else { 77 };
+        let te_dir = if is_flux && dir.join("text_encoder_2").exists() {
+            dir.join("text_encoder_2")
+        } else {
+            dir.join("text_encoder")
+        };
+        let text_encoder = if te_dir.exists() {
+            match rinfer_formats::WeightSource::open_safetensors_dir(&te_dir)
+                .and_then(|src| PromptTextEncoder::load(&src, seq_len, backend.as_ref(), dt))
+            {
+                Ok(te) => te,
+                Err(_) => PromptTextEncoder::from_synthetic(256, cond_dim, seq_len, backend.as_ref(), dt)?,
+            }
+        } else {
+            PromptTextEncoder::from_synthetic(256, cond_dim, seq_len, backend.as_ref(), dt)?
+        };
+
+        // 4. Scheduler
+        let scheduler_kind = parse_opt_json(dir.join("scheduler").join("scheduler_config.json"))
+            .and_then(|s| s.get("_class_name").and_then(|v| v.as_str()).map(|x| x.to_string()))
+            .map(|c| {
+                if c.contains("FlowMatch") {
+                    SchedulerKind::FlowMatchEuler
+                } else if c.contains("DDIM") {
+                    SchedulerKind::Ddim
+                } else if c.contains("DPM") {
+                    SchedulerKind::DpmSolverMultistep
+                } else {
+                    SchedulerKind::EulerDiscrete
+                }
+            })
+            .unwrap_or(if is_flux {
+                SchedulerKind::FlowMatchEuler
+            } else {
+                SchedulerKind::EulerDiscrete
+            });
+
+        Ok(Self {
+            backend,
+            text_encoder,
+            denoiser,
+            vae,
+            scheduler_kind,
+            vae_scale_factor,
+            offload_stages,
+        })
     }
 }
 

@@ -81,6 +81,8 @@ pub struct ChatCompletionRequest {
     pub frequency_penalty: Option<f32>,
     pub repetition_penalty: Option<f32>,
     pub enable_thinking: Option<bool>,
+    pub tools: Option<Vec<serde_json::Value>>,
+    pub tool_choice: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -110,10 +112,46 @@ pub struct Usage {
     pub total_tokens: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolFunctionCall {
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub function: ToolFunctionCall,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StreamToolFunctionDelta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StreamToolCallDelta {
+    pub index: usize,
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub function: StreamToolFunctionDelta,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ChatResponseMessage {
     pub role: &'static str,
-    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -139,6 +177,10 @@ pub struct ChatDelta {
     pub role: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<StreamToolCallDelta>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -212,4 +254,205 @@ pub struct ImageDataItem {
 pub struct ImageGenerationResponse {
     pub created: u64,
     pub data: Vec<ImageDataItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TagMode {
+    Content,
+    Thinking,
+    ToolCall,
+}
+
+#[derive(Debug, Default)]
+pub struct ParsedDelta {
+    pub content: String,
+    pub reasoning_content: String,
+    pub tool_calls: Vec<ToolCall>,
+}
+
+/// Streaming parser extracting `<think>...</think>` into `reasoning_content`
+/// and `<tool_call>...</tool_call>` into structured OpenAI `ToolCall`s across arbitrary chunk boundaries.
+pub struct StreamTagParser {
+    mode: TagMode,
+    pending: String,
+    tool_buf: String,
+    next_tool_idx: usize,
+}
+
+impl Default for StreamTagParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamTagParser {
+    pub fn new() -> Self {
+        Self {
+            mode: TagMode::Content,
+            pending: String::new(),
+            tool_buf: String::new(),
+            next_tool_idx: 0,
+        }
+    }
+
+    fn longest_suffix_prefix(text: &str, tags: &[&str]) -> usize {
+        let max_keep = tags.iter().map(|t| t.len() - 1).max().unwrap_or(0);
+        let bytes = text.as_bytes();
+        let start_search = bytes.len().saturating_sub(max_keep);
+        for i in start_search..bytes.len() {
+            let tail = &text[i..];
+            if tags.iter().any(|tag| tag.starts_with(tail)) {
+                return tail.len();
+            }
+        }
+        0
+    }
+
+    fn parse_tool_json(&mut self, raw: &str) -> Option<ToolCall> {
+        let trimmed = raw.trim();
+        let v: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+        let name = v.get("name")?.as_str()?.to_string();
+        let args_val = v.get("arguments").cloned().unwrap_or(serde_json::json!({}));
+        let arguments = if let Some(s) = args_val.as_str() {
+            s.to_string()
+        } else {
+            args_val.to_string()
+        };
+        let id = format!("call_{}", self.next_tool_idx);
+        self.next_tool_idx += 1;
+        Some(ToolCall {
+            id,
+            kind: "function",
+            function: ToolFunctionCall { name, arguments },
+        })
+    }
+
+    pub fn push(&mut self, chunk: &str) -> ParsedDelta {
+        self.pending.push_str(chunk);
+        let mut out = ParsedDelta::default();
+
+        loop {
+            match self.mode {
+                TagMode::Content => {
+                    let think_pos = self.pending.find("<think>");
+                    let tool_pos = self.pending.find("<tool_call>");
+                    match (think_pos, tool_pos) {
+                        (Some(ti), Some(ci)) if ci < ti => {
+                            out.content.push_str(&self.pending[..ci]);
+                            self.pending.drain(..ci + "<tool_call>".len());
+                            self.tool_buf.clear();
+                            self.mode = TagMode::ToolCall;
+                        }
+                        (Some(ti), _) => {
+                            out.content.push_str(&self.pending[..ti]);
+                            self.pending.drain(..ti + "<think>".len());
+                            self.mode = TagMode::Thinking;
+                        }
+                        (None, Some(ci)) => {
+                            out.content.push_str(&self.pending[..ci]);
+                            self.pending.drain(..ci + "<tool_call>".len());
+                            self.tool_buf.clear();
+                            self.mode = TagMode::ToolCall;
+                        }
+                        (None, None) => {
+                            let hold = Self::longest_suffix_prefix(
+                                &self.pending,
+                                &["<think>", "<tool_call>"],
+                            );
+                            let emit_len = self.pending.len() - hold;
+                            if emit_len > 0 {
+                                out.content.push_str(&self.pending[..emit_len]);
+                                self.pending.drain(..emit_len);
+                            }
+                            break;
+                        }
+                    }
+                }
+                TagMode::Thinking => {
+                    if let Some(end) = self.pending.find("</think>") {
+                        out.reasoning_content.push_str(&self.pending[..end]);
+                        self.pending.drain(..end + "</think>".len());
+                        self.mode = TagMode::Content;
+                    } else {
+                        let hold = Self::longest_suffix_prefix(&self.pending, &["</think>"]);
+                        let emit_len = self.pending.len() - hold;
+                        if emit_len > 0 {
+                            out.reasoning_content.push_str(&self.pending[..emit_len]);
+                            self.pending.drain(..emit_len);
+                        }
+                        break;
+                    }
+                }
+                TagMode::ToolCall => {
+                    if let Some(end) = self.pending.find("</tool_call>") {
+                        self.tool_buf.push_str(&self.pending[..end]);
+                        self.pending.drain(..end + "</tool_call>".len());
+                        let raw = std::mem::take(&mut self.tool_buf);
+                        if let Some(tc) = self.parse_tool_json(&raw) {
+                            out.tool_calls.push(tc);
+                        } else {
+                            out.content.push_str("<tool_call>");
+                            out.content.push_str(&raw);
+                            out.content.push_str("</tool_call>");
+                        }
+                        self.mode = TagMode::Content;
+                    } else {
+                        let hold = Self::longest_suffix_prefix(&self.pending, &["</tool_call>"]);
+                        let emit_len = self.pending.len() - hold;
+                        if emit_len > 0 {
+                            self.tool_buf.push_str(&self.pending[..emit_len]);
+                            self.pending.drain(..emit_len);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn finish(&mut self) -> ParsedDelta {
+        let mut out = ParsedDelta::default();
+        if !self.pending.is_empty() || !self.tool_buf.is_empty() {
+            let tail = std::mem::take(&mut self.pending);
+            match self.mode {
+                TagMode::Content => out.content.push_str(&tail),
+                TagMode::Thinking => out.reasoning_content.push_str(&tail),
+                TagMode::ToolCall => {
+                    self.tool_buf.push_str(&tail);
+                    let raw = std::mem::take(&mut self.tool_buf);
+                    if let Some(tc) = self.parse_tool_json(&raw) {
+                        out.tool_calls.push(tc);
+                    } else {
+                        out.content.push_str("<tool_call>");
+                        out.content.push_str(&raw);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Parses complete text into `(reasoning_content, content, tool_calls)`.
+pub fn parse_reasoning_and_tools(full: &str) -> (Option<String>, Option<String>, Option<Vec<ToolCall>>) {
+    let mut parser = StreamTagParser::new();
+    let d1 = parser.push(full);
+    let d2 = parser.finish();
+    let reasoning = format!("{}{}", d1.reasoning_content, d2.reasoning_content);
+    let content = format!("{}{}", d1.content, d2.content);
+    let mut tools = d1.tool_calls;
+    tools.extend(d2.tool_calls);
+
+    let r_trim = reasoning.trim();
+    let c_trim = content.trim();
+    (
+        if r_trim.is_empty() { None } else { Some(r_trim.to_string()) },
+        if c_trim.is_empty() && !tools.is_empty() {
+            None
+        } else {
+            Some(c_trim.to_string())
+        },
+        if tools.is_empty() { None } else { Some(tools) },
+    )
 }

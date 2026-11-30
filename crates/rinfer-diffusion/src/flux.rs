@@ -1,5 +1,6 @@
 use crate::unet::sinusoidal_timestep_embedding;
 use rinfer_core::{ComputeBackend, DType, Result, RopeConfig, RopeScaling, RopeStyle, Shape, Tensor};
+use rinfer_formats::WeightSource;
 
 #[derive(Debug, Clone)]
 pub struct FluxConfig {
@@ -21,6 +22,41 @@ impl Default for FluxConfig {
             num_dual_blocks: 19,
             num_single_blocks: 38,
         }
+    }
+}
+
+impl FluxConfig {
+    pub fn from_json(v: &serde_json::Value) -> Self {
+        let mut cfg = Self::default();
+        if let Some(ic) = v.get("in_channels").and_then(|x| x.as_u64()) {
+            cfg.in_channels = ic as usize;
+        }
+        let num_heads = v
+            .get("num_attention_heads")
+            .and_then(|x| x.as_u64())
+            .map(|x| x as usize)
+            .unwrap_or(cfg.num_heads);
+        let head_dim = v
+            .get("attention_head_dim")
+            .and_then(|x| x.as_u64())
+            .map(|x| x as usize)
+            .unwrap_or(128);
+        cfg.num_heads = num_heads;
+        cfg.hidden_size = v
+            .get("hidden_size")
+            .and_then(|x| x.as_u64())
+            .map(|x| x as usize)
+            .unwrap_or(num_heads * head_dim);
+        if let Some(j) = v.get("joint_attention_dim").and_then(|x| x.as_u64()) {
+            cfg.joint_attention_dim = j as usize;
+        }
+        if let Some(n) = v.get("num_layers").and_then(|x| x.as_u64()) {
+            cfg.num_dual_blocks = n as usize;
+        }
+        if let Some(n) = v.get("num_single_layers").and_then(|x| x.as_u64()) {
+            cfg.num_single_blocks = n as usize;
+        }
+        cfg
     }
 }
 
@@ -83,6 +119,158 @@ impl FluxTransformer {
             time_in_w: fill(&[h, h], 0.02)?,
             dual_blocks,
             proj_out_w: fill(&[cfg.in_channels, h], 0.02)?,
+            cfg,
+            compute_dtype: dt,
+        })
+    }
+
+    pub fn load(
+        cfg: FluxConfig,
+        source: &WeightSource,
+        b: &dyn ComputeBackend,
+        dt: DType,
+    ) -> Result<Self> {
+        let h = cfg.hidden_size;
+        let load_or = |candidates: &[&str], shape: &[usize], default_val: f32| -> Result<Tensor> {
+            for &name in candidates {
+                if source.contains(name) {
+                    let t = source.load_tensor(name, b)?;
+                    if t.shape.as_slice() == shape {
+                        if t.dtype == dt {
+                            return Ok(t);
+                        }
+                        let mut cast = b.alloc(t.shape, dt)?;
+                        b.cast_dtype(&t, &mut cast)?;
+                        return Ok(cast);
+                    }
+                }
+            }
+            let n: usize = shape.iter().product();
+            let f = b.from_host_bytes(
+                bytemuck::cast_slice(&vec![default_val; n]),
+                Shape::new(shape)?,
+                DType::F32,
+            )?;
+            if dt == DType::F32 {
+                Ok(f)
+            } else {
+                let mut o = b.alloc(Shape::new(shape)?, dt)?;
+                b.cast_dtype(&f, &mut o)?;
+                Ok(o)
+            }
+        };
+
+        let load_qkv = |fused_key: &str,
+                        qkvo: [&str; 3],
+                        default_val: f32|
+         -> Result<Tensor> {
+            if source.contains(fused_key) {
+                let t = source.load_tensor(fused_key, b)?;
+                if t.shape.as_slice() == [3 * h, h] {
+                    if t.dtype == dt {
+                        return Ok(t);
+                    }
+                    let mut cast = b.alloc(t.shape, dt)?;
+                    b.cast_dtype(&t, &mut cast)?;
+                    return Ok(cast);
+                }
+            }
+            if source.contains(qkvo[0]) && source.contains(qkvo[1]) && source.contains(qkvo[2]) {
+                let mut cat = Vec::with_capacity(3 * h * h * dt.size_bytes());
+                let mut ok = true;
+                for &part in &qkvo {
+                    let t = source.load_tensor(part, b)?;
+                    if t.shape.as_slice() != [h, h] {
+                        ok = false;
+                        break;
+                    }
+                    let t_dt = if t.dtype == dt {
+                        t
+                    } else {
+                        let mut c = b.alloc(t.shape, dt)?;
+                        b.cast_dtype(&t, &mut c)?;
+                        c
+                    };
+                    cat.extend_from_slice(&b.copy_to_host(&t_dt)?);
+                }
+                if ok {
+                    return b.from_host_bytes(&cat, Shape::new(&[3 * h, h])?, dt);
+                }
+            }
+            load_or(&[], &[3 * h, h], default_val)
+        };
+
+        let mut dual_blocks = Vec::with_capacity(cfg.num_dual_blocks);
+        for i in 0..cfg.num_dual_blocks {
+            let p = format!("transformer_blocks.{i}");
+            let img_qkv_w = load_qkv(
+                &format!("{p}.img_qkv.weight"),
+                [
+                    &format!("{p}.attn.to_q.weight"),
+                    &format!("{p}.attn.to_k.weight"),
+                    &format!("{p}.attn.to_v.weight"),
+                ],
+                0.02,
+            )?;
+            let txt_qkv_w = load_qkv(
+                &format!("{p}.txt_qkv.weight"),
+                [
+                    &format!("{p}.attn.add_q_proj.weight"),
+                    &format!("{p}.attn.add_k_proj.weight"),
+                    &format!("{p}.attn.add_v_proj.weight"),
+                ],
+                0.02,
+            )?;
+            dual_blocks.push(FluxDualBlock {
+                img_mod_w: load_or(
+                    &[&format!("{p}.img_mod.weight"), &format!("{p}.norm1.linear.weight")],
+                    &[h, h],
+                    0.01,
+                )?,
+                txt_mod_w: load_or(
+                    &[
+                        &format!("{p}.txt_mod.weight"),
+                        &format!("{p}.norm1_context.linear.weight"),
+                    ],
+                    &[h, h],
+                    0.01,
+                )?,
+                img_qkv_w,
+                txt_qkv_w,
+                img_proj_w: load_or(&[&format!("{p}.attn.to_out.0.weight")], &[h, h], 0.02)?,
+                txt_proj_w: load_or(&[&format!("{p}.attn.to_add_out.weight")], &[h, h], 0.02)?,
+                img_mlp1_w: load_or(&[&format!("{p}.ff.net.0.proj.weight")], &[h * 2, h], 0.02)?,
+                img_mlp2_w: load_or(&[&format!("{p}.ff.net.2.weight")], &[h, h * 2], 0.02)?,
+                txt_mlp1_w: load_or(
+                    &[&format!("{p}.ff_context.net.0.proj.weight")],
+                    &[h * 2, h],
+                    0.02,
+                )?,
+                txt_mlp2_w: load_or(
+                    &[&format!("{p}.ff_context.net.2.weight")],
+                    &[h, h * 2],
+                    0.02,
+                )?,
+            });
+        }
+
+        Ok(Self {
+            img_in_w: load_or(&["x_embedder.weight", "img_in.weight"], &[h, cfg.in_channels], 0.02)?,
+            txt_in_w: load_or(
+                &["context_embedder.weight", "txt_in.weight"],
+                &[h, cfg.joint_attention_dim],
+                0.02,
+            )?,
+            time_in_w: load_or(
+                &[
+                    "time_text_embed.timestep_embedder.linear_1.weight",
+                    "time_in.weight",
+                ],
+                &[h, h],
+                0.02,
+            )?,
+            dual_blocks,
+            proj_out_w: load_or(&["proj_out.weight"], &[cfg.in_channels, h], 0.02)?,
             cfg,
             compute_dtype: dt,
         })

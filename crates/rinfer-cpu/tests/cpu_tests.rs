@@ -191,6 +191,44 @@ fn test_cpu_quant_q4_0_q8_0_awq_gptq_fp8() {
             assert!((got_fp8[mi * n + ni] - r).abs() < 1e-4);
         }
     }
+
+    // 5. MXFP4 (FP4 E2M1 nibbles + E8M0 block-32 scale)
+    let mut mx_blk = vec![0u8; n * (k / 2)];
+    let mut mx_sc = vec![0u8; n * (k / 32)];
+    let mut ref_w_mx = vec![0.0f32; n * k];
+    for ni in 0..n {
+        for bi in 0..(k / 32) {
+            let e = 126 + ((ni + bi) % 3) as u8;
+            mx_sc[ni * (k / 32) + bi] = e;
+            let sc = rinfer_core::e8m0_to_f32(e);
+            for l in 0..16 {
+                let q0 = ((ni + l) & 0x0F) as u8;
+                let q1 = ((ni * 2 + l + 3) & 0x0F) as u8;
+                mx_blk[ni * (k / 2) + bi * 16 + l] = q0 | (q1 << 4);
+                ref_w_mx[ni * k + bi * 32 + l * 2] = rinfer_core::FP4_E2M1_LUT[q0 as usize] * sc;
+                ref_w_mx[ni * k + bi * 32 + l * 2 + 1] = rinfer_core::FP4_E2M1_LUT[q1 as usize] * sc;
+            }
+        }
+    }
+    let w_mx = QuantizedTensor::MxFp4 {
+        blocks: b
+            .from_host_bytes(&mx_blk, Shape::from_dims(&[n, k / 2]), DType::U8)
+            .unwrap(),
+        scales: b
+            .from_host_bytes(&mx_sc, Shape::from_dims(&[n, k / 32]), DType::U8)
+            .unwrap(),
+        out_features: n,
+        in_features: k,
+    };
+    let mut out_mx = b.alloc_zeros(Shape::from_dims(&[m, n]), DType::F32).unwrap();
+    b.quant_matmul(&a, &w_mx, &mut out_mx).unwrap();
+    let got_mx = read_f32(&b, &out_mx);
+    for mi in 0..m {
+        for ni in 0..n {
+            let r: f32 = (0..k).map(|ki| a_data[mi * k + ki] * ref_w_mx[ni * k + ki]).sum();
+            assert!((got_mx[mi * n + ni] - r).abs() < 1e-4);
+        }
+    }
 }
 
 #[test]

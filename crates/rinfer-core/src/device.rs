@@ -322,6 +322,13 @@ pub enum QuantizedTensor {
         out_features: usize,
         in_features: usize,
     },
+    /// OCP MXFP4: `blocks [N, K/2]` U8 (two FP4 E2M1 nibbles per byte) + `scales [N, K/32]` U8 (E8M0 exponents).
+    MxFp4 {
+        blocks: Tensor,
+        scales: Tensor,
+        out_features: usize,
+        in_features: usize,
+    },
 }
 
 impl QuantizedTensor {
@@ -333,6 +340,7 @@ impl QuantizedTensor {
             QuantizedTensor::AwqInt4 { .. } => QuantScheme::AwqInt4,
             QuantizedTensor::GptqInt4 { .. } => QuantScheme::GptqInt4,
             QuantizedTensor::Fp8E4M3 { .. } => QuantScheme::Fp8E4M3,
+            QuantizedTensor::MxFp4 { .. } => QuantScheme::MxFp4,
         }
     }
 
@@ -343,7 +351,8 @@ impl QuantizedTensor {
             | QuantizedTensor::GgufQ8_0 { out_features, in_features, .. }
             | QuantizedTensor::AwqInt4 { out_features, in_features, .. }
             | QuantizedTensor::GptqInt4 { out_features, in_features, .. }
-            | QuantizedTensor::Fp8E4M3 { out_features, in_features, .. } => (*out_features, *in_features),
+            | QuantizedTensor::Fp8E4M3 { out_features, in_features, .. }
+            | QuantizedTensor::MxFp4 { out_features, in_features, .. } => (*out_features, *in_features),
         }
     }
 
@@ -355,6 +364,7 @@ impl QuantizedTensor {
             QuantizedTensor::AwqInt4 { qweight, .. }
             | QuantizedTensor::GptqInt4 { qweight, .. } => qweight.device(),
             QuantizedTensor::Fp8E4M3 { weight, .. } => weight.device(),
+            QuantizedTensor::MxFp4 { blocks, .. } => blocks.device(),
         }
     }
 
@@ -374,6 +384,9 @@ impl QuantizedTensor {
             }
             QuantizedTensor::Fp8E4M3 { weight, scale_inv, .. } => {
                 weight.size_bytes() + scale_inv.size_bytes()
+            }
+            QuantizedTensor::MxFp4 { blocks, scales, .. } => {
+                blocks.size_bytes() + scales.size_bytes()
             }
         }
     }
