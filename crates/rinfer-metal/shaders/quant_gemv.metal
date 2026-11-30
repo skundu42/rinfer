@@ -349,6 +349,96 @@ inline void quant_matmul_q4_k_m1_impl(
     }
 }
 
+// Dedicated FP16-ALU Q4_K M=1 kernel (half4 dot products, FP32 scale & accumulate)
+template<uint NR>
+inline void quant_matmul_q4_k_m1_f16_impl(
+    device const half* A,
+    device const uchar* W,
+    device half* C,
+    constant QuantParams& p,
+    uint2 tgid,
+    uint2 tid
+) {
+    uint n0 = (tgid.x * 2u + tid.y) * NR;
+    if (n0 >= p.N) return;
+
+    uint lane = tid.x;
+    uint nb = p.K >> 8;
+    uint row_bytes = nb * 144u;
+    uint chunk = lane >> 3;
+    uint il = (lane & 7u) << 2;
+
+    device const uchar* rows[NR];
+    float sum[NR];
+    bool valid[NR];
+    for (uint r = 0u; r < NR; r++) {
+        valid[r] = (n0 + r) < p.N;
+        rows[r] = W + (valid[r] ? (n0 + r) : n0) * row_bytes;
+        sum[r] = 0.0f;
+    }
+
+    device const half4* a4 = reinterpret_cast<device const half4*>(A);
+    for (uint b = 0u; b < nb; b++) {
+        uint v4_base = (b * 256u + chunk * 64u + il) >> 2;
+        half4 va_lo = a4[v4_base];
+        half4 va_hi = a4[v4_base + 8u];
+        float sa_lo = float(va_lo.x + va_lo.y + va_lo.z + va_lo.w);
+        float sa_hi = float(va_hi.x + va_hi.y + va_hi.z + va_hi.w);
+
+        for (uint r = 0u; r < NR; r++) {
+            device const uchar* blk = rows[r] + b * 144u;
+            half2 dm = reinterpret_cast<device const half2*>(blk)[0];
+            float d = float(dm.x);
+            float dmin = float(dm.y);
+            device const ushort* sc16 = reinterpret_cast<device const ushort*>(blk + 4u);
+            uint sc1, m1, sc2, m2;
+            if (chunk < 2u) {
+                ushort s01 = sc16[chunk];
+                ushort m01 = sc16[chunk + 2u];
+                sc1 = uint(s01 & 63u);
+                sc2 = uint((s01 >> 8) & 63u);
+                m1 = uint(m01 & 63u);
+                m2 = uint((m01 >> 8) & 63u);
+            } else {
+                ushort sm = sc16[chunk + 2u];
+                ushort hs = sc16[chunk - 2u];
+                ushort hm = sc16[chunk];
+                sc1 = uint((sm & 0xFu) | (((hs >> 6) & 3u) << 4));
+                sc2 = uint(((sm >> 8) & 0xFu) | (((hs >> 14) & 3u) << 4));
+                m1 = uint(((sm >> 4) & 0xFu) | (((hm >> 6) & 3u) << 4));
+                m2 = uint(((sm >> 12) & 0xFu) | (((hm >> 14) & 3u) << 4));
+            }
+            float d1 = d * float(sc1);
+            float min1 = dmin * float(m1);
+            float d2 = d * float(sc2);
+            float min2 = dmin * float(m2);
+
+            uint q32 = reinterpret_cast<device const uint*>(blk + 16u + chunk * 32u + il)[0];
+            half4 q_lo = half4(
+                half(q32 & 0xFu),
+                half((q32 >> 8) & 0xFu),
+                half((q32 >> 16) & 0xFu),
+                half((q32 >> 24) & 0xFu)
+            );
+            half4 q_hi = half4(
+                half((q32 >> 4) & 0xFu),
+                half((q32 >> 12) & 0xFu),
+                half((q32 >> 20) & 0xFu),
+                half((q32 >> 28) & 0xFu)
+            );
+            sum[r] += d1 * float(dot(va_lo, q_lo)) - min1 * sa_lo
+                    + d2 * float(dot(va_hi, q_hi)) - min2 * sa_hi;
+        }
+    }
+
+    for (uint r = 0u; r < NR; r++) {
+        float tot = simd_sum(sum[r]);
+        if (lane == 0u && valid[r]) {
+            C[n0 + r] = half(tot);
+        }
+    }
+}
+
 kernel void quant_matmul_q4_k_m1_f16_r2(
     device const half* A [[buffer(0)]],
     device const uchar* W [[buffer(1)]],
@@ -357,7 +447,7 @@ kernel void quant_matmul_q4_k_m1_f16_r2(
     uint2 tgid [[threadgroup_position_in_grid]],
     uint2 tid [[thread_position_in_threadgroup]]
 ) {
-    quant_matmul_q4_k_m1_impl<half, half4, 2>(A, W, C, p, tgid, tid);
+    quant_matmul_q4_k_m1_f16_impl<2>(A, W, C, p, tgid, tid);
 }
 
 kernel void quant_matmul_q4_k_m1_f16_r4(
@@ -368,7 +458,7 @@ kernel void quant_matmul_q4_k_m1_f16_r4(
     uint2 tgid [[threadgroup_position_in_grid]],
     uint2 tid [[thread_position_in_threadgroup]]
 ) {
-    quant_matmul_q4_k_m1_impl<half, half4, 4>(A, W, C, p, tgid, tid);
+    quant_matmul_q4_k_m1_f16_impl<4>(A, W, C, p, tgid, tid);
 }
 
 kernel void quant_matmul_q4_k_m1_bf16_r2(
@@ -758,6 +848,95 @@ inline void quant_matmul_q6_k_m1_impl(
     }
 }
 
+// Dedicated FP16-ALU Q6_K M=1 kernel (half2 dot products, FP32 scale & accumulate)
+template<uint NR>
+inline void quant_matmul_q6_k_m1_f16_impl(
+    device const half* A,
+    device const uchar* W,
+    device half* C,
+    constant QuantParams& p,
+    uint2 tgid,
+    uint2 tid
+) {
+    uint n0 = (tgid.x * 2u + tid.y) * NR;
+    if (n0 >= p.N) return;
+
+    uint lane = tid.x;
+    uint nb = p.K >> 8;
+    uint row_bytes = nb * 210u;
+    uint half_i = lane >> 4;
+    uint l0 = (lane & 15u) << 1;
+    uint is = l0 >> 4;
+    uint sc_shift = is << 3;
+
+    device const uchar* rows[NR];
+    float sum[NR];
+    bool valid[NR];
+    for (uint r = 0u; r < NR; r++) {
+        valid[r] = (n0 + r) < p.N;
+        rows[r] = W + (valid[r] ? (n0 + r) : n0) * row_bytes;
+        sum[r] = 0.0f;
+    }
+
+    device const half2* a2 = reinterpret_cast<device const half2*>(A);
+    for (uint b = 0u; b < nb; b++) {
+        uint v2_base = (b * 256u + half_i * 128u + l0) >> 1;
+        half2 va0 = a2[v2_base];
+        half2 va1 = a2[v2_base + 16u];
+        half2 va2 = a2[v2_base + 32u];
+        half2 va3 = a2[v2_base + 48u];
+
+        for (uint r = 0u; r < NR; r++) {
+            device const uchar* blk = rows[r] + b * 210u;
+            float d = float(reinterpret_cast<device const half*>(blk + 208u)[0]);
+            device const uchar* ql_h = blk + half_i * 64u;
+            device const uchar* qh_h = blk + 128u + half_i * 32u;
+            device const ushort* sc16 = reinterpret_cast<device const ushort*>(blk + 192u + half_i * 8u);
+
+            ushort qlo0 = reinterpret_cast<device const ushort*>(ql_h + l0)[0];
+            ushort qlo1 = reinterpret_cast<device const ushort*>(ql_h + l0 + 32u)[0];
+            ushort qhi = reinterpret_cast<device const ushort*>(qh_h + l0)[0];
+
+            uchar ql0_a = uchar(qlo0 & 0xFFu);
+            uchar ql0_b = uchar(qlo0 >> 8);
+            uchar ql1_a = uchar(qlo1 & 0xFFu);
+            uchar ql1_b = uchar(qlo1 >> 8);
+            uchar qh_a = uchar(qhi & 0xFFu);
+            uchar qh_b = uchar(qhi >> 8);
+
+            half2 w0 = half2(
+                half(int((ql0_a & 0xFu) | ((qh_a & 3u) << 4)) - 32),
+                half(int((ql0_b & 0xFu) | ((qh_b & 3u) << 4)) - 32)
+            );
+            half2 w1 = half2(
+                half(int((ql1_a & 0xFu) | (((qh_a >> 2) & 3u) << 4)) - 32),
+                half(int((ql1_b & 0xFu) | (((qh_b >> 2) & 3u) << 4)) - 32)
+            );
+            half2 w2 = half2(
+                half(int((ql0_a >> 4) | (((qh_a >> 4) & 3u) << 4)) - 32),
+                half(int((ql0_b >> 4) | (((qh_b >> 4) & 3u) << 4)) - 32)
+            );
+            half2 w3 = half2(
+                half(int((ql1_a >> 4) | (((qh_a >> 6) & 3u) << 4)) - 32),
+                half(int((ql1_b >> 4) | (((qh_b >> 6) & 3u) << 4)) - 32)
+            );
+
+            float local_s = float(char((sc16[0] >> sc_shift) & 0xFFu)) * float(dot(va0, w0))
+                          + float(char((sc16[1] >> sc_shift) & 0xFFu)) * float(dot(va1, w1))
+                          + float(char((sc16[2] >> sc_shift) & 0xFFu)) * float(dot(va2, w2))
+                          + float(char((sc16[3] >> sc_shift) & 0xFFu)) * float(dot(va3, w3));
+            sum[r] += d * local_s;
+        }
+    }
+
+    for (uint r = 0u; r < NR; r++) {
+        float tot = simd_sum(sum[r]);
+        if (lane == 0u && valid[r]) {
+            C[n0 + r] = half(tot);
+        }
+    }
+}
+
 kernel void quant_matmul_q6_k_m1_f16_r2(
     device const half* A [[buffer(0)]],
     device const uchar* W [[buffer(1)]],
@@ -766,7 +945,7 @@ kernel void quant_matmul_q6_k_m1_f16_r2(
     uint2 tgid [[threadgroup_position_in_grid]],
     uint2 tid [[thread_position_in_threadgroup]]
 ) {
-    quant_matmul_q6_k_m1_impl<half, half2, 2>(A, W, C, p, tgid, tid);
+    quant_matmul_q6_k_m1_f16_impl<2>(A, W, C, p, tgid, tid);
 }
 
 kernel void quant_matmul_q6_k_m1_f16_r4(
@@ -777,7 +956,7 @@ kernel void quant_matmul_q6_k_m1_f16_r4(
     uint2 tgid [[threadgroup_position_in_grid]],
     uint2 tid [[thread_position_in_threadgroup]]
 ) {
-    quant_matmul_q6_k_m1_impl<half, half2, 4>(A, W, C, p, tgid, tid);
+    quant_matmul_q6_k_m1_f16_impl<4>(A, W, C, p, tgid, tid);
 }
 
 kernel void quant_matmul_q6_k_m1_bf16_r2(
@@ -2628,5 +2807,475 @@ kernel void quant_embedding_gather_q6_k(
         store_elem(Out, dst_base + 32u + i, p.out_dtype, d * float(sc_h[is + 2u]) * float(q2));
         store_elem(Out, dst_base + 64u + i, p.out_dtype, d * float(sc_h[is + 4u]) * float(q3));
         store_elem(Out, dst_base + 96u + i, p.out_dtype, d * float(sc_h[is + 6u]) * float(q4));
+    }
+}
+
+// ============================================================================
+// MLX Affine INT4: qweight [N, K/8] U32 + scales/biases [N, K/gs]
+// ============================================================================
+struct AffineScaleBF16 {
+    static inline float load(device const uchar* base, uint idx, int) {
+        return float(reinterpret_cast<device const bfloat*>(base)[idx]);
+    }
+};
+struct AffineScaleF16 {
+    static inline float load(device const uchar* base, uint idx, int) {
+        return float(reinterpret_cast<device const half*>(base)[idx]);
+    }
+};
+struct AffineScaleF32 {
+    static inline float load(device const uchar* base, uint idx, int) {
+        return reinterpret_cast<device const float*>(base)[idx];
+    }
+};
+struct AffineScaleDyn {
+    static inline float load(device const uchar* base, uint idx, int dtype) {
+        return load_elem(base, idx, dtype);
+    }
+};
+
+template<typename ElemT, typename Vec4T, uint NR, typename ScaleL, typename BiasL>
+inline void quant_matmul_affine4_m1_loop(
+    device const ElemT* A,
+    device const uint* QWeight,
+    device const uchar* Scales,
+    device const uchar* Biases,
+    device ElemT* C,
+    constant QuantParams& p,
+    uint2 tgid,
+    uint2 tid
+) {
+    uint n0 = (tgid.x * 2u + tid.y) * NR;
+    if (n0 >= p.N) return;
+
+    uint lane = tid.x;
+    uint k8 = p.K >> 3;
+    uint ng = p.K / p.group_size;
+    uint wpg = p.group_size >> 3;
+    bool wpg_pow2 = (wpg & (wpg - 1u)) == 0u;
+    uint wpg_shift = wpg_pow2 ? ctz(wpg) : 0u;
+
+    device const uint* qw_rows[NR];
+    uint g_base[NR];
+    float sum[NR];
+    bool valid[NR];
+    for (uint r = 0u; r < NR; r++) {
+        valid[r] = (n0 + r) < p.N;
+        uint rn = valid[r] ? (n0 + r) : n0;
+        qw_rows[r] = QWeight + rn * k8;
+        g_base[r] = rn * ng;
+        sum[r] = 0.0f;
+    }
+
+    for (uint w_idx = lane; w_idx < k8; w_idx += 32u) {
+        uint v4 = w_idx << 1;
+        float4 va0 = load_a4<ElemT, Vec4T>(A, v4);
+        float4 va1 = load_a4<ElemT, Vec4T>(A, v4 + 1u);
+        float sa = (va0.x + va0.y + va0.z + va0.w) + (va1.x + va1.y + va1.z + va1.w);
+        uint g = wpg_pow2 ? (w_idx >> wpg_shift) : (w_idx / wpg);
+
+        for (uint r = 0u; r < NR; r++) {
+            uint qw = qw_rows[r][w_idx];
+            uint g_idx = g_base[r] + g;
+            float sc = ScaleL::load(Scales, g_idx, p.scale_dtype);
+            float bi = BiasL::load(Biases, g_idx, int(p.block_cols));
+            float4 q0 = float4(
+                float(qw & 0xFu),
+                float((qw >> 4) & 0xFu),
+                float((qw >> 8) & 0xFu),
+                float((qw >> 12) & 0xFu)
+            );
+            float4 q1 = float4(
+                float((qw >> 16) & 0xFu),
+                float((qw >> 20) & 0xFu),
+                float((qw >> 24) & 0xFu),
+                float((qw >> 28) & 0xFu)
+            );
+            sum[r] += sc * (dot(va0, q0) + dot(va1, q1)) + bi * sa;
+        }
+    }
+
+    for (uint r = 0u; r < NR; r++) {
+        float tot = simd_sum(sum[r]);
+        if (lane == 0u && valid[r]) {
+            C[n0 + r] = ElemT(tot);
+        }
+    }
+}
+
+template<typename ElemT, typename Vec4T, uint NR>
+inline void quant_matmul_affine4_m1_impl(
+    device const ElemT* A,
+    device const uint* QWeight,
+    device const uchar* Scales,
+    device const uchar* Biases,
+    device ElemT* C,
+    constant QuantParams& p,
+    uint2 tgid,
+    uint2 tid
+) {
+    if (p.scale_dtype == DTYPE_BF16 && int(p.block_cols) == DTYPE_BF16) {
+        quant_matmul_affine4_m1_loop<ElemT, Vec4T, NR, AffineScaleBF16, AffineScaleBF16>(
+            A, QWeight, Scales, Biases, C, p, tgid, tid);
+    } else if (p.scale_dtype == DTYPE_F16 && int(p.block_cols) == DTYPE_F16) {
+        quant_matmul_affine4_m1_loop<ElemT, Vec4T, NR, AffineScaleF16, AffineScaleF16>(
+            A, QWeight, Scales, Biases, C, p, tgid, tid);
+    } else if (p.scale_dtype == DTYPE_F32 && int(p.block_cols) == DTYPE_F32) {
+        quant_matmul_affine4_m1_loop<ElemT, Vec4T, NR, AffineScaleF32, AffineScaleF32>(
+            A, QWeight, Scales, Biases, C, p, tgid, tid);
+    } else {
+        quant_matmul_affine4_m1_loop<ElemT, Vec4T, NR, AffineScaleDyn, AffineScaleDyn>(
+            A, QWeight, Scales, Biases, C, p, tgid, tid);
+    }
+}
+
+kernel void quant_matmul_affine4_m1_bf16_r2(
+    device const bfloat* A [[buffer(0)]],
+    device const uint* QWeight [[buffer(1)]],
+    device const uchar* Scales [[buffer(2)]],
+    device const uchar* Biases [[buffer(3)]],
+    device bfloat* C [[buffer(4)]],
+    constant QuantParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    quant_matmul_affine4_m1_impl<bfloat, bfloat4, 2>(A, QWeight, Scales, Biases, C, p, tgid, tid);
+}
+
+kernel void quant_matmul_affine4_m1_bf16_r4(
+    device const bfloat* A [[buffer(0)]],
+    device const uint* QWeight [[buffer(1)]],
+    device const uchar* Scales [[buffer(2)]],
+    device const uchar* Biases [[buffer(3)]],
+    device bfloat* C [[buffer(4)]],
+    constant QuantParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    quant_matmul_affine4_m1_impl<bfloat, bfloat4, 4>(A, QWeight, Scales, Biases, C, p, tgid, tid);
+}
+
+kernel void quant_matmul_affine4_m1_f16_r2(
+    device const half* A [[buffer(0)]],
+    device const uint* QWeight [[buffer(1)]],
+    device const uchar* Scales [[buffer(2)]],
+    device const uchar* Biases [[buffer(3)]],
+    device half* C [[buffer(4)]],
+    constant QuantParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    quant_matmul_affine4_m1_impl<half, half4, 2>(A, QWeight, Scales, Biases, C, p, tgid, tid);
+}
+
+kernel void quant_matmul_affine4_m1_f16_r4(
+    device const half* A [[buffer(0)]],
+    device const uint* QWeight [[buffer(1)]],
+    device const uchar* Scales [[buffer(2)]],
+    device const uchar* Biases [[buffer(3)]],
+    device half* C [[buffer(4)]],
+    constant QuantParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    quant_matmul_affine4_m1_impl<half, half4, 4>(A, QWeight, Scales, Biases, C, p, tgid, tid);
+}
+
+kernel void quant_matmul_affine4_m1_f32_r2(
+    device const float* A [[buffer(0)]],
+    device const uint* QWeight [[buffer(1)]],
+    device const uchar* Scales [[buffer(2)]],
+    device const uchar* Biases [[buffer(3)]],
+    device float* C [[buffer(4)]],
+    constant QuantParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    quant_matmul_affine4_m1_impl<float, float4, 2>(A, QWeight, Scales, Biases, C, p, tgid, tid);
+}
+
+kernel void quant_matmul_affine4_m1_f32_r4(
+    device const float* A [[buffer(0)]],
+    device const uint* QWeight [[buffer(1)]],
+    device const uchar* Scales [[buffer(2)]],
+    device const uchar* Biases [[buffer(3)]],
+    device float* C [[buffer(4)]],
+    constant QuantParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    quant_matmul_affine4_m1_impl<float, float4, 4>(A, QWeight, Scales, Biases, C, p, tgid, tid);
+}
+
+template<typename ElemT, typename Vec4T, typename ScaleL, typename BiasL>
+inline void quant_matmul_affine4_b4_loop(
+    device const ElemT* A,
+    device const uint* QWeight,
+    device const uchar* Scales,
+    device const uchar* Biases,
+    device ElemT* C,
+    constant QuantParams& p,
+    uint2 tgid,
+    uint2 tid
+) {
+    uint n = tgid.x * 4u + tid.y;
+    if (n >= p.N) return;
+    uint lane = tid.x;
+    uint k8 = p.K >> 3;
+    uint ng = p.K / p.group_size;
+    uint wpg = p.group_size >> 3;
+    bool wpg_pow2 = (wpg & (wpg - 1u)) == 0u;
+    uint wpg_shift = wpg_pow2 ? ctz(wpg) : 0u;
+    uint k4 = p.K >> 2;
+    device const uint* row_w = QWeight + n * k8;
+    uint g_base = n * ng;
+
+    uint r1 = min(1u, p.M - 1u);
+    uint r2 = min(2u, p.M - 1u);
+    uint r3 = min(3u, p.M - 1u);
+    device const Vec4T* a0 = reinterpret_cast<device const Vec4T*>(A);
+    device const Vec4T* a1 = a0 + r1 * k4;
+    device const Vec4T* a2 = a0 + r2 * k4;
+    device const Vec4T* a3 = a0 + r3 * k4;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc2 = 0.0f;
+    float acc3 = 0.0f;
+
+    for (uint w_idx = lane; w_idx < k8; w_idx += 32u) {
+        uint qw = row_w[w_idx];
+        uint g = wpg_pow2 ? (w_idx >> wpg_shift) : (w_idx / wpg);
+        uint g_idx = g_base + g;
+        float sc = ScaleL::load(Scales, g_idx, p.scale_dtype);
+        float bi = BiasL::load(Biases, g_idx, int(p.block_cols));
+        float4 w0 = sc * float4(
+            float(qw & 0xFu),
+            float((qw >> 4) & 0xFu),
+            float((qw >> 8) & 0xFu),
+            float((qw >> 12) & 0xFu)
+        ) + bi;
+        float4 w1 = sc * float4(
+            float((qw >> 16) & 0xFu),
+            float((qw >> 20) & 0xFu),
+            float((qw >> 24) & 0xFu),
+            float((qw >> 28) & 0xFu)
+        ) + bi;
+
+        uint v4 = w_idx << 1;
+        acc0 += dot(float4(a0[v4]), w0) + dot(float4(a0[v4 + 1u]), w1);
+        acc1 += dot(float4(a1[v4]), w0) + dot(float4(a1[v4 + 1u]), w1);
+        acc2 += dot(float4(a2[v4]), w0) + dot(float4(a2[v4 + 1u]), w1);
+        acc3 += dot(float4(a3[v4]), w0) + dot(float4(a3[v4 + 1u]), w1);
+    }
+
+    float s0 = simd_sum(acc0);
+    float s1 = simd_sum(acc1);
+    float s2 = simd_sum(acc2);
+    float s3 = simd_sum(acc3);
+    if (lane == 0u) {
+        C[n] = ElemT(s0);
+        if (p.M > 1u) C[p.N + n] = ElemT(s1);
+        if (p.M > 2u) C[2u * p.N + n] = ElemT(s2);
+        if (p.M > 3u) C[3u * p.N + n] = ElemT(s3);
+    }
+}
+
+template<typename ElemT, typename Vec4T>
+inline void quant_matmul_affine4_b4_impl(
+    device const ElemT* A,
+    device const uint* QWeight,
+    device const uchar* Scales,
+    device const uchar* Biases,
+    device ElemT* C,
+    constant QuantParams& p,
+    uint2 tgid,
+    uint2 tid
+) {
+    if (p.scale_dtype == DTYPE_BF16 && int(p.block_cols) == DTYPE_BF16) {
+        quant_matmul_affine4_b4_loop<ElemT, Vec4T, AffineScaleBF16, AffineScaleBF16>(
+            A, QWeight, Scales, Biases, C, p, tgid, tid);
+    } else if (p.scale_dtype == DTYPE_F16 && int(p.block_cols) == DTYPE_F16) {
+        quant_matmul_affine4_b4_loop<ElemT, Vec4T, AffineScaleF16, AffineScaleF16>(
+            A, QWeight, Scales, Biases, C, p, tgid, tid);
+    } else if (p.scale_dtype == DTYPE_F32 && int(p.block_cols) == DTYPE_F32) {
+        quant_matmul_affine4_b4_loop<ElemT, Vec4T, AffineScaleF32, AffineScaleF32>(
+            A, QWeight, Scales, Biases, C, p, tgid, tid);
+    } else {
+        quant_matmul_affine4_b4_loop<ElemT, Vec4T, AffineScaleDyn, AffineScaleDyn>(
+            A, QWeight, Scales, Biases, C, p, tgid, tid);
+    }
+}
+
+kernel void quant_matmul_affine4_b4_bf16(
+    device const bfloat* A [[buffer(0)]],
+    device const uint* QWeight [[buffer(1)]],
+    device const uchar* Scales [[buffer(2)]],
+    device const uchar* Biases [[buffer(3)]],
+    device bfloat* C [[buffer(4)]],
+    constant QuantParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    quant_matmul_affine4_b4_impl<bfloat, bfloat4>(A, QWeight, Scales, Biases, C, p, tgid, tid);
+}
+
+kernel void quant_matmul_affine4_b4_f16(
+    device const half* A [[buffer(0)]],
+    device const uint* QWeight [[buffer(1)]],
+    device const uchar* Scales [[buffer(2)]],
+    device const uchar* Biases [[buffer(3)]],
+    device half* C [[buffer(4)]],
+    constant QuantParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    quant_matmul_affine4_b4_impl<half, half4>(A, QWeight, Scales, Biases, C, p, tgid, tid);
+}
+
+kernel void quant_matmul_affine4_batched_8(
+    device const uchar* A [[buffer(0)]],
+    device const uint* QWeight [[buffer(1)]],
+    device const uchar* Scales [[buffer(2)]],
+    device const uchar* Biases [[buffer(3)]],
+    device uchar* C [[buffer(4)]],
+    constant QuantParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    uint n = tgid.x * 4u + tid.y;
+    if (n >= p.N) return;
+    uint lane = tid.x;
+    uint k8 = p.K >> 3;
+    uint ng = p.K / p.group_size;
+    uint wpg = p.group_size >> 3;
+    device const uint* row_w = QWeight + n * k8;
+    uint g_base = n * ng;
+    uint M = min(p.M, 8u);
+    float acc[8];
+    for (uint m = 0u; m < 8u; m++) acc[m] = 0.0f;
+
+    uint k4 = p.K >> 2;
+    for (uint w_idx = lane; w_idx < k8; w_idx += 32u) {
+        uint qw = row_w[w_idx];
+        uint g_idx = g_base + (w_idx / wpg);
+        float sc = load_elem(Scales, g_idx, p.scale_dtype);
+        float bi = load_elem(Biases, g_idx, p.block_cols);
+        float4 w0 = sc * float4(
+            float(qw & 0xFu),
+            float((qw >> 4) & 0xFu),
+            float((qw >> 8) & 0xFu),
+            float((qw >> 12) & 0xFu)
+        ) + bi;
+        float4 w1 = sc * float4(
+            float((qw >> 16) & 0xFu),
+            float((qw >> 20) & 0xFu),
+            float((qw >> 24) & 0xFu),
+            float((qw >> 28) & 0xFu)
+        ) + bi;
+
+        uint v4 = w_idx << 1;
+        if (p.a_dtype == DTYPE_BF16) {
+            device const bfloat4* a4 = reinterpret_cast<device const bfloat4*>(A);
+            for (uint m = 0u; m < M; m++) {
+                acc[m] += dot(float4(a4[m * k4 + v4]), w0) + dot(float4(a4[m * k4 + v4 + 1u]), w1);
+            }
+        } else if (p.a_dtype == DTYPE_F16) {
+            device const half4* a4 = reinterpret_cast<device const half4*>(A);
+            for (uint m = 0u; m < M; m++) {
+                acc[m] += dot(float4(a4[m * k4 + v4]), w0) + dot(float4(a4[m * k4 + v4 + 1u]), w1);
+            }
+        } else {
+            uint k_off = w_idx * 8u;
+            for (uint m = 0u; m < M; m++) {
+                uint ab = m * p.K + k_off;
+                float4 va0 = float4(load_elem(A, ab, p.a_dtype), load_elem(A, ab + 1u, p.a_dtype), load_elem(A, ab + 2u, p.a_dtype), load_elem(A, ab + 3u, p.a_dtype));
+                float4 va1 = float4(load_elem(A, ab + 4u, p.a_dtype), load_elem(A, ab + 5u, p.a_dtype), load_elem(A, ab + 6u, p.a_dtype), load_elem(A, ab + 7u, p.a_dtype));
+                acc[m] += dot(va0, w0) + dot(va1, w1);
+            }
+        }
+    }
+
+    for (uint m = 0u; m < M; m++) {
+        float s = simd_sum(acc[m]);
+        if (lane == 0u) store_elem(C, m * p.N + n, p.out_dtype, s);
+    }
+}
+
+kernel void quant_matmul_affine4(
+    device const uchar* A [[buffer(0)]],
+    device const uint* QWeight [[buffer(1)]],
+    device const uchar* Scales [[buffer(2)]],
+    device const uchar* Biases [[buffer(3)]],
+    device uchar* C [[buffer(4)]],
+    constant QuantParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    uint m = tgid.y;
+    uint n = tgid.x * 4u + tid.y;
+    if (m >= p.M || n >= p.N) return;
+    uint lane = tid.x;
+    uint k8 = p.K >> 3;
+    uint ng = p.K / p.group_size;
+    uint wpg = p.group_size >> 3;
+    device const uint* row_w = QWeight + n * k8;
+    uint g_base = n * ng;
+    uint a_base = m * p.K;
+
+    float sum = 0.0f;
+    for (uint w_idx = lane; w_idx < k8; w_idx += 32u) {
+        uint qw = row_w[w_idx];
+        uint g_idx = g_base + (w_idx / wpg);
+        float sc = load_elem(Scales, g_idx, p.scale_dtype);
+        float bi = load_elem(Biases, g_idx, p.block_cols);
+        uint k0 = w_idx * 8u;
+        float dot_q = 0.0f;
+        float sum_a = 0.0f;
+        for (uint j = 0u; j < 8u; j++) {
+            float av = load_elem(A, a_base + k0 + j, p.a_dtype);
+            float q = float((qw >> (j * 4u)) & 0xFu);
+            dot_q += av * q;
+            sum_a += av;
+        }
+        sum += sc * dot_q + bi * sum_a;
+    }
+    sum = simd_sum(sum);
+    if (lane == 0u) {
+        store_elem(C, m * p.N + n, p.out_dtype, sum);
+    }
+}
+
+kernel void quant_embedding_gather_affine4(
+    device const uint* QWeight [[buffer(0)]],
+    device const uchar* Scales [[buffer(1)]],
+    device const uchar* Biases [[buffer(2)]],
+    device const uchar* TokenIds [[buffer(3)]],
+    device uchar* Out [[buffer(4)]],
+    constant QuantEmbedParams& p [[buffer(5)]],
+    constant QuantParams& qp [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint ti = tgid.y;
+    uint g = tgid.x;
+    uint gs = qp.group_size;
+    uint ng = p.hidden / gs;
+    if (ti >= p.num_tokens || g >= ng) return;
+    uint tok = load_tok_id(TokenIds, ti, p.ids_dtype);
+    uint k8 = p.hidden >> 3;
+    uint wpg = gs >> 3;
+    uint g_idx = tok * ng + g;
+    float sc = load_elem(Scales, g_idx, qp.scale_dtype);
+    float bi = load_elem(Biases, g_idx, qp.block_cols);
+    device const uint* row_w = QWeight + tok * k8 + g * wpg;
+    uint dst_base = ti * p.hidden + g * gs;
+    for (uint wi = tid; wi < wpg; wi += 32u) {
+        uint qw = row_w[wi];
+        uint k0 = dst_base + wi * 8u;
+        for (uint j = 0u; j < 8u; j++) {
+            float q = float((qw >> (j * 4u)) & 0xFu);
+            store_elem(Out, k0 + j, p.out_dtype, q * sc + bi);
+        }
     }
 }

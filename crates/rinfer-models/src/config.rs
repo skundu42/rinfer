@@ -565,6 +565,7 @@ impl ModelConfig {
 
         let quant_cfg: QuantizationConfig = root
             .get("quantization_config")
+            .or_else(|| root.get("quantization"))
             .and_then(|q| serde_json::from_value(q.clone()).ok())
             .unwrap_or_default();
 

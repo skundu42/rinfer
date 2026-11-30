@@ -370,6 +370,58 @@ pub fn quant_matmul(a: &Tensor, w: &QuantizedTensor, out: &mut Tensor) -> Result
                 });
             }
         }
+        QuantizedTensor::AffineInt4 {
+            qweight,
+            scales,
+            biases,
+            group_size,
+            ..
+        } => {
+            let qw_bytes = cpu_bytes(qweight)?;
+            let sc_bytes = cpu_bytes(scales)?;
+            let bi_bytes = cpu_bytes(biases)?;
+            let sc_dtype = scales.dtype;
+            let bi_dtype = biases.dtype;
+            let gs = *group_size;
+            let ng = k / gs;
+            let k8 = k / 8;
+            for mi in 0..m {
+                let a_row = &a_f32[mi * k..(mi + 1) * k];
+                let c_row = &mut c_f32[mi * n..(mi + 1) * n];
+                c_row.par_iter_mut().enumerate().for_each(|(ni, dst)| {
+                    let qw_row_off = ni * k8;
+                    let g_row_off = ni * ng;
+                    let mut sum = 0.0f32;
+                    for g in 0..ng {
+                        let s = read_f32_elem(sc_bytes, g_row_off + g, sc_dtype);
+                        let b = read_f32_elem(bi_bytes, g_row_off + g, bi_dtype);
+                        let k_start = g * gs;
+                        let w_start = k_start / 8;
+                        let w_count = gs / 8;
+                        let mut dot_q = 0.0f32;
+                        let mut sum_a = 0.0f32;
+                        for wi in 0..w_count {
+                            let off = (qw_row_off + w_start + wi) * 4;
+                            let word = u32::from_le_bytes([
+                                qw_bytes[off],
+                                qw_bytes[off + 1],
+                                qw_bytes[off + 2],
+                                qw_bytes[off + 3],
+                            ]);
+                            let ak = k_start + wi * 8;
+                            for j in 0..8 {
+                                let av = a_row[ak + j];
+                                let q = ((word >> (j * 4)) & 0xF) as f32;
+                                dot_q += av * q;
+                                sum_a += av;
+                            }
+                        }
+                        sum += s * dot_q + b * sum_a;
+                    }
+                    *dst = sum;
+                });
+            }
+        }
     }
 
     store_out_f32(out, &c_f32)
@@ -543,6 +595,53 @@ pub fn quant_embedding_gather(
                         let base = b * 32;
                         for l in 0..32 {
                             write_f32_elem(dst, base + l, out_dtype, d * ((qs[l] as i8) as f32));
+                        }
+                    }
+                    Ok(())
+                })
+        }
+        QuantizedTensor::AffineInt4 {
+            qweight,
+            scales,
+            biases,
+            group_size,
+            ..
+        } => {
+            let qw_bytes = cpu_bytes(qweight)?;
+            let sc_bytes = cpu_bytes(scales)?;
+            let bi_bytes = cpu_bytes(biases)?;
+            let sc_dtype = scales.dtype;
+            let bi_dtype = biases.dtype;
+            let gs = *group_size;
+            let ng = hidden / gs;
+            let k8 = hidden / 8;
+            out_bytes
+                .par_chunks_mut(row_out_bytes)
+                .enumerate()
+                .try_for_each(|(ti, dst)| -> Result<()> {
+                    let tid = read_id(ids_bytes, ti, ids_dtype)?;
+                    if tid >= vocab {
+                        return Err(RinferError::InvalidArgument(format!(
+                            "token_id {tid} >= vocab {vocab}"
+                        )));
+                    }
+                    let qw_row_off = tid * k8;
+                    let g_row_off = tid * ng;
+                    for wi in 0..k8 {
+                        let off = (qw_row_off + wi) * 4;
+                        let word = u32::from_le_bytes([
+                            qw_bytes[off],
+                            qw_bytes[off + 1],
+                            qw_bytes[off + 2],
+                            qw_bytes[off + 3],
+                        ]);
+                        let base_k = wi * 8;
+                        let g = base_k / gs;
+                        let s = read_f32_elem(sc_bytes, g_row_off + g, sc_dtype);
+                        let b = read_f32_elem(bi_bytes, g_row_off + g, bi_dtype);
+                        for j in 0..8 {
+                            let q = ((word >> (j * 4)) & 0xF) as f32;
+                            write_f32_elem(dst, base_k + j, out_dtype, q * s + b);
                         }
                     }
                     Ok(())

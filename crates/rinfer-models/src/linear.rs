@@ -120,7 +120,11 @@ pub fn load_linear(
 
     match source {
         WeightSource::Safetensors { archive, quant_cfg } => {
-            if quant_cfg.quant_method.is_some() {
+            if quant_cfg.quant_method.is_some()
+                || quant_cfg.mode.is_some()
+                || (archive.contains(&format!("{prefix}.scales"))
+                    && archive.contains(&format!("{prefix}.biases")))
+            {
                 if let Some(qt) = archive.try_load_quantized_linear(
                     prefix,
                     quant_cfg,
@@ -455,6 +459,64 @@ pub fn try_fuse_linears(
                 weight,
                 scale_inv,
                 block_size: [0, 0],
+                out_features: total_out,
+                in_features,
+            }
+        }
+        QuantScheme::AffineInt4 => {
+            let (gs, sc_dtype, bi_dtype) = match &parts[0].weight {
+                WeightKind::Quantized(QuantizedTensor::AffineInt4 {
+                    group_size,
+                    scales,
+                    biases,
+                    ..
+                }) => (*group_size, scales.dtype, biases.dtype),
+                _ => unreachable!(),
+            };
+            let ok = gs > 0
+                && (in_features % gs) == 0
+                && (in_features % 8) == 0
+                && parts.iter().all(|p| match &p.weight {
+                    WeightKind::Quantized(QuantizedTensor::AffineInt4 {
+                        group_size,
+                        scales,
+                        biases,
+                        ..
+                    }) => *group_size == gs && scales.dtype == sc_dtype && biases.dtype == bi_dtype,
+                    _ => false,
+                });
+            if !ok {
+                return Ok(Err(parts));
+            }
+            let ng = in_features / gs;
+            let k8 = in_features / 8;
+            let mut qw_bytes = Vec::new();
+            let mut sc_bytes = Vec::new();
+            let mut bi_bytes = Vec::new();
+            for p in &parts {
+                if let WeightKind::Quantized(QuantizedTensor::AffineInt4 {
+                    qweight,
+                    scales,
+                    biases,
+                    ..
+                }) = &p.weight
+                {
+                    qw_bytes.extend_from_slice(&backend.copy_to_host(qweight)?);
+                    sc_bytes.extend_from_slice(&backend.copy_to_host(scales)?);
+                    bi_bytes.extend_from_slice(&backend.copy_to_host(biases)?);
+                }
+            }
+            let qweight =
+                backend.from_host_bytes(&qw_bytes, Shape::new(&[total_out, k8])?, DType::U32)?;
+            let scales =
+                backend.from_host_bytes(&sc_bytes, Shape::new(&[total_out, ng])?, sc_dtype)?;
+            let biases =
+                backend.from_host_bytes(&bi_bytes, Shape::new(&[total_out, ng])?, bi_dtype)?;
+            QuantizedTensor::AffineInt4 {
+                qweight,
+                scales,
+                biases,
+                group_size: gs,
                 out_features: total_out,
                 in_features,
             }

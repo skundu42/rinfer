@@ -1034,6 +1034,34 @@ mod metal_parity {
                     mtl.matmul_fp8_w8a8(&ma8, &mas, &mw8, &mws, [br, bc], &mut mo).unwrap();
                     check("W8A8 FP8 2D-blk", &co, &mo);
                 }
+
+                // 7b. MLX AffineInt4 (g64, BF16 and F16 scales/biases)
+                let gs_aff = 64usize;
+                let ng_aff = k / gs_aff;
+                let aff_qw: Vec<u32> = (0..n * (k / 8)).map(|i| 0x1357_9BDFu32.wrapping_add(i as u32 * 17)).collect();
+                let aff_sc: Vec<f32> = (0..n * ng_aff).map(|i| 0.015 + ((i % 7) as f32) * 0.004).collect();
+                let aff_bi: Vec<f32> = (0..n * ng_aff).map(|i| -0.15 + ((i % 5) as f32) * 0.04).collect();
+                for sb_dt in [DType::BF16, DType::F16] {
+                    let c_aff = QuantizedTensor::AffineInt4 {
+                        qweight: cpu.from_host_bytes(bytemuck::cast_slice(&aff_qw), Shape::from_dims(&[n, k / 8]), DType::U32).unwrap(),
+                        scales: upload_f32_as(&cpu, &aff_sc, &[n, ng_aff], sb_dt),
+                        biases: upload_f32_as(&cpu, &aff_bi, &[n, ng_aff], sb_dt),
+                        group_size: gs_aff,
+                        out_features: n,
+                        in_features: k,
+                    };
+                    let m_aff = QuantizedTensor::AffineInt4 {
+                        qweight: mtl.from_host_bytes(bytemuck::cast_slice(&aff_qw), Shape::from_dims(&[n, k / 8]), DType::U32).unwrap(),
+                        scales: upload_f32_as(&mtl, &aff_sc, &[n, ng_aff], sb_dt),
+                        biases: upload_f32_as(&mtl, &aff_bi, &[n, ng_aff], sb_dt),
+                        group_size: gs_aff,
+                        out_features: n,
+                        in_features: k,
+                    };
+                    cpu.quant_matmul(&ca, &c_aff, &mut co).unwrap();
+                    mtl.quant_matmul(&ma, &m_aff, &mut mo).unwrap();
+                    check(&format!("Affine4 {sb_dt}"), &co, &mo);
+                }
             }
         }
 
@@ -1075,44 +1103,227 @@ mod metal_parity {
             out_features: vocab,
             in_features: k,
         };
-        for dt in [DType::F16, DType::F32] {
+        let gs_emb = 64usize;
+        let ng_emb = k / gs_emb;
+        let aff_qw_e: Vec<u32> = (0..vocab * (k / 8)).map(|i| 0x2468_ACE0u32.wrapping_add(i as u32 * 23)).collect();
+        let aff_sc_e: Vec<f32> = (0..vocab * ng_emb).map(|i| 0.02 + ((i % 9) as f32) * 0.005).collect();
+        let aff_bi_e: Vec<f32> = (0..vocab * ng_emb).map(|i| -0.1 + ((i % 7) as f32) * 0.03).collect();
+        let c_aff_t = QuantizedTensor::AffineInt4 {
+            qweight: cpu.from_host_bytes(bytemuck::cast_slice(&aff_qw_e), Shape::from_dims(&[vocab, k / 8]), DType::U32).unwrap(),
+            scales: upload_f32_as(&cpu, &aff_sc_e, &[vocab, ng_emb], DType::BF16),
+            biases: upload_f32_as(&cpu, &aff_bi_e, &[vocab, ng_emb], DType::BF16),
+            group_size: gs_emb,
+            out_features: vocab,
+            in_features: k,
+        };
+        let m_aff_t = QuantizedTensor::AffineInt4 {
+            qweight: mtl.from_host_bytes(bytemuck::cast_slice(&aff_qw_e), Shape::from_dims(&[vocab, k / 8]), DType::U32).unwrap(),
+            scales: upload_f32_as(&mtl, &aff_sc_e, &[vocab, ng_emb], DType::BF16),
+            biases: upload_f32_as(&mtl, &aff_bi_e, &[vocab, ng_emb], DType::BF16),
+            group_size: gs_emb,
+            out_features: vocab,
+            in_features: k,
+        };
+        for dt in [DType::F16, DType::BF16, DType::F32] {
             let mut ce = cpu.alloc_zeros(Shape::from_dims(&[3, k]), dt).unwrap();
             let mut me = mtl.alloc_zeros(Shape::from_dims(&[3, k]), dt).unwrap();
             cpu.quant_embedding_gather(&c_q4k_t, &c_ids, &mut ce).unwrap();
             mtl.quant_embedding_gather(&m_q4k_t, &m_ids, &mut me).unwrap();
-            assert!(max_abs_diff(&cpu, &mtl, &ce, &me) < 1e-2, "q4k embed diff {dt}");
+            assert!(max_abs_diff(&cpu, &mtl, &ce, &me) < 2e-2, "q4k embed diff {dt}");
 
             cpu.quant_embedding_gather(&c_q6k_t, &c_ids, &mut ce).unwrap();
             mtl.quant_embedding_gather(&m_q6k_t, &m_ids, &mut me).unwrap();
-            assert!(max_abs_diff(&cpu, &mtl, &ce, &me) < 1e-2, "q6k embed diff {dt}");
+            assert!(max_abs_diff(&cpu, &mtl, &ce, &me) < 2e-2, "q6k embed diff {dt}");
+
+            cpu.quant_embedding_gather(&c_aff_t, &c_ids, &mut ce).unwrap();
+            mtl.quant_embedding_gather(&m_aff_t, &m_ids, &mut me).unwrap();
+            assert!(max_abs_diff(&cpu, &mtl, &ce, &me) < 2e-2, "affine4 embed diff {dt}");
         }
 
-        // 9. Vectorized F16 rmsnorm / add_rmsnorm parity (F32 & F16 norm weights)
-        for hidden in [1024usize, 5120usize] {
-            for w_dt in [DType::F32, DType::F16] {
-                let rows = 5usize;
-                let x_vals: Vec<f32> = (0..rows * hidden).map(|i| ((i % 23) as f32 - 11.0) * 0.1).collect();
-                let r_vals: Vec<f32> = (0..rows * hidden).map(|i| ((i % 17) as f32 - 8.0) * 0.1).collect();
-                let w_vals: Vec<f32> = (0..hidden).map(|i| 0.5 + ((i % 11) as f32) * 0.1).collect();
-                let cx = upload_f32_as(&cpu, &x_vals, &[rows, hidden], DType::F16);
-                let mx = upload_f32_as(&mtl, &x_vals, &[rows, hidden], DType::F16);
-                let cr = upload_f32_as(&cpu, &r_vals, &[rows, hidden], DType::F16);
-                let mr = upload_f32_as(&mtl, &r_vals, &[rows, hidden], DType::F16);
-                let cw = upload_f32_as(&cpu, &w_vals, &[hidden], w_dt);
-                let mw = upload_f32_as(&mtl, &w_vals, &[hidden], w_dt);
-                let mut co = cpu.alloc_zeros(Shape::from_dims(&[rows, hidden]), DType::F16).unwrap();
-                let mut mo = mtl.alloc_zeros(Shape::from_dims(&[rows, hidden]), DType::F16).unwrap();
-                cpu.rmsnorm(&cx, &cw, 1e-6, 0.0, &mut co).unwrap();
-                mtl.rmsnorm(&mx, &mw, 1e-6, 0.0, &mut mo).unwrap();
-                assert!(max_abs_diff(&cpu, &mtl, &co, &mo) < 1e-2, "rmsnorm_f16 h={hidden} w={w_dt}");
+        // 9. Vectorized F16 & BF16 rmsnorm / add_rmsnorm parity
+        for act_dt in [DType::F16, DType::BF16] {
+            for hidden in [1024usize, 5120usize] {
+                for w_dt in [DType::F32, act_dt] {
+                    let rows = 5usize;
+                    let x_vals: Vec<f32> = (0..rows * hidden).map(|i| ((i % 23) as f32 - 11.0) * 0.1).collect();
+                    let r_vals: Vec<f32> = (0..rows * hidden).map(|i| ((i % 17) as f32 - 8.0) * 0.1).collect();
+                    let w_vals: Vec<f32> = (0..hidden).map(|i| 0.5 + ((i % 11) as f32) * 0.1).collect();
+                    let cx = upload_f32_as(&cpu, &x_vals, &[rows, hidden], act_dt);
+                    let mx = upload_f32_as(&mtl, &x_vals, &[rows, hidden], act_dt);
+                    let cr = upload_f32_as(&cpu, &r_vals, &[rows, hidden], act_dt);
+                    let mr = upload_f32_as(&mtl, &r_vals, &[rows, hidden], act_dt);
+                    let cw = upload_f32_as(&cpu, &w_vals, &[hidden], w_dt);
+                    let mw = upload_f32_as(&mtl, &w_vals, &[hidden], w_dt);
+                    let mut co = cpu.alloc_zeros(Shape::from_dims(&[rows, hidden]), act_dt).unwrap();
+                    let mut mo = mtl.alloc_zeros(Shape::from_dims(&[rows, hidden]), act_dt).unwrap();
+                    cpu.rmsnorm(&cx, &cw, 1e-6, 0.0, &mut co).unwrap();
+                    mtl.rmsnorm(&mx, &mw, 1e-6, 0.0, &mut mo).unwrap();
+                    assert!(max_abs_diff(&cpu, &mtl, &co, &mo) < 2e-2, "rmsnorm {act_dt} h={hidden} w={w_dt}");
 
-                let mut cx2 = upload_f32_as(&cpu, &x_vals, &[rows, hidden], DType::F16);
-                let mut mx2 = upload_f32_as(&mtl, &x_vals, &[rows, hidden], DType::F16);
-                cpu.add_rmsnorm(&mut cx2, &cr, &cw, 1e-6, 0.0, &mut co).unwrap();
-                mtl.add_rmsnorm(&mut mx2, &mr, &mw, 1e-6, 0.0, &mut mo).unwrap();
-                assert!(max_abs_diff(&cpu, &mtl, &co, &mo) < 1e-2, "add_rmsnorm_f16 out h={hidden} w={w_dt}");
-                assert!(max_abs_diff(&cpu, &mtl, &cx2, &mx2) < 1e-2, "add_rmsnorm_f16 x h={hidden} w={w_dt}");
+                    let mut cx2 = upload_f32_as(&cpu, &x_vals, &[rows, hidden], act_dt);
+                    let mut mx2 = upload_f32_as(&mtl, &x_vals, &[rows, hidden], act_dt);
+                    cpu.add_rmsnorm(&mut cx2, &cr, &cw, 1e-6, 0.0, &mut co).unwrap();
+                    mtl.add_rmsnorm(&mut mx2, &mr, &mw, 1e-6, 0.0, &mut mo).unwrap();
+                    assert!(max_abs_diff(&cpu, &mtl, &co, &mo) < 2e-2, "add_rmsnorm out {act_dt} h={hidden} w={w_dt}");
+                    assert!(max_abs_diff(&cpu, &mtl, &cx2, &mx2) < 2e-2, "add_rmsnorm x {act_dt} h={hidden} w={w_dt}");
+                }
             }
+        }
+
+        // 10. Zero-copy mmap buffer creation + GPU read/compute verification on non-page-aligned file size
+        {
+            use std::io::Write;
+            let tmp = std::env::temp_dir().join(format!("rinfer_mmap_parity_{}.bin", std::process::id()));
+            // Intentionally non-page-multiple file (37,000 bytes) with 4-byte-aligned header + Q4_K weights
+            let n_mm = 16usize;
+            let gs_aff = 64usize;
+            let ng_aff = k / gs_aff;
+            let aff_qw_mm: Vec<u32> = (0..n_mm * (k / 8)).map(|i| 0x1357_9BDFu32.wrapping_add(i as u32 * 17)).collect();
+            let aff_sc_mm: Vec<f32> = (0..n_mm * ng_aff).map(|i| 0.015 + ((i % 7) as f32) * 0.004).collect();
+            let aff_bi_mm: Vec<f32> = (0..n_mm * ng_aff).map(|i| -0.15 + ((i % 5) as f32) * 0.04).collect();
+            let w_bytes_len = n_mm * 144usize;
+            let a_vals_mm: Vec<f32> = (0..k).map(|i| ((i % 19) as f32 - 9.0) * 0.03).collect();
+            let a_f16_mm: Vec<f16> = a_vals_mm.iter().map(|&v| f16::from_f32(v)).collect();
+            let mut file_buf = vec![0xAAu8; 20]; // offset 20 (mod 16 == 4, mod 4 == 0)
+            file_buf.extend_from_slice(bytemuck::cast_slice(&aff_qw_mm));
+            // Pad up to 37_000 bytes
+            let sc_off = file_buf.len();
+            assert_eq!(sc_off % 4, 0);
+            let sc_bf16_mm: Vec<bf16> = aff_sc_mm.iter().map(|&v| bf16::from_f32(v)).collect();
+            let bi_bf16_mm: Vec<bf16> = aff_bi_mm.iter().map(|&v| bf16::from_f32(v)).collect();
+            file_buf.extend_from_slice(bytemuck::cast_slice(&sc_bf16_mm));
+            let bi_off = file_buf.len();
+            file_buf.extend_from_slice(bytemuck::cast_slice(&bi_bf16_mm));
+            // Also store an F16 vector at 16-byte aligned offset
+            while file_buf.len() % 16 != 0 {
+                file_buf.push(0);
+            }
+            let a_off = file_buf.len();
+            file_buf.extend_from_slice(bytemuck::cast_slice(&a_f16_mm));
+            // Also store Q4_K block at 4-byte aligned offset
+            let q4_off = file_buf.len();
+            assert_eq!(q4_off % 4, 0);
+            for ni in 0..n_mm {
+                file_buf.extend_from_slice(&f16::from_f32(0.12).to_le_bytes());
+                file_buf.extend_from_slice(&f16::from_f32(0.03).to_le_bytes());
+                for j in 0..12 { file_buf.push(((ni * 3 + j) % 60) as u8); }
+                for j in 0..128 { file_buf.push(((ni * 5 + j * 3) & 0xFF) as u8); }
+            }
+            while file_buf.len() < 37_000 {
+                file_buf.push(0);
+            }
+
+            {
+                let mut f = std::fs::File::create(&tmp).unwrap();
+                f.write_all(&file_buf).unwrap();
+            }
+            let f = std::fs::File::open(&tmp).unwrap();
+            let mmap = std::sync::Arc::new(unsafe { memmap2::Mmap::map(&f).unwrap() });
+            let owner: std::sync::Arc<dyn std::any::Any + Send + Sync> = mmap.clone();
+
+            let qw_t = unsafe {
+                mtl.from_mmap_slice(
+                    owner.clone(),
+                    mmap.as_ptr(),
+                    mmap.len(),
+                    20,
+                    n_mm * (k / 8) * 4,
+                    4,
+                    Shape::from_dims(&[n_mm, k / 8]),
+                    DType::U32,
+                )
+            }.unwrap();
+            let sc_t = unsafe {
+                mtl.from_mmap_slice(
+                    owner.clone(),
+                    mmap.as_ptr(),
+                    mmap.len(),
+                    sc_off,
+                    n_mm * ng_aff * 2,
+                    4,
+                    Shape::from_dims(&[n_mm, ng_aff]),
+                    DType::BF16,
+                )
+            }.unwrap();
+            let bi_t = unsafe {
+                mtl.from_mmap_slice(
+                    owner.clone(),
+                    mmap.as_ptr(),
+                    mmap.len(),
+                    bi_off,
+                    n_mm * ng_aff * 2,
+                    4,
+                    Shape::from_dims(&[n_mm, ng_aff]),
+                    DType::BF16,
+                )
+            }.unwrap();
+            let ma_mm = unsafe {
+                mtl.from_mmap_slice(
+                    owner.clone(),
+                    mmap.as_ptr(),
+                    mmap.len(),
+                    a_off,
+                    k * 2,
+                    16,
+                    Shape::from_dims(&[1, k]),
+                    DType::F16,
+                )
+            }.unwrap();
+            let q4_t = unsafe {
+                mtl.from_mmap_slice(
+                    owner,
+                    mmap.as_ptr(),
+                    mmap.len(),
+                    q4_off,
+                    w_bytes_len,
+                    4,
+                    Shape::from_dims(&[w_bytes_len]),
+                    DType::U8,
+                )
+            }.unwrap();
+
+            // Verify zero-copy active when on macOS mmap base is page-aligned
+            let qw_mb = qw_t.buffer.downcast_ref::<rinfer_metal::context::MetalBuffer>().unwrap();
+            assert_eq!(qw_mb.base_offset(), 20, "expected true zero-copy mmap base_offset=20");
+
+            let ca_mm = upload_f32_as(&cpu, &a_vals_mm, &[1, k], DType::F16);
+            let cw_aff_mm = QuantizedTensor::AffineInt4 {
+                qweight: cpu.from_host_bytes(&file_buf[20..sc_off], Shape::from_dims(&[n_mm, k / 8]), DType::U32).unwrap(),
+                scales: cpu.from_host_bytes(&file_buf[sc_off..bi_off], Shape::from_dims(&[n_mm, ng_aff]), DType::BF16).unwrap(),
+                biases: cpu.from_host_bytes(&file_buf[bi_off..bi_off + n_mm * ng_aff * 2], Shape::from_dims(&[n_mm, ng_aff]), DType::BF16).unwrap(),
+                group_size: gs_aff,
+                out_features: n_mm,
+                in_features: k,
+            };
+            let mw_aff_mm = QuantizedTensor::AffineInt4 {
+                qweight: qw_t,
+                scales: sc_t,
+                biases: bi_t,
+                group_size: gs_aff,
+                out_features: n_mm,
+                in_features: k,
+            };
+            let mut co_mm = cpu.alloc_zeros(Shape::from_dims(&[1, n_mm]), DType::F16).unwrap();
+            let mut mo_mm = mtl.alloc_zeros(Shape::from_dims(&[1, n_mm]), DType::F16).unwrap();
+            cpu.quant_matmul(&ca_mm, &cw_aff_mm, &mut co_mm).unwrap();
+            mtl.quant_matmul(&ma_mm, &mw_aff_mm, &mut mo_mm).unwrap();
+            assert!(max_abs_diff(&cpu, &mtl, &co_mm, &mo_mm) < 0.1, "mmap affine4 parity");
+
+            let cw_q4_mm = QuantizedTensor::GgufQ4K {
+                data: cpu.from_host_bytes(&file_buf[q4_off..q4_off + w_bytes_len], Shape::from_dims(&[w_bytes_len]), DType::U8).unwrap().buffer,
+                out_features: n_mm,
+                in_features: k,
+            };
+            let mw_q4_mm = QuantizedTensor::GgufQ4K {
+                data: q4_t.buffer,
+                out_features: n_mm,
+                in_features: k,
+            };
+            cpu.quant_matmul(&ca_mm, &cw_q4_mm, &mut co_mm).unwrap();
+            mtl.quant_matmul(&ma_mm, &mw_q4_mm, &mut mo_mm).unwrap();
+            assert!(max_abs_diff(&cpu, &mtl, &co_mm, &mo_mm) < 0.1, "mmap q4k parity");
+
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 }

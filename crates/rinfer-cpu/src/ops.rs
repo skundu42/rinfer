@@ -871,10 +871,10 @@ pub fn split_qkv(
     if qkv.shape.dim(1)? != total
         || q.shape.as_slice() != [t, q_dim]
         || k.shape.as_slice() != [t, k_dim]
-        || v.shape.as_slice() != [t, v_dim]
+        || (v_dim > 0 && v.shape.as_slice() != [t, v_dim])
         || q.dtype != qkv.dtype
         || k.dtype != qkv.dtype
-        || v.dtype != qkv.dtype
+        || (v_dim > 0 && v.dtype != qkv.dtype)
     {
         return Err(RinferError::ShapeMismatch("split_qkv shape/dtype mismatch".into()));
     }
@@ -886,17 +886,23 @@ pub fn split_qkv(
     let src = cpu_bytes(qkv)?;
     let qb = cpu_bytes_mut(q)?.as_mut_ptr();
     let kb = cpu_bytes_mut(k)?.as_mut_ptr();
-    let vb = cpu_bytes_mut(v)?.as_mut_ptr();
+    let vb = if v_bytes > 0 {
+        cpu_bytes_mut(v)?.as_mut_ptr()
+    } else {
+        std::ptr::null_mut()
+    };
     for ti in 0..t {
         let s = &src[ti * row_bytes..(ti + 1) * row_bytes];
         unsafe {
             std::ptr::copy_nonoverlapping(s.as_ptr(), qb.add(ti * q_bytes), q_bytes);
             std::ptr::copy_nonoverlapping(s[q_bytes..].as_ptr(), kb.add(ti * k_bytes), k_bytes);
-            std::ptr::copy_nonoverlapping(
-                s[q_bytes + k_bytes..].as_ptr(),
-                vb.add(ti * v_bytes),
-                v_bytes,
-            );
+            if v_bytes > 0 {
+                std::ptr::copy_nonoverlapping(
+                    s[q_bytes + k_bytes..].as_ptr(),
+                    vb.add(ti * v_bytes),
+                    v_bytes,
+                );
+            }
         }
     }
     Ok(())

@@ -230,6 +230,150 @@ kernel void add_rmsnorm_f16_kernel(
     }
 }
 
+kernel void rmsnorm_bf16_kernel(
+    device const bfloat4* X4 [[buffer(0)]],
+    device const uchar* W [[buffer(1)]],
+    device bfloat4* Out4 [[buffer(2)]],
+    constant NormParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (tgid >= p.rows) return;
+    threadgroup float shared[32];
+    uint hidden4 = p.hidden >> 2;
+    uint base4 = tgid * hidden4;
+    float ss = 0.0f;
+
+    if (hidden4 <= 1024u) {
+        float4 cached[4];
+        for (uint u = 0u; u < 4u; u++) {
+            uint i4 = tid + u * 256u;
+            if (i4 < hidden4) {
+                float4 v = float4(X4[base4 + i4]);
+                cached[u] = v;
+                ss += dot(v, v);
+            } else {
+                cached[u] = float4(0.0f);
+            }
+        }
+        ss = simd_sum(ss);
+        if ((tid & 31u) == 0u) shared[tid >> 5] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 32u) {
+            float v = simd_sum((tid < 8u) ? shared[tid] : 0.0f);
+            if (tid == 0u) shared[0] = rsqrt(v / float(p.hidden) + p.eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv_rms = shared[0];
+        bool w_f32 = (p.w_dtype == DTYPE_F32);
+        device const float4* wf4 = reinterpret_cast<device const float4*>(W);
+        device const bfloat4* wb4 = reinterpret_cast<device const bfloat4*>(W);
+        for (uint u = 0u; u < 4u; u++) {
+            uint i4 = tid + u * 256u;
+            if (i4 < hidden4) {
+                float4 w = (w_f32 ? wf4[i4] : float4(wb4[i4])) + p.offset;
+                Out4[base4 + i4] = bfloat4(cached[u] * inv_rms * w);
+            }
+        }
+    } else {
+        for (uint i4 = tid; i4 < hidden4; i4 += 256u) {
+            float4 v = float4(X4[base4 + i4]);
+            ss += dot(v, v);
+        }
+        ss = simd_sum(ss);
+        if ((tid & 31u) == 0u) shared[tid >> 5] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 32u) {
+            float v = simd_sum((tid < 8u) ? shared[tid] : 0.0f);
+            if (tid == 0u) shared[0] = rsqrt(v / float(p.hidden) + p.eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv_rms = shared[0];
+        bool w_f32 = (p.w_dtype == DTYPE_F32);
+        device const float4* wf4 = reinterpret_cast<device const float4*>(W);
+        device const bfloat4* wb4 = reinterpret_cast<device const bfloat4*>(W);
+        for (uint i4 = tid; i4 < hidden4; i4 += 256u) {
+            float4 v = float4(X4[base4 + i4]);
+            float4 w = (w_f32 ? wf4[i4] : float4(wb4[i4])) + p.offset;
+            Out4[base4 + i4] = bfloat4(v * inv_rms * w);
+        }
+    }
+}
+
+kernel void add_rmsnorm_bf16_kernel(
+    device bfloat4* X4 [[buffer(0)]],
+    device const bfloat4* R4 [[buffer(1)]],
+    device const uchar* W [[buffer(2)]],
+    device bfloat4* NormOut4 [[buffer(3)]],
+    constant NormParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (tgid >= p.rows) return;
+    threadgroup float shared[32];
+    uint hidden4 = p.hidden >> 2;
+    uint base4 = tgid * hidden4;
+    float ss = 0.0f;
+
+    if (hidden4 <= 1024u) {
+        float4 cached[4];
+        for (uint u = 0u; u < 4u; u++) {
+            uint i4 = tid + u * 256u;
+            if (i4 < hidden4) {
+                float4 v = float4(X4[base4 + i4]) + float4(R4[base4 + i4]);
+                bfloat4 bv = bfloat4(v);
+                X4[base4 + i4] = bv;
+                cached[u] = float4(bv);
+                ss += dot(v, v);
+            } else {
+                cached[u] = float4(0.0f);
+            }
+        }
+        ss = simd_sum(ss);
+        if ((tid & 31u) == 0u) shared[tid >> 5] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 32u) {
+            float v = simd_sum((tid < 8u) ? shared[tid] : 0.0f);
+            if (tid == 0u) shared[0] = rsqrt(v / float(p.hidden) + p.eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv_rms = shared[0];
+        bool w_f32 = (p.w_dtype == DTYPE_F32);
+        device const float4* wf4 = reinterpret_cast<device const float4*>(W);
+        device const bfloat4* wb4 = reinterpret_cast<device const bfloat4*>(W);
+        for (uint u = 0u; u < 4u; u++) {
+            uint i4 = tid + u * 256u;
+            if (i4 < hidden4) {
+                float4 w = (w_f32 ? wf4[i4] : float4(wb4[i4])) + p.offset;
+                NormOut4[base4 + i4] = bfloat4(cached[u] * inv_rms * w);
+            }
+        }
+    } else {
+        for (uint i4 = tid; i4 < hidden4; i4 += 256u) {
+            float4 v = float4(X4[base4 + i4]) + float4(R4[base4 + i4]);
+            X4[base4 + i4] = bfloat4(v);
+            ss += dot(v, v);
+        }
+        ss = simd_sum(ss);
+        if ((tid & 31u) == 0u) shared[tid >> 5] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 32u) {
+            float v = simd_sum((tid < 8u) ? shared[tid] : 0.0f);
+            if (tid == 0u) shared[0] = rsqrt(v / float(p.hidden) + p.eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv_rms = shared[0];
+        bool w_f32 = (p.w_dtype == DTYPE_F32);
+        device const float4* wf4 = reinterpret_cast<device const float4*>(W);
+        device const bfloat4* wb4 = reinterpret_cast<device const bfloat4*>(W);
+        for (uint i4 = tid; i4 < hidden4; i4 += 256u) {
+            float4 v = float4(X4[base4 + i4]);
+            float4 w = (w_f32 ? wf4[i4] : float4(wb4[i4])) + p.offset;
+            NormOut4[base4 + i4] = bfloat4(v * inv_rms * w);
+        }
+    }
+}
+
 kernel void layer_norm_kernel(
     device const uchar* X [[buffer(0)]],
     device const uchar* W [[buffer(1)]],

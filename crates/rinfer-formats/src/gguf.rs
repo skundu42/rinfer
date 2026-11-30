@@ -3,6 +3,7 @@ use rinfer_core::{ComputeBackend, DType, QuantScheme, QuantizedTensor, Result, R
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 
 const GGUF_MAGIC: u32 = 0x4655_4747; // "GGUF" little-endian
 
@@ -220,7 +221,7 @@ impl<'a> Cursor<'a> {
 
 /// Zero-copy memory-mapped GGUF v2/v3 file reader.
 pub struct GgufArchive {
-    mmap: Mmap,
+    mmap: Arc<Mmap>,
     pub version: u32,
     pub metadata: HashMap<String, GgufValue>,
     pub tensors: HashMap<String, GgufTensorInfo>,
@@ -310,7 +311,7 @@ impl GgufArchive {
         }
 
         Ok(Self {
-            mmap,
+            mmap: Arc::new(mmap),
             version,
             metadata,
             tensors,
@@ -343,7 +344,6 @@ impl GgufArchive {
             .resolve_name(name)
             .ok_or_else(|| RinferError::FormatError(format!("missing GGUF tensor '{name}'")))?;
         let info = &self.tensors[real];
-        let raw = &self.mmap[info.byte_offset..info.byte_offset + info.byte_len];
 
         let (start_row, end_row, full_rows) = if let Some((s, e)) = row_range {
             (s, e, info.shape[0])
@@ -353,11 +353,11 @@ impl GgufArchive {
             (0, 1, 1)
         };
 
-        let slice_bytes = if row_range.is_some() && !info.shape.is_empty() {
+        let (slice_off, slice_len) = if row_range.is_some() && !info.shape.is_empty() {
             let row_bytes = info.byte_len / full_rows;
-            &raw[start_row * row_bytes..end_row * row_bytes]
+            (info.byte_offset + start_row * row_bytes, (end_row - start_row) * row_bytes)
         } else {
-            raw
+            (info.byte_offset, info.byte_len)
         };
 
         let mut out_shape = info.shape.clone();
@@ -365,19 +365,35 @@ impl GgufArchive {
             out_shape[0] = end_row - start_row;
         }
 
+        let load_slice = |min_align: usize, shape: Shape, dtype: DType| -> Result<Tensor> {
+            let owner: Arc<dyn std::any::Any + Send + Sync> = self.mmap.clone();
+            unsafe {
+                backend.from_mmap_slice(
+                    owner,
+                    self.mmap.as_ptr(),
+                    self.mmap.len(),
+                    slice_off,
+                    slice_len,
+                    min_align,
+                    shape,
+                    dtype,
+                )
+            }
+        };
+
         match info.ggml_type {
-            GgmlType::F32 => Ok(EitherWeight::Dense(backend.from_host_bytes(
-                slice_bytes,
+            GgmlType::F32 => Ok(EitherWeight::Dense(load_slice(
+                16,
                 Shape::new(&out_shape)?,
                 DType::F32,
             )?)),
-            GgmlType::F16 => Ok(EitherWeight::Dense(backend.from_host_bytes(
-                slice_bytes,
+            GgmlType::F16 => Ok(EitherWeight::Dense(load_slice(
+                16,
                 Shape::new(&out_shape)?,
                 DType::F16,
             )?)),
-            GgmlType::BF16 => Ok(EitherWeight::Dense(backend.from_host_bytes(
-                slice_bytes,
+            GgmlType::BF16 => Ok(EitherWeight::Dense(load_slice(
+                16,
                 Shape::new(&out_shape)?,
                 DType::BF16,
             )?)),
@@ -390,11 +406,7 @@ impl GgufArchive {
                 }
                 let out_f = out_shape[0];
                 let in_f = out_shape[1];
-                let buf_t = backend.from_host_bytes(
-                    slice_bytes,
-                    Shape::new(&[slice_bytes.len()])?,
-                    DType::U8,
-                )?;
+                let buf_t = load_slice(4, Shape::new(&[slice_len])?, DType::U8)?;
                 let qt = match info.ggml_type {
                     GgmlType::Q4_0 => QuantizedTensor::GgufQ4_0 {
                         data: buf_t.buffer,

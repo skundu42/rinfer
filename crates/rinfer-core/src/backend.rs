@@ -83,6 +83,27 @@ pub trait ComputeBackend: Send + Sync {
     fn alloc(&self, shape: Shape, dtype: DType) -> Result<Tensor>;
     fn alloc_zeros(&self, shape: Shape, dtype: DType) -> Result<Tensor>;
     fn from_host_bytes(&self, bytes: &[u8], shape: Shape, dtype: DType) -> Result<Tensor>;
+    /// Zero-copy creation from an owned memory-mapped region when alignment permits.
+    ///
+    /// # Safety
+    /// `base_ptr` must remain valid for `total_len` bytes while `owner` is alive,
+    /// and `byte_offset + slice_len <= total_len`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn from_mmap_slice(
+        &self,
+        _owner: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+        base_ptr: *const u8,
+        total_len: usize,
+        byte_offset: usize,
+        slice_len: usize,
+        min_align: usize,
+        shape: Shape,
+        dtype: DType,
+    ) -> Result<Tensor> {
+        let _ = (total_len, min_align);
+        let slice = std::slice::from_raw_parts(base_ptr.add(byte_offset), slice_len);
+        self.from_host_bytes(slice, shape, dtype)
+    }
     fn copy_to_host(&self, tensor: &Tensor) -> Result<Vec<u8>>;
     fn copy_tensor(&self, src: &Tensor, dst: &mut Tensor) -> Result<()>;
 

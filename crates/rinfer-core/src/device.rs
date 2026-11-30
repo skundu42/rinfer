@@ -335,6 +335,15 @@ pub enum QuantizedTensor {
         out_features: usize,
         in_features: usize,
     },
+    /// MLX affine INT4: `qweight [N, K/8]` U32 (LSB-first 4-bit weights) + `scales [N, K/group_size]` + `biases [N, K/group_size]`.
+    AffineInt4 {
+        qweight: Tensor,
+        scales: Tensor,
+        biases: Tensor,
+        group_size: usize,
+        out_features: usize,
+        in_features: usize,
+    },
 }
 
 impl QuantizedTensor {
@@ -348,6 +357,7 @@ impl QuantizedTensor {
             QuantizedTensor::GptqInt4 { .. } => QuantScheme::GptqInt4,
             QuantizedTensor::Fp8E4M3 { .. } => QuantScheme::Fp8E4M3,
             QuantizedTensor::MxFp4 { .. } => QuantScheme::MxFp4,
+            QuantizedTensor::AffineInt4 { .. } => QuantScheme::AffineInt4,
         }
     }
 
@@ -360,7 +370,8 @@ impl QuantizedTensor {
             | QuantizedTensor::AwqInt4 { out_features, in_features, .. }
             | QuantizedTensor::GptqInt4 { out_features, in_features, .. }
             | QuantizedTensor::Fp8E4M3 { out_features, in_features, .. }
-            | QuantizedTensor::MxFp4 { out_features, in_features, .. } => (*out_features, *in_features),
+            | QuantizedTensor::MxFp4 { out_features, in_features, .. }
+            | QuantizedTensor::AffineInt4 { out_features, in_features, .. } => (*out_features, *in_features),
         }
     }
 
@@ -371,7 +382,8 @@ impl QuantizedTensor {
             | QuantizedTensor::GgufQ6K { data, .. }
             | QuantizedTensor::GgufQ8_0 { data, .. } => data.device(),
             QuantizedTensor::AwqInt4 { qweight, .. }
-            | QuantizedTensor::GptqInt4 { qweight, .. } => qweight.device(),
+            | QuantizedTensor::GptqInt4 { qweight, .. }
+            | QuantizedTensor::AffineInt4 { qweight, .. } => qweight.device(),
             QuantizedTensor::Fp8E4M3 { weight, .. } => weight.device(),
             QuantizedTensor::MxFp4 { blocks, .. } => blocks.device(),
         }
@@ -397,6 +409,9 @@ impl QuantizedTensor {
             }
             QuantizedTensor::MxFp4 { blocks, scales, .. } => {
                 blocks.size_bytes() + scales.size_bytes()
+            }
+            QuantizedTensor::AffineInt4 { qweight, scales, biases, .. } => {
+                qweight.size_bytes() + scales.size_bytes() + biases.size_bytes()
             }
         }
     }

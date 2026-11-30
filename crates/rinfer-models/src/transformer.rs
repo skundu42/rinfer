@@ -128,6 +128,7 @@ impl StepScratchpad {
 
 enum QkvProj {
     Fused(Linear),
+    FusedQkSeparateV { qk: Linear, v: Linear },
     Unfused { q: Linear, k: Linear, v: Linear },
     KEqV { q: Linear, k: Linear },
     QOnlySharedKv(Linear),
@@ -472,7 +473,14 @@ impl DecoderTransformer {
                                 let vp = v.pop().unwrap();
                                 let kp = v.pop().unwrap();
                                 let qp = v.pop().unwrap();
-                                QkvProj::Unfused { q: qp, k: kp, v: vp }
+                                match try_fuse_linears(vec![qp, kp], backend.as_ref())? {
+                                    Ok(qk) => QkvProj::FusedQkSeparateV { qk, v: vp },
+                                    Err(mut v2) => {
+                                        let kp2 = v2.pop().unwrap();
+                                        let qp2 = v2.pop().unwrap();
+                                        QkvProj::Unfused { q: qp2, k: kp2, v: vp }
+                                    }
+                                }
                             }
                         }
                     };
@@ -1205,6 +1213,39 @@ impl StandardGqaLayer {
                     b.split_qkv(&qkv_buf, q_dim, kv_dim, kv_dim, &mut q_buf, &mut k_buf, &mut v_buf)?;
                 }
             }
+            QkvProj::FusedQkSeparateV { qk, v } => {
+                let total_qk = q_dim + kv_dim;
+                let mut qk_buf = qkv_scratch
+                    .view_reshape(&[t * qkv_scratch.shape.dim(1)?])?
+                    .slice_outer(0, t * total_qk)?
+                    .view_reshape(&[t, total_qk])?;
+                qk.forward(b, tp_comm, norm_buf, &mut qk_buf)?;
+                v_buf = v_scratch
+                    .view_reshape(&[t * v_scratch.shape.dim(1)?])?
+                    .slice_outer(0, t * kv_dim)?
+                    .view_reshape(&[t, kv_dim])?;
+                v.forward(b, tp_comm, norm_buf, &mut v_buf)?;
+                let elem_b = dt.size_bytes();
+                let zero_copy_views = t == 1
+                    && !has_lora
+                    && ((q_dim * elem_b) & 15) == 0
+                    && ((kv_dim * elem_b) & 15) == 0;
+                if zero_copy_views {
+                    let qk_1d = qk_buf.view_reshape(&[total_qk])?;
+                    q_buf = qk_1d.slice_outer(0, q_dim)?.view_reshape(&[1, q_dim])?;
+                    k_buf = qk_1d.slice_outer(q_dim, total_qk)?.view_reshape(&[1, kv_dim])?;
+                } else {
+                    q_buf = q_scratch
+                        .view_reshape(&[t * q_scratch.shape.dim(1)?])?
+                        .slice_outer(0, t * q_dim)?
+                        .view_reshape(&[t, q_dim])?;
+                    k_buf = k_scratch
+                        .view_reshape(&[t * k_scratch.shape.dim(1)?])?
+                        .slice_outer(0, t * kv_dim)?
+                        .view_reshape(&[t, kv_dim])?;
+                    b.split_qkv(&qk_buf, q_dim, kv_dim, 0, &mut q_buf, &mut k_buf, &mut v_buf)?;
+                }
+            }
             QkvProj::Unfused { q, k, v } => {
                 q_buf = q_scratch.view_reshape(&[t * q_scratch.shape.dim(1)?])?.slice_outer(0, t * q_dim)?.view_reshape(&[t, q_dim])?;
                 k_buf = k_scratch.view_reshape(&[t * k_scratch.shape.dim(1)?])?.slice_outer(0, t * kv_dim)?.view_reshape(&[t, kv_dim])?;
@@ -1254,7 +1295,10 @@ impl StandardGqaLayer {
                         &mut k_buf,
                         false,
                     )?;
-                    if matches!(self.qkv, QkvProj::Fused(_) | QkvProj::Unfused { .. }) {
+                    if matches!(
+                        self.qkv,
+                        QkvProj::Fused(_) | QkvProj::FusedQkSeparateV { .. } | QkvProj::Unfused { .. }
+                    ) {
                         apply_lora_sgmv(
                             b,
                             tp_comm,

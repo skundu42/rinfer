@@ -2257,3 +2257,295 @@ extern "C" __global__ void quant_embedding_gather_q6_k(
         store_elem(Out, dst_base + 96u + i, out_dtype, d * (float)sc_h[is + 6u] * (float)q4);
     }
 }
+
+// ============================================================================
+// MLX Affine INT4: qweight [N, K/8] U32 + scales/biases [N, K/gs]
+// ============================================================================
+extern "C" __global__ void quant_matmul_affine4_m1(
+    const uint8_t* A,
+    const uint32_t* QWeight,
+    const uint8_t* Scales,
+    const uint8_t* Biases,
+    uint8_t* C,
+    uint32_t N,
+    uint32_t K,
+    uint32_t gs,
+    int a_dtype,
+    int sc_dtype,
+    int bi_dtype,
+    int out_dtype
+) {
+    uint32_t n0 = (blockIdx.x * 4u + threadIdx.y) * 2u;
+    if (n0 >= N) return;
+    uint32_t n1 = n0 + 1u;
+    bool has1 = (n1 < N);
+    uint32_t lane = threadIdx.x;
+    uint32_t k8 = K >> 3;
+    uint32_t ng = K / gs;
+    uint32_t wpg = gs >> 3;
+    const uint32_t* qw0 = QWeight + (size_t)n0 * k8;
+    const uint32_t* qw1 = QWeight + (size_t)(has1 ? n1 : n0) * k8;
+    size_t g_base0 = (size_t)n0 * ng;
+    size_t g_base1 = (size_t)(has1 ? n1 : n0) * ng;
+
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+    for (uint32_t w_idx = lane; w_idx < k8; w_idx += 32u) {
+        uint32_t k0 = w_idx * 8u;
+        float av[8];
+        float sa = 0.0f;
+        for (uint32_t j = 0u; j < 8u; j++) {
+            av[j] = load_elem(A, k0 + j, a_dtype);
+            sa += av[j];
+        }
+        uint32_t g = w_idx / wpg;
+
+        uint32_t wv0 = qw0[w_idx];
+        float s0 = load_elem(Scales, g_base0 + g, sc_dtype);
+        float b0 = load_elem(Biases, g_base0 + g, bi_dtype);
+        float dq0 = 0.0f;
+        for (uint32_t j = 0u; j < 8u; j++) {
+            dq0 += av[j] * (float)((wv0 >> (j * 4u)) & 0xFu);
+        }
+        sum0 += s0 * dq0 + b0 * sa;
+
+        if (has1) {
+            uint32_t wv1 = qw1[w_idx];
+            float s1 = load_elem(Scales, g_base1 + g, sc_dtype);
+            float b1 = load_elem(Biases, g_base1 + g, bi_dtype);
+            float dq1 = 0.0f;
+            for (uint32_t j = 0u; j < 8u; j++) {
+                dq1 += av[j] * (float)((wv1 >> (j * 4u)) & 0xFu);
+            }
+            sum1 += s1 * dq1 + b1 * sa;
+        }
+    }
+    sum0 = warp_sum(sum0);
+    sum1 = warp_sum(sum1);
+    if (lane == 0u) {
+        store_elem(C, n0, out_dtype, sum0);
+        if (has1) store_elem(C, n1, out_dtype, sum1);
+    }
+}
+
+extern "C" __global__ void quant_matmul_affine4_batched(
+    const uint8_t* A,
+    const uint32_t* QWeight,
+    const uint8_t* Scales,
+    const uint8_t* Biases,
+    uint8_t* C,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t gs,
+    int a_dtype,
+    int sc_dtype,
+    int bi_dtype,
+    int out_dtype
+) {
+    uint32_t n = blockIdx.x * 4u + threadIdx.y;
+    if (n >= N) return;
+    uint32_t lane = threadIdx.x;
+    uint32_t k8 = K >> 3;
+    uint32_t ng = K / gs;
+    uint32_t wpg = gs >> 3;
+    const uint32_t* qw_row = QWeight + (size_t)n * k8;
+    size_t g_base = (size_t)n * ng;
+    uint32_t m_lim = (M < 8u) ? M : 8u;
+    float acc[8];
+    for (uint32_t m = 0u; m < 8u; m++) acc[m] = 0.0f;
+
+    for (uint32_t w_idx = lane; w_idx < k8; w_idx += 32u) {
+        uint32_t qw = qw_row[w_idx];
+        uint32_t g = w_idx / wpg;
+        float sc = load_elem(Scales, g_base + g, sc_dtype);
+        float bi = load_elem(Biases, g_base + g, bi_dtype);
+        uint32_t k0 = w_idx * 8u;
+        float wv[8];
+        for (uint32_t j = 0u; j < 8u; j++) {
+            wv[j] = sc * (float)((qw >> (j * 4u)) & 0xFu) + bi;
+        }
+        for (uint32_t m = 0u; m < m_lim; m++) {
+            size_t ab = (size_t)m * K + k0;
+            float s = 0.0f;
+            for (uint32_t j = 0u; j < 8u; j++) {
+                s += load_elem(A, ab + j, a_dtype) * wv[j];
+            }
+            acc[m] += s;
+        }
+    }
+    for (uint32_t m = 0u; m < m_lim; m++) {
+        float s = warp_sum(acc[m]);
+        if (lane == 0u) store_elem(C, (size_t)m * N + n, out_dtype, s);
+    }
+}
+
+extern "C" __global__ void quant_gemm_affine4(
+    const uint8_t* A,
+    const uint32_t* QWeight,
+    const uint8_t* Scales,
+    const uint8_t* Biases,
+    uint8_t* C,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t gs,
+    int a_dtype,
+    int sc_dtype,
+    int bi_dtype,
+    int out_dtype
+) {
+    __shared__ float As[32][33];
+    __shared__ float Bs[32][33];
+    uint32_t tid = threadIdx.y * 32u + threadIdx.x;
+    uint32_t row0 = blockIdx.y * 32u;
+    uint32_t col0 = blockIdx.x * 32u;
+    uint32_t lr = tid >> 2;
+    uint32_t lc4 = tid & 3u;
+    uint32_t gn = col0 + lr;
+    uint32_t k8 = K >> 3;
+    uint32_t ng = K / gs;
+    bool valid_n = (gn < N);
+    const uint32_t* qw_row = valid_n ? (QWeight + (size_t)gn * k8) : QWeight;
+    size_t g_base = valid_n ? ((size_t)gn * ng) : 0u;
+
+    uint32_t tm = tid >> 3;
+    uint32_t tn = tid & 7u;
+    float acc[2][4];
+    for (uint32_t im = 0u; im < 2u; im++)
+        for (uint32_t in = 0u; in < 4u; in++)
+            acc[im][in] = 0.0f;
+
+    for (uint32_t k0 = 0u; k0 < K; k0 += 32u) {
+        for (uint32_t s = 0u; s < 8u; s++) {
+            uint32_t r = lr + s * 4u;
+            uint32_t c = lc4 * 8u;
+            uint32_t gr = row0 + r;
+            if (r < 32u) {
+                for (uint32_t i = 0u; i < 8u; i++) {
+                    As[r][c + i] = (gr < M && (k0 + c + i) < K)
+                        ? load_elem(A, (size_t)gr * K + k0 + c + i, a_dtype)
+                        : 0.0f;
+                }
+            }
+        }
+        uint32_t gk = k0 + lc4 * 8u;
+        if (valid_n && gk < K) {
+            uint32_t g = gk / gs;
+            float sc = load_elem(Scales, g_base + g, sc_dtype);
+            float bi = load_elem(Biases, g_base + g, bi_dtype);
+            uint32_t qw = qw_row[gk >> 3];
+            for (uint32_t j = 0u; j < 8u; j++) {
+                Bs[lr][lc4 * 8u + j] = sc * (float)((qw >> (j * 4u)) & 0xFu) + bi;
+            }
+        } else {
+            for (uint32_t j = 0u; j < 8u; j++) Bs[lr][lc4 * 8u + j] = 0.0f;
+        }
+        __syncthreads();
+        for (uint32_t ks = 0u; ks < 32u; ks++) {
+            float b0 = Bs[tn * 4u + 0u][ks];
+            float b1 = Bs[tn * 4u + 1u][ks];
+            float b2 = Bs[tn * 4u + 2u][ks];
+            float b3 = Bs[tn * 4u + 3u][ks];
+            for (uint32_t im = 0u; im < 2u; im++) {
+                float a_val = As[tm * 2u + im][ks];
+                acc[im][0] += a_val * b0;
+                acc[im][1] += a_val * b1;
+                acc[im][2] += a_val * b2;
+                acc[im][3] += a_val * b3;
+            }
+        }
+        __syncthreads();
+    }
+    for (uint32_t im = 0u; im < 2u; im++) {
+        uint32_t gr = row0 + tm * 2u + im;
+        if (gr < M) {
+            for (uint32_t in = 0u; in < 4u; in++) {
+                uint32_t gc = col0 + tn * 4u + in;
+                if (gc < N) store_elem(C, (size_t)gr * N + gc, out_dtype, acc[im][in]);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void quant_matmul_affine4(
+    const uint8_t* A,
+    const uint32_t* QWeight,
+    const uint8_t* Scales,
+    const uint8_t* Biases,
+    uint8_t* C,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t gs,
+    int a_dtype,
+    int sc_dtype,
+    int bi_dtype,
+    int out_dtype
+) {
+    uint32_t m = blockIdx.y;
+    uint32_t n = blockIdx.x * 4u + threadIdx.y;
+    if (m >= M || n >= N) return;
+    uint32_t lane = threadIdx.x;
+    uint32_t k8 = K >> 3;
+    uint32_t ng = K / gs;
+    uint32_t wpg = gs >> 3;
+    const uint32_t* qw_row = QWeight + (size_t)n * k8;
+    size_t g_base = (size_t)n * ng;
+    size_t a_base = (size_t)m * K;
+
+    float sum = 0.0f;
+    for (uint32_t w_idx = lane; w_idx < k8; w_idx += 32u) {
+        uint32_t qw = qw_row[w_idx];
+        uint32_t g = w_idx / wpg;
+        float sc = load_elem(Scales, g_base + g, sc_dtype);
+        float bi = load_elem(Biases, g_base + g, bi_dtype);
+        uint32_t k0 = w_idx * 8u;
+        float dq = 0.0f;
+        float sa = 0.0f;
+        for (uint32_t j = 0u; j < 8u; j++) {
+            float av = load_elem(A, a_base + k0 + j, a_dtype);
+            dq += av * (float)((qw >> (j * 4u)) & 0xFu);
+            sa += av;
+        }
+        sum += sc * dq + bi * sa;
+    }
+    sum = warp_sum(sum);
+    if (lane == 0u) store_elem(C, (size_t)m * N + n, out_dtype, sum);
+}
+
+extern "C" __global__ void quant_embedding_gather_affine4(
+    const uint32_t* QWeight,
+    const uint8_t* Scales,
+    const uint8_t* Biases,
+    const uint8_t* TokenIds,
+    uint8_t* Out,
+    uint32_t num_tokens,
+    uint32_t hidden,
+    uint32_t gs,
+    int ids_dtype,
+    int sc_dtype,
+    int bi_dtype,
+    int out_dtype
+) {
+    uint32_t ti = blockIdx.y;
+    uint32_t g = blockIdx.x;
+    uint32_t ng = hidden / gs;
+    if (ti >= num_tokens || g >= ng) return;
+    uint32_t tid = threadIdx.x;
+    uint32_t tok = cuda_load_tok_id(TokenIds, ti, ids_dtype);
+    uint32_t k8 = hidden >> 3;
+    uint32_t wpg = gs >> 3;
+    size_t g_idx = (size_t)tok * ng + g;
+    float sc = load_elem(Scales, g_idx, sc_dtype);
+    float bi = load_elem(Biases, g_idx, bi_dtype);
+    const uint32_t* qw_row = QWeight + (size_t)tok * k8 + (size_t)g * wpg;
+    size_t dst_base = (size_t)ti * hidden + (size_t)g * gs;
+    for (uint32_t wi = tid; wi < wpg; wi += 32u) {
+        uint32_t qw = qw_row[wi];
+        size_t k0 = dst_base + wi * 8u;
+        for (uint32_t j = 0u; j < 8u; j++) {
+            store_elem(Out, k0 + j, out_dtype, (float)((qw >> (j * 4u)) & 0xFu) * sc + bi);
+        }
+    }
+}

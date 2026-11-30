@@ -1427,3 +1427,287 @@ kernel void quant_gemm_fp8_64x64_f16(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+
+// ============================================================================
+// MLX Affine INT4 simdgroup_matrix 32x64x32, 64x64x32 & 32x32x32 GEMM
+// ============================================================================
+template<typename ElemT, typename Vec4T>
+inline void load_a_tile_64x32_gen(
+    device const uchar* A,
+    uint row0,
+    uint k0,
+    uint M,
+    uint K,
+    threadgroup ElemT* As,
+    uint tid_in_tg
+) {
+    uint k4_total = K >> 2;
+    uint k0_4 = k0 >> 2;
+    device const Vec4T* A4 = reinterpret_cast<device const Vec4T*>(A);
+    if ((K & 3u) == 0u && k0 + 32u <= K) {
+        for (uint s = 0u; s < 4u; s++) {
+            uint v_idx = tid_in_tg + s * 128u;
+            uint lr = v_idx >> 3;
+            uint lc4 = v_idx & 7u;
+            uint gr = row0 + lr;
+            Vec4T v = (gr < M) ? A4[gr * k4_total + k0_4 + lc4] : Vec4T(ElemT(0.0f));
+            *reinterpret_cast<threadgroup Vec4T*>(&As[lr * QSTRIDE64 + lc4 * 4u]) = v;
+        }
+    } else {
+        device const ElemT* Ah = reinterpret_cast<device const ElemT*>(A);
+        for (uint s = 0u; s < 4u; s++) {
+            uint v_idx = tid_in_tg + s * 128u;
+            uint lr = v_idx >> 3;
+            uint lc = (v_idx & 7u) << 2;
+            uint gr = row0 + lr;
+            uint gk = k0 + lc;
+            threadgroup ElemT* dst = &As[lr * QSTRIDE64 + lc];
+            for (uint i = 0u; i < 4u; i++) {
+                dst[i] = (gr < M && (gk + i) < K) ? Ah[gr * K + gk + i] : ElemT(0.0f);
+            }
+        }
+    }
+}
+
+template<typename ElemT, typename Vec4T>
+inline void load_a_tile_32x32_gen(
+    device const uchar* A,
+    uint row0,
+    uint k0,
+    uint M,
+    uint K,
+    threadgroup ElemT* As,
+    uint tid_in_tg
+) {
+    uint k4_total = K >> 2;
+    uint k0_4 = k0 >> 2;
+    device const Vec4T* A4 = reinterpret_cast<device const Vec4T*>(A);
+    for (uint s = 0u; s < 2u; s++) {
+        uint v_idx = tid_in_tg + s * 128u;
+        uint lr = v_idx >> 3;
+        uint lc4 = v_idx & 7u;
+        uint gr = row0 + lr;
+        Vec4T v = (gr < M && (k0_4 + lc4) < k4_total) ? A4[gr * k4_total + k0_4 + lc4] : Vec4T(ElemT(0.0f));
+        *reinterpret_cast<threadgroup Vec4T*>(&As[lr * QSTRIDE64 + lc4 * 4u]) = v;
+    }
+}
+
+template<typename ElemT, typename SgMat, uint TM>
+inline void sg_mma_step_n64_trans_b_gen(
+    threadgroup ElemT* As,
+    threadgroup ElemT* Bs,
+    thread simdgroup_float8x8 (&acc)[TM][4],
+    uint sg_m,
+    uint sg_n
+) {
+    for (uint ks = 0u; ks < 32u; ks += 8u) {
+        SgMat ma[TM];
+        SgMat mb[4];
+        for (uint im = 0u; im < TM; im++) {
+            uint ar = sg_m * (TM * 8u) + im * 8u;
+            simdgroup_load(ma[im], &As[ar * QSTRIDE64 + ks], QSTRIDE64, ulong2(0, 0), false);
+        }
+        for (uint in = 0u; in < 4u; in++) {
+            uint bn = sg_n * 32u + in * 8u;
+            simdgroup_load(mb[in], &Bs[bn * QSTRIDE64 + ks], QSTRIDE64, ulong2(0, 0), true);
+        }
+        for (uint im = 0u; im < TM; im++) {
+            for (uint in = 0u; in < 4u; in++) {
+                simdgroup_multiply_accumulate(acc[im][in], ma[im], mb[in], acc[im][in]);
+            }
+        }
+    }
+}
+
+template<typename ElemT, typename Vec4T, typename SgMat, uint BM_T, uint TM>
+inline void quant_gemm_affine4_n64_impl(
+    device const uchar* A,
+    device const uint* QWeight,
+    device const uchar* Scales,
+    device const uchar* Biases,
+    device uchar* C,
+    constant QuantParams& p,
+    threadgroup ElemT* As,
+    threadgroup ElemT* Bs,
+    threadgroup float* Cs,
+    uint2 tgid,
+    uint tid_in_tg,
+    uint sg_id
+) {
+    uint row0 = tgid.y * BM_T;
+    uint col0 = tgid.x * QBN64;
+    uint sg_m = sg_id >> 1;
+    uint sg_n = sg_id & 1u;
+    uint lr = tid_in_tg >> 1;   // 0..63
+    uint lc = tid_in_tg & 1u;   // 0..1 (16 weights/thread = 2 uint words)
+    uint gn = col0 + lr;
+    uint k8 = p.K >> 3;
+    uint ng = p.K / p.group_size;
+    bool valid_n = (gn < p.N);
+    device const uint* qw_row = valid_n ? (QWeight + gn * k8) : QWeight;
+    uint g_base = valid_n ? (gn * ng) : 0u;
+
+    simdgroup_float8x8 acc[TM][4];
+    for (uint im = 0u; im < TM; im++)
+        for (uint in = 0u; in < 4u; in++)
+            acc[im][in] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = 0u; k0 < p.K; k0 += 32u) {
+        if (BM_T == 64u) {
+            load_a_tile_64x32_gen<ElemT, Vec4T>(A, row0, k0, p.M, p.K, As, tid_in_tg);
+        } else {
+            load_a_tile_32x32_gen<ElemT, Vec4T>(A, row0, k0, p.M, p.K, As, tid_in_tg);
+        }
+        threadgroup ElemT* b_dst = &Bs[lr * QSTRIDE64 + lc * 16u];
+        if (valid_n) {
+            uint gk = k0 + lc * 16u;
+            uint g_idx = g_base + (gk / p.group_size);
+            float sc = load_elem(Scales, g_idx, p.scale_dtype);
+            float bi = load_elem(Biases, g_idx, p.block_cols);
+            uint w_off = (k0 >> 3) + lc * 2u;
+            uint qw0 = qw_row[w_off];
+            uint qw1 = qw_row[w_off + 1u];
+            for (uint j = 0u; j < 8u; j++) {
+                b_dst[j] = ElemT(sc * float((qw0 >> (j * 4u)) & 0xFu) + bi);
+                b_dst[8u + j] = ElemT(sc * float((qw1 >> (j * 4u)) & 0xFu) + bi);
+            }
+        } else {
+            for (uint i = 0u; i < 16u; i++) b_dst[i] = ElemT(0.0f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        sg_mma_step_n64_trans_b_gen<ElemT, SgMat, TM>(As, Bs, acc, sg_m, sg_n);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    store_c_tile_n64<TM>(acc, Cs, C, row0, col0, p.M, p.N, p.out_dtype, tid_in_tg, sg_id);
+}
+
+kernel void quant_gemm_affine4_32x64_bf16(
+    device const uchar* A [[buffer(0)]],
+    device const uint* QWeight [[buffer(1)]],
+    device const uchar* Scales [[buffer(2)]],
+    device const uchar* Biases [[buffer(3)]],
+    device uchar* C [[buffer(4)]],
+    constant QuantParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid_in_tg [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup bfloat As[QBM * QSTRIDE64];
+    threadgroup bfloat Bs[QBN64 * QSTRIDE64];
+    threadgroup float Cs[16u * QBN64];
+    quant_gemm_affine4_n64_impl<bfloat, bfloat4, simdgroup_bfloat8x8, 32u, 2u>(
+        A, QWeight, Scales, Biases, C, p, As, Bs, Cs, tgid, tid_in_tg, sg_id
+    );
+}
+
+kernel void quant_gemm_affine4_64x64_bf16(
+    device const uchar* A [[buffer(0)]],
+    device const uint* QWeight [[buffer(1)]],
+    device const uchar* Scales [[buffer(2)]],
+    device const uchar* Biases [[buffer(3)]],
+    device uchar* C [[buffer(4)]],
+    constant QuantParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid_in_tg [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup bfloat As[QBM64 * QSTRIDE64];
+    threadgroup bfloat Bs[QBN64 * QSTRIDE64];
+    threadgroup float Cs[16u * QBN64];
+    quant_gemm_affine4_n64_impl<bfloat, bfloat4, simdgroup_bfloat8x8, 64u, 4u>(
+        A, QWeight, Scales, Biases, C, p, As, Bs, Cs, tgid, tid_in_tg, sg_id
+    );
+}
+
+kernel void quant_gemm_affine4_32x64_f16(
+    device const uchar* A [[buffer(0)]],
+    device const uint* QWeight [[buffer(1)]],
+    device const uchar* Scales [[buffer(2)]],
+    device const uchar* Biases [[buffer(3)]],
+    device uchar* C [[buffer(4)]],
+    constant QuantParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid_in_tg [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup half As[QBM * QSTRIDE64];
+    threadgroup half Bs[QBN64 * QSTRIDE64];
+    threadgroup float Cs[16u * QBN64];
+    quant_gemm_affine4_n64_impl<half, half4, simdgroup_half8x8, 32u, 2u>(
+        A, QWeight, Scales, Biases, C, p, As, Bs, Cs, tgid, tid_in_tg, sg_id
+    );
+}
+
+kernel void quant_gemm_affine4_64x64_f16(
+    device const uchar* A [[buffer(0)]],
+    device const uint* QWeight [[buffer(1)]],
+    device const uchar* Scales [[buffer(2)]],
+    device const uchar* Biases [[buffer(3)]],
+    device uchar* C [[buffer(4)]],
+    constant QuantParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid_in_tg [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup half As[QBM64 * QSTRIDE64];
+    threadgroup half Bs[QBN64 * QSTRIDE64];
+    threadgroup float Cs[16u * QBN64];
+    quant_gemm_affine4_n64_impl<half, half4, simdgroup_half8x8, 64u, 4u>(
+        A, QWeight, Scales, Biases, C, p, As, Bs, Cs, tgid, tid_in_tg, sg_id
+    );
+}
+
+kernel void quant_gemm_affine4_f32(
+    device const uchar* A [[buffer(0)]],
+    device const uint* QWeight [[buffer(1)]],
+    device const uchar* Scales [[buffer(2)]],
+    device const uchar* Biases [[buffer(3)]],
+    device uchar* C [[buffer(4)]],
+    constant QuantParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid_in_tg [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float As[QBM * QSTRIDE];
+    threadgroup float Bs[QBN * QSTRIDE];
+    threadgroup float Cs[QBM * QBN];
+    uint row0 = tgid.y * QBM;
+    uint col0 = tgid.x * QBN;
+    uint sg_m = sg_id >> 1;
+    uint sg_n = sg_id & 1u;
+    uint lr = tid_in_tg >> 2;
+    uint lc4 = tid_in_tg & 3u;
+    uint gn = col0 + lr;
+    uint k8 = p.K >> 3;
+    uint ng = p.K / p.group_size;
+    bool valid_n = (gn < p.N);
+    device const uint* qw_row = valid_n ? (QWeight + gn * k8) : QWeight;
+    uint g_base = valid_n ? (gn * ng) : 0u;
+
+    simdgroup_float8x8 acc[2][2];
+    for (uint im = 0u; im < 2u; im++)
+        for (uint in = 0u; in < 2u; in++)
+            acc[im][in] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = 0u; k0 < p.K; k0 += QBK) {
+        load_a_tile_32x32<float>(A, row0, k0, p.M, p.K, p.a_dtype, As, tid_in_tg);
+        threadgroup float* b_dst = &Bs[lr * QSTRIDE + lc4 * 8u];
+        if (valid_n) {
+            uint gk = k0 + lc4 * 8u;
+            uint g_idx = g_base + (gk / p.group_size);
+            float sc = load_elem(Scales, g_idx, p.scale_dtype);
+            float bi = load_elem(Biases, g_idx, p.block_cols);
+            uint qw = qw_row[gk >> 3];
+            for (uint j = 0u; j < 8u; j++) {
+                b_dst[j] = sc * float((qw >> (j * 4u)) & 0xFu) + bi;
+            }
+        } else {
+            for (uint j = 0u; j < 8u; j++) b_dst[j] = 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        sg_mma_step_trans_b<simdgroup_float8x8, float>(As, Bs, acc, sg_m, sg_n);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    store_c_tile_32x32(acc, Cs, C, row0, col0, p.M, p.N, p.out_dtype, tid_in_tg, sg_id);
+}

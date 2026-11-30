@@ -14,10 +14,14 @@ mod macos {
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::ptr::NonNull;
-    use std::sync::Arc;
+    use std::sync::{Arc, Weak};
 
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {}
+
+    extern "C" {
+        fn getpagesize() -> i32;
+    }
 
     const METALLIB_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rinfer.metallib"));
 
@@ -30,12 +34,31 @@ mod macos {
     unsafe impl Send for MetalRawAlloc {}
     unsafe impl Sync for MetalRawAlloc {}
 
+    /// Field order matters: `buf` MUST drop before `_owner` (the backing `Mmap`) is released.
+    #[derive(Debug)]
+    pub struct MmapMetalBuf {
+        pub buf: Retained<ProtocolObject<dyn MTLBuffer>>,
+        pub _owner: Arc<dyn Any + Send + Sync>,
+    }
+
+    unsafe impl Send for MmapMetalBuf {}
+    unsafe impl Sync for MmapMetalBuf {}
+
+    #[derive(Debug)]
+    enum MetalBacking {
+        Pooled {
+            alloc: Option<MetalRawAlloc>,
+            pool: Arc<BufferPool<MetalRawAlloc>>,
+        },
+        MmapView(Arc<MmapMetalBuf>),
+    }
+
     #[derive(Debug)]
     pub struct MetalBuffer {
-        alloc: Option<MetalRawAlloc>,
+        backing: MetalBacking,
+        base_offset: usize,
         len_bytes: usize,
         device_id: DeviceId,
-        pool: Arc<BufferPool<MetalRawAlloc>>,
     }
 
     impl MetalBuffer {
@@ -63,28 +86,55 @@ mod macos {
                 }
             };
             Ok(Self {
-                alloc: Some(alloc),
+                backing: MetalBacking::Pooled {
+                    alloc: Some(alloc),
+                    pool,
+                },
+                base_offset: 0,
                 len_bytes,
                 device_id,
-                pool,
             })
+        }
+
+        pub fn from_mmap_view(
+            mmap_buf: Arc<MmapMetalBuf>,
+            base_offset: usize,
+            len_bytes: usize,
+            device_id: DeviceId,
+        ) -> Self {
+            Self {
+                backing: MetalBacking::MmapView(mmap_buf),
+                base_offset,
+                len_bytes,
+                device_id,
+            }
         }
 
         #[inline]
         pub fn mtl_buffer(&self) -> &ProtocolObject<dyn MTLBuffer> {
-            &self.alloc.as_ref().unwrap().buf
+            match &self.backing {
+                MetalBacking::Pooled { alloc, .. } => &alloc.as_ref().unwrap().buf,
+                MetalBacking::MmapView(v) => &v.buf,
+            }
+        }
+
+        #[inline]
+        pub fn base_offset(&self) -> usize {
+            self.base_offset
         }
 
         #[inline]
         pub fn contents_ptr(&self) -> *mut u8 {
-            self.mtl_buffer().contents().as_ptr() as *mut u8
+            unsafe { (self.mtl_buffer().contents().as_ptr() as *mut u8).add(self.base_offset) }
         }
     }
 
     impl Drop for MetalBuffer {
         fn drop(&mut self) {
-            if let Some(a) = self.alloc.take() {
-                self.pool.defer_release(a.bucket, a);
+            if let MetalBacking::Pooled { alloc, pool } = &mut self.backing {
+                if let Some(a) = alloc.take() {
+                    pool.defer_release(a.bucket, a);
+                }
             }
         }
     }
@@ -117,6 +167,7 @@ mod macos {
         pub queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
         pub library: Retained<ProtocolObject<dyn MTLLibrary>>,
         pub pool: Arc<BufferPool<MetalRawAlloc>>,
+        mmap_cache: Mutex<HashMap<(usize, usize), Weak<MmapMetalBuf>>>,
         fast_pipelines: HashMap<&'static str, Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
         pipelines: Mutex<HashMap<&'static str, Retained<ProtocolObject<dyn MTLComputePipelineState>>>>,
         step: Mutex<StepState>,
@@ -167,6 +218,7 @@ mod macos {
                 queue,
                 library,
                 pool: Arc::new(BufferPool::new(pool_budget)),
+                mmap_cache: Mutex::new(HashMap::new()),
                 fast_pipelines: HashMap::new(),
                 pipelines: Mutex::new(HashMap::new()),
                 step: Mutex::new(StepState {
@@ -202,8 +254,10 @@ mod macos {
                 "embedding_gather_kernel",
                 "rmsnorm_kernel",
                 "rmsnorm_f16_kernel",
+                "rmsnorm_bf16_kernel",
                 "add_rmsnorm_kernel",
                 "add_rmsnorm_f16_kernel",
+                "add_rmsnorm_bf16_kernel",
                 "gemv_generic",
                 "gemv_bf16_m1_smalln",
                 "gemv_bf16_m1_largen",
@@ -288,6 +342,21 @@ mod macos {
                 "quant_matmul_fp8_b4_f16",
                 "quant_gemm_fp8",
                 "quant_gemm_fp8_64x64_f16",
+                "quant_matmul_affine4",
+                "quant_matmul_affine4_m1_bf16_r2",
+                "quant_matmul_affine4_m1_bf16_r4",
+                "quant_matmul_affine4_m1_f16_r2",
+                "quant_matmul_affine4_m1_f16_r4",
+                "quant_matmul_affine4_m1_f32_r2",
+                "quant_matmul_affine4_m1_f32_r4",
+                "quant_matmul_affine4_b4_bf16",
+                "quant_matmul_affine4_b4_f16",
+                "quant_matmul_affine4_batched_8",
+                "quant_gemm_affine4_32x64_bf16",
+                "quant_gemm_affine4_64x64_bf16",
+                "quant_gemm_affine4_32x64_f16",
+                "quant_gemm_affine4_64x64_f16",
+                "quant_gemm_affine4_f32",
                 "quantize_fp8_per_token_kernel",
                 "matmul_fp8_w8a8_vec1",
                 "matmul_fp8_w8a8_batched_4",
@@ -298,6 +367,7 @@ mod macos {
                 "quant_embedding_gather_q4_k",
                 "quant_embedding_gather_q6_k",
                 "quant_embedding_gather_q8_0",
+                "quant_embedding_gather_affine4",
                 "split_qkv_kernel",
                 "concat_last_dim_kernel",
                 "select_rows_kernel",
@@ -449,6 +519,58 @@ mod macos {
                 Ok(())
             }
         }
+
+        pub unsafe fn from_mmap_slice(
+            &self,
+            owner: Arc<dyn Any + Send + Sync>,
+            base_ptr: *const u8,
+            total_len: usize,
+            byte_offset: usize,
+            slice_len: usize,
+            min_align: usize,
+        ) -> Option<MetalBuffer> {
+            if slice_len == 0 || byte_offset.checked_add(slice_len).is_none_or(|e| e > total_len) {
+                return None;
+            }
+            let page = (getpagesize() as usize).max(4096);
+            let base_addr = base_ptr as usize;
+            let align = min_align.max(1);
+            if (base_addr & (page - 1)) != 0 || (byte_offset % align) != 0 {
+                return None;
+            }
+            let aligned_len = (total_len + page - 1) & !(page - 1);
+            if aligned_len > self.device.maxBufferLength() as usize {
+                return None;
+            }
+
+            let key = (base_addr, total_len);
+            let mut cache = self.mmap_cache.lock();
+            if let Some(existing) = cache.get(&key).and_then(|w| w.upgrade()) {
+                return Some(MetalBuffer::from_mmap_view(
+                    existing,
+                    byte_offset,
+                    slice_len,
+                    self.device_id,
+                ));
+            }
+
+            let ptr = NonNull::new(base_ptr as *mut c_void)?;
+            let buf = self.device.newBufferWithBytesNoCopy_length_options_deallocator(
+                ptr,
+                aligned_len,
+                MTLResourceOptions::StorageModeShared,
+                None,
+            )?;
+            let shared = Arc::new(MmapMetalBuf { buf, _owner: owner });
+            cache.retain(|_, w| w.strong_count() > 0);
+            cache.insert(key, Arc::downgrade(&shared));
+            Some(MetalBuffer::from_mmap_view(
+                shared,
+                byte_offset,
+                slice_len,
+                self.device_id,
+            ))
+        }
     }
 
     pub fn mtl_buf_of(t: &Tensor) -> Result<(&MetalBuffer, usize)> {
@@ -469,7 +591,7 @@ mod macos {
         index: usize,
     ) -> Result<()> {
         let (mb, off) = mtl_buf_of(t)?;
-        enc.setBuffer_offset_atIndex(Some(mb.mtl_buffer()), off, index);
+        enc.setBuffer_offset_atIndex(Some(mb.mtl_buffer()), mb.base_offset() + off, index);
         Ok(())
     }
 

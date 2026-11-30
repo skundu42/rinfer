@@ -39,6 +39,7 @@ impl WeightSource {
             let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path)?)
                 .unwrap_or_default();
             v.get("quantization_config")
+                .or_else(|| v.get("quantization"))
                 .and_then(|q| serde_json::from_value(q.clone()).ok())
                 .unwrap_or_default()
         } else {
@@ -60,7 +61,10 @@ impl WeightSource {
         backend: &dyn ComputeBackend,
     ) -> Result<EitherWeight> {
         match self {
-            WeightSource::Safetensors { archive, .. } => {
+            WeightSource::Safetensors { archive, quant_cfg } => {
+                if let Some(qt) = archive.try_load_affine_quant_tensor(name, quant_cfg, backend)? {
+                    return Ok(EitherWeight::Quantized(qt));
+                }
                 Ok(EitherWeight::Dense(archive.load_tensor(name, backend)?))
             }
             WeightSource::Gguf { archive } => archive.load_dense_or_quant(name, None, backend),

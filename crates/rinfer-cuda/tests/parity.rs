@@ -340,6 +340,33 @@ mod cuda_parity {
         cpu.quant_embedding_gather(&c_q6k, &c_ids, &mut c_emb).unwrap();
         gpu.quant_embedding_gather(&g_q6k, &g_ids, &mut g_emb).unwrap();
         assert!(max_abs_diff(&cpu, &gpu, &c_emb, &g_emb) < 1e-3);
+
+        // MLX AffineInt4 (g64) + quant_embedding_gather
+        let aff_qw: Vec<u32> = (0..n * (k / 8)).map(|i| 0x1357_9BDFu32.wrapping_add(i as u32 * 17)).collect();
+        let aff_sc: Vec<f32> = (0..n * (k / gs)).map(|i| 0.02 + ((i % 7) as f32) * 0.005).collect();
+        let aff_bi: Vec<f32> = (0..n * (k / gs)).map(|i| -0.2 + ((i % 5) as f32) * 0.05).collect();
+        let c_aff = QuantizedTensor::AffineInt4 {
+            qweight: cpu.from_host_bytes(bytemuck::cast_slice(&aff_qw), Shape::from_dims(&[n, k / 8]), DType::U32).unwrap(),
+            scales: upload_f32_as(&cpu, &aff_sc, &[n, k / gs], DType::BF16),
+            biases: upload_f32_as(&cpu, &aff_bi, &[n, k / gs], DType::BF16),
+            group_size: gs,
+            out_features: n,
+            in_features: k,
+        };
+        let g_aff = QuantizedTensor::AffineInt4 {
+            qweight: gpu.from_host_bytes(bytemuck::cast_slice(&aff_qw), Shape::from_dims(&[n, k / 8]), DType::U32).unwrap(),
+            scales: upload_f32_as(&gpu, &aff_sc, &[n, k / gs], DType::BF16),
+            biases: upload_f32_as(&gpu, &aff_bi, &[n, k / gs], DType::BF16),
+            group_size: gs,
+            out_features: n,
+            in_features: k,
+        };
+        cpu.quant_matmul(&ca, &c_aff, &mut co).unwrap();
+        gpu.quant_matmul(&ga, &g_aff, &mut go).unwrap();
+        assert!(max_abs_diff(&cpu, &gpu, &co, &go) < 1e-2);
+        cpu.quant_embedding_gather(&c_aff, &c_ids, &mut c_emb).unwrap();
+        gpu.quant_embedding_gather(&g_aff, &g_ids, &mut g_emb).unwrap();
+        assert!(max_abs_diff(&cpu, &gpu, &c_emb, &g_emb) < 1e-3);
     }
 
     #[test]

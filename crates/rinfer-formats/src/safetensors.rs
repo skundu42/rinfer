@@ -6,6 +6,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct SafetensorInfo {
@@ -28,10 +29,11 @@ struct IndexJson {
     weight_map: HashMap<String, String>,
 }
 
-/// Optional HuggingFace `quantization_config` block in `config.json`.
+/// Optional HuggingFace `quantization_config` / `quantization` block in `config.json`.
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct QuantizationConfig {
     pub quant_method: Option<String>,
+    pub mode: Option<String>,
     pub bits: Option<usize>,
     pub group_size: Option<usize>,
     pub weight_block_size: Option<[usize; 2]>,
@@ -40,7 +42,7 @@ pub struct QuantizationConfig {
 
 /// Zero-copy memory-mapped Safetensors reader supporting single & sharded files.
 pub struct SafetensorsArchive {
-    mmaps: Vec<Mmap>,
+    mmaps: Vec<Arc<Mmap>>,
     pub tensors: HashMap<String, SafetensorInfo>,
 }
 
@@ -128,7 +130,7 @@ impl SafetensorsArchive {
                     },
                 );
             }
-            mmaps.push(mmap);
+            mmaps.push(Arc::new(mmap));
         }
 
         Ok(Self { mmaps, tensors })
@@ -150,14 +152,36 @@ impl SafetensorsArchive {
         Ok(&self.mmaps[info.file_idx][info.byte_start..info.byte_end])
     }
 
-    pub fn load_tensor(&self, name: &str, backend: &dyn ComputeBackend) -> Result<Tensor> {
+    pub fn load_tensor_aligned(
+        &self,
+        name: &str,
+        min_align: usize,
+        backend: &dyn ComputeBackend,
+    ) -> Result<Tensor> {
         let info = self
             .tensors
             .get(name)
             .ok_or_else(|| RinferError::FormatError(format!("missing tensor '{name}'")))?;
-        let bytes = &self.mmaps[info.file_idx][info.byte_start..info.byte_end];
+        let mmap = &self.mmaps[info.file_idx];
         let shape = Shape::new(&info.shape)?;
-        backend.from_host_bytes(bytes, shape, info.dtype)
+        let len = info.byte_end - info.byte_start;
+        let owner: Arc<dyn std::any::Any + Send + Sync> = mmap.clone();
+        unsafe {
+            backend.from_mmap_slice(
+                owner,
+                mmap.as_ptr(),
+                mmap.len(),
+                info.byte_start,
+                len,
+                min_align,
+                shape,
+                info.dtype,
+            )
+        }
+    }
+
+    pub fn load_tensor(&self, name: &str, backend: &dyn ComputeBackend) -> Result<Tensor> {
+        self.load_tensor_aligned(name, 16, backend)
     }
 
     /// Loads a contiguous slice `[start..end]` along `dim` (`0` or `1`) directly from mmap
@@ -170,6 +194,18 @@ impl SafetensorsArchive {
         end: usize,
         backend: &dyn ComputeBackend,
     ) -> Result<Tensor> {
+        self.load_tensor_slice_aligned(name, dim, start, end, 16, backend)
+    }
+
+    pub fn load_tensor_slice_aligned(
+        &self,
+        name: &str,
+        dim: usize,
+        start: usize,
+        end: usize,
+        min_align: usize,
+        backend: &dyn ComputeBackend,
+    ) -> Result<Tensor> {
         let info = self
             .tensors
             .get(name)
@@ -180,7 +216,8 @@ impl SafetensorsArchive {
                 info.shape
             )));
         }
-        let src = &self.mmaps[info.file_idx][info.byte_start..info.byte_end];
+        let mmap = &self.mmaps[info.file_idx];
+        let src = &mmap[info.byte_start..info.byte_end];
         let elem_bytes = info.dtype.size_bytes();
         let mut out_dims = info.shape.clone();
         out_dims[dim] = end - start;
@@ -189,8 +226,21 @@ impl SafetensorsArchive {
         if dim == 0 {
             let row_elems: usize = info.shape[1..].iter().product::<usize>().max(1);
             let row_bytes = row_elems * elem_bytes;
-            let slice = &src[start * row_bytes..end * row_bytes];
-            return backend.from_host_bytes(slice, out_shape, info.dtype);
+            let slice_off = info.byte_start + start * row_bytes;
+            let slice_len = (end - start) * row_bytes;
+            let owner: Arc<dyn std::any::Any + Send + Sync> = mmap.clone();
+            return unsafe {
+                backend.from_mmap_slice(
+                    owner,
+                    mmap.as_ptr(),
+                    mmap.len(),
+                    slice_off,
+                    slice_len,
+                    min_align,
+                    out_shape,
+                    info.dtype,
+                )
+            };
         }
 
         // General dim > 0 slice
@@ -515,8 +565,116 @@ impl SafetensorsArchive {
             }));
         }
 
+        let is_affine_4 = method == "affine"
+            || quant_cfg.mode.as_deref() == Some("affine")
+            || (method.is_empty()
+                && self.contains(&format!("{prefix}.scales"))
+                && self.contains(&format!("{prefix}.biases")));
+        if is_affine_4 {
+            let qw_name = format!("{prefix}.weight");
+            let sc_name = format!("{prefix}.scales");
+            let bi_name = format!("{prefix}.biases");
+            if let (Some(qw_info), Some(sc_info), Some(bi_info)) = (
+                self.info(&qw_name).cloned(),
+                self.info(&sc_name).cloned(),
+                self.info(&bi_name).cloned(),
+            ) {
+                if qw_info.dtype == DType::U32
+                    && qw_info.shape.len() == 2
+                    && sc_info.shape.len() == 2
+                    && sc_info.shape == bi_info.shape
+                    && qw_info.shape[0] == sc_info.shape[0]
+                    && sc_info.shape[1] > 0
+                {
+                    let n_full = qw_info.shape[0];
+                    let k_full = qw_info.shape[1] * 8;
+                    if k_full % sc_info.shape[1] == 0 {
+                        let detected_gs = k_full / sc_info.shape[1];
+                        let (qw, sc, bi, n_out, k_in) = match tp_dim {
+                            Some(0) if tp_size > 1 => {
+                                let n_shard = n_full / tp_size;
+                                let r0 = tp_rank * n_shard;
+                                let r1 = (tp_rank + 1) * n_shard;
+                                (
+                                    self.load_tensor_slice_aligned(&qw_name, 0, r0, r1, 4, backend)?,
+                                    self.load_tensor_slice_aligned(&sc_name, 0, r0, r1, 4, backend)?,
+                                    self.load_tensor_slice_aligned(&bi_name, 0, r0, r1, 4, backend)?,
+                                    n_shard,
+                                    k_full,
+                                )
+                            }
+                            Some(1) if tp_size > 1 => {
+                                let k8_shard = qw_info.shape[1] / tp_size;
+                                let ng_shard = sc_info.shape[1] / tp_size;
+                                (
+                                    self.load_tensor_slice_aligned(
+                                        &qw_name,
+                                        1,
+                                        tp_rank * k8_shard,
+                                        (tp_rank + 1) * k8_shard,
+                                        4,
+                                        backend,
+                                    )?,
+                                    self.load_tensor_slice_aligned(
+                                        &sc_name,
+                                        1,
+                                        tp_rank * ng_shard,
+                                        (tp_rank + 1) * ng_shard,
+                                        4,
+                                        backend,
+                                    )?,
+                                    self.load_tensor_slice_aligned(
+                                        &bi_name,
+                                        1,
+                                        tp_rank * ng_shard,
+                                        (tp_rank + 1) * ng_shard,
+                                        4,
+                                        backend,
+                                    )?,
+                                    n_full,
+                                    k8_shard * 8,
+                                )
+                            }
+                            _ => (
+                                self.load_tensor_aligned(&qw_name, 4, backend)?,
+                                self.load_tensor_aligned(&sc_name, 4, backend)?,
+                                self.load_tensor_aligned(&bi_name, 4, backend)?,
+                                n_full,
+                                k_full,
+                            ),
+                        };
+                        return Ok(Some(QuantizedTensor::AffineInt4 {
+                            qweight: qw,
+                            scales: sc,
+                            biases: bi,
+                            group_size: detected_gs,
+                            out_features: n_out,
+                            in_features: k_in,
+                        }));
+                    }
+                }
+            }
+        }
+
         let _ = QuantScheme::AwqInt4;
         Ok(None)
+    }
+
+    /// Loads an MLX-style quantized embedding/weight tensor (e.g. `model.embed_tokens.weight`) if
+    /// companion `.scales` + `.biases` exist alongside `U32` packed weights.
+    pub fn try_load_affine_quant_tensor(
+        &self,
+        weight_key: &str,
+        quant_cfg: &QuantizationConfig,
+        backend: &dyn ComputeBackend,
+    ) -> Result<Option<QuantizedTensor>> {
+        let Some(prefix) = weight_key.strip_suffix(".weight") else {
+            return Ok(None);
+        };
+        if !self.contains(&format!("{prefix}.scales")) || !self.contains(&format!("{prefix}.biases")) {
+            return Ok(None);
+        }
+        self.try_load_quantized_linear(prefix, quant_cfg, None, 0, 1, backend)
     }
 }
 

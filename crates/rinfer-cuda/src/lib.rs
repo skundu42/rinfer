@@ -446,6 +446,52 @@ mod cuda_backend {
             if num_tokens == 0 || hidden == 0 {
                 return Ok(());
             }
+            if let QuantizedTensor::AffineInt4 {
+                qweight,
+                scales,
+                biases,
+                group_size,
+                ..
+            } = table
+            {
+                let gs = *group_size as u32;
+                let ng = hidden / gs;
+                let qw_p = cuda_ptr(qweight)?;
+                let sc_p = cuda_ptr(scales)?;
+                let bi_p = cuda_ptr(biases)?;
+                let ids_p = cuda_ptr(token_ids)?;
+                let out_p = cuda_ptr(out)?;
+                let ids_dt = dtype_code(token_ids.dtype)?;
+                let sc_dt = dtype_code(scales.dtype)?;
+                let bi_dt = dtype_code(biases.dtype)?;
+                let out_dt = dtype_code(out.dtype)?;
+                let f = self.rt.func("quant_embedding_gather_affine4")?;
+                let cfg = LaunchConfig {
+                    grid_dim: (ng, num_tokens, 1),
+                    block_dim: (32, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                unsafe {
+                    self.rt
+                        .stream
+                        .launch_builder(&f)
+                        .arg(&qw_p)
+                        .arg(&sc_p)
+                        .arg(&bi_p)
+                        .arg(&ids_p)
+                        .arg(&out_p)
+                        .arg(&num_tokens)
+                        .arg(&hidden)
+                        .arg(&gs)
+                        .arg(&ids_dt)
+                        .arg(&sc_dt)
+                        .arg(&bi_dt)
+                        .arg(&out_dt)
+                        .launch(cfg)
+                }
+                .map_err(|e| RinferError::BackendError(format!("cuda quant_embedding_gather_affine4: {e:?}")))?;
+                return Ok(());
+            }
             let (kname, data_buf, block_sz) = match table {
                 QuantizedTensor::GgufQ4_0 { data, .. } => ("quant_embedding_gather_q4_0", data, 32u32),
                 QuantizedTensor::GgufQ4K { data, .. } => ("quant_embedding_gather_q4_k", data, 256u32),
@@ -902,6 +948,71 @@ mod cuda_backend {
                             .arg(&adt)
                             .arg(&odt)
                             .launch(cfg)
+                    }
+                }
+                QuantizedTensor::AffineInt4 {
+                    qweight,
+                    scales,
+                    biases,
+                    group_size,
+                    ..
+                } => {
+                    let gs = *group_size as u32;
+                    let gs_ok = gs >= 32 && (gs % 32) == 0 && (k % gs) == 0;
+                    let (kname, cfg) = if m == 1 && gs_ok {
+                        ("quant_matmul_affine4_m1", cfg_m1_r2)
+                    } else if m <= 8 && gs_ok {
+                        ("quant_matmul_affine4_batched", cfg_batched)
+                    } else if m > 8 && gs_ok {
+                        ("quant_gemm_affine4", cfg_gemm)
+                    } else {
+                        ("quant_matmul_affine4", cfg_generic)
+                    };
+                    let f = self.rt.func(kname)?;
+                    let qp = cuda_ptr(qweight)?;
+                    let sp = cuda_ptr(scales)?;
+                    let bp = cuda_ptr(biases)?;
+                    let sdt = dtype_code(scales.dtype)?;
+                    let bdt = dtype_code(biases.dtype)?;
+                    if m == 1 && gs_ok {
+                        unsafe {
+                            self.rt
+                                .stream
+                                .launch_builder(&f)
+                                .arg(&a_p)
+                                .arg(&qp)
+                                .arg(&sp)
+                                .arg(&bp)
+                                .arg(&c_p)
+                                .arg(&n)
+                                .arg(&k)
+                                .arg(&gs)
+                                .arg(&adt)
+                                .arg(&sdt)
+                                .arg(&bdt)
+                                .arg(&odt)
+                                .launch(cfg)
+                        }
+                    } else {
+                        unsafe {
+                            self.rt
+                                .stream
+                                .launch_builder(&f)
+                                .arg(&a_p)
+                                .arg(&qp)
+                                .arg(&sp)
+                                .arg(&bp)
+                                .arg(&c_p)
+                                .arg(&m)
+                                .arg(&n)
+                                .arg(&k)
+                                .arg(&gs)
+                                .arg(&adt)
+                                .arg(&sdt)
+                                .arg(&bdt)
+                                .arg(&odt)
+                                .launch(cfg)
+                        }
                     }
                 }
             }
