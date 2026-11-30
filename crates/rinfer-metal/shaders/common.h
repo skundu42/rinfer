@@ -106,4 +106,13 @@ inline float gelu_exact_f(float x) {
     return 0.5f * x * (1.0f + erf_v);
 }
 
+inline float4 fp8_e4m3_to_float4(uchar4 v) {
+    return float4(
+        fp8_e4m3_to_float(v.x),
+        fp8_e4m3_to_float(v.y),
+        fp8_e4m3_to_float(v.z),
+        fp8_e4m3_to_float(v.w)
+    );
+}
+
 #endif

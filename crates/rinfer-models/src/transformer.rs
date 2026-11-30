@@ -15,11 +15,19 @@ use std::sync::{Arc, Mutex};
 
 struct StepScratchpad {
     cap_t: usize,
+    max_blocks_cap: usize,
     h: usize,
     q_dim: usize,
     kv_dim: usize,
     inter_local: usize,
+    vocab_size: usize,
     dt: DType,
+    hidden_buf: Tensor,
+    ids_buf: Tensor,
+    pos_buf: Tensor,
+    slot_buf: Tensor,
+    decode_ctx_lens_buf: Tensor,
+    decode_bt_buf: Tensor,
     norm_buf: Tensor,
     qkv_buf: Tensor,
     q_buf: Tensor,
@@ -31,28 +39,43 @@ struct StepScratchpad {
     gate_tmp: Tensor,
     up_tmp: Tensor,
     mlp_act: Tensor,
+    final_norm_buf: Tensor,
+    logits_buf: Tensor,
 }
 
 impl StepScratchpad {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         b: &dyn ComputeBackend,
         cap_t: usize,
+        max_blocks_cap: usize,
         h: usize,
         q_dim: usize,
         kv_dim: usize,
         inter_local: usize,
+        vocab_size: usize,
         dt: DType,
     ) -> Result<Self> {
         let qd = q_dim.max(1);
         let kvd = kv_dim.max(1);
         let il = inter_local.max(1);
+        let mb = max_blocks_cap.max(1);
+        let vs = vocab_size.max(1);
         Ok(Self {
             cap_t,
+            max_blocks_cap: mb,
             h,
             q_dim,
             kv_dim,
             inter_local,
+            vocab_size: vs,
             dt,
+            hidden_buf: b.alloc(Shape::new(&[cap_t, h])?, dt)?,
+            ids_buf: b.alloc(Shape::new(&[cap_t])?, DType::U32)?,
+            pos_buf: b.alloc(Shape::new(&[cap_t])?, DType::I32)?,
+            slot_buf: b.alloc(Shape::new(&[cap_t])?, DType::I32)?,
+            decode_ctx_lens_buf: b.alloc(Shape::new(&[cap_t])?, DType::I32)?,
+            decode_bt_buf: b.alloc(Shape::new(&[cap_t * mb])?, DType::I32)?,
             norm_buf: b.alloc(Shape::new(&[cap_t, h])?, dt)?,
             qkv_buf: b.alloc(Shape::new(&[cap_t, qd + 2 * kvd])?, dt)?,
             q_buf: b.alloc(Shape::new(&[cap_t, qd])?, dt)?,
@@ -64,23 +87,30 @@ impl StepScratchpad {
             gate_tmp: b.alloc(Shape::new(&[cap_t, il])?, dt)?,
             up_tmp: b.alloc(Shape::new(&[cap_t, il])?, dt)?,
             mlp_act: b.alloc(Shape::new(&[cap_t, il])?, dt)?,
+            final_norm_buf: b.alloc(Shape::new(&[cap_t, h])?, dt)?,
+            logits_buf: b.alloc(Shape::new(&[cap_t, vs])?, dt)?,
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn matches(
         &self,
         t: usize,
+        req_blocks: usize,
         h: usize,
         q_dim: usize,
         kv_dim: usize,
         inter_local: usize,
+        vocab_size: usize,
         dt: DType,
     ) -> bool {
         self.cap_t >= t
+            && self.max_blocks_cap >= req_blocks
             && self.h == h
             && self.q_dim >= q_dim
             && self.kv_dim >= kv_dim
             && self.inter_local >= inter_local
+            && self.vocab_size == vocab_size.max(1)
             && self.dt == dt
     }
 }
@@ -1310,6 +1340,28 @@ fn run_dense_mlp(
 }
 
 impl DecoderTransformer {
+    fn is_cuda_graph_eligible(&self, batch: &ForwardBatch) -> bool {
+        self.backend.supports_cuda_graphs()
+            && self.pp_comm.world_size() == 1
+            && batch.num_prefill_tokens == 0
+            && batch.num_decode_seqs > 0
+            && batch.cow_copies.is_empty()
+            && batch.positions_3d.is_none()
+            && batch.input_embeds_f32.is_none()
+            && batch.last_token_indices.len() == batch.total_tokens
+            && batch.last_token_indices.iter().enumerate().all(|(i, &x)| i == x)
+            && self.config.logit_softcap.is_none_or(|c| c <= 0.0)
+            && self.layers.iter().all(|l| {
+                matches!(
+                    &l.token_mixer,
+                    TokenMixer::StandardGqa(g)
+                        if g.attn_temp_tuning.is_none()
+                            && g.attention_sinks.is_none()
+                            && g.q_gate_proj.is_none()
+                ) && matches!(&l.channel_mixer, ChannelMixer::DenseMlp(_))
+            })
+    }
+
     fn forward_logits_dt(
         &self,
         batch: &ForwardBatch,
@@ -1324,54 +1376,68 @@ impl DecoderTransformer {
             return Ok(None);
         }
 
+        let p_toks = batch.num_prefill_tokens;
+        let d_seqs = batch.num_decode_seqs;
+        let d_max_blocks = batch.decode_max_blocks.max(1);
+        let inter_local = (self.config.intermediate_size / self.tp_comm.world_size()).max(1);
+
+        let mut scratch_guard = self.scratch.lock().map_err(|_| {
+            RinferError::BackendError("transformer scratchpad mutex poisoned".into())
+        })?;
+        let need_realloc = match scratch_guard.as_ref() {
+            Some(s) => !s.matches(
+                t,
+                d_max_blocks,
+                h,
+                self.max_q_dim,
+                self.max_kv_dim,
+                inter_local,
+                self.config.vocab_size,
+                dt,
+            ),
+            None => true,
+        };
+        if need_realloc {
+            if scratch_guard.is_some() {
+                b.clear_captured_graphs();
+            }
+            let cap_t = t.max(16);
+            let mb_cap = d_max_blocks.max(16);
+            *scratch_guard = Some(StepScratchpad::new(
+                b,
+                cap_t,
+                mb_cap,
+                h,
+                self.max_q_dim,
+                self.max_kv_dim,
+                inter_local,
+                self.config.vocab_size,
+                dt,
+            )?);
+        }
+        let sp = scratch_guard.as_ref().unwrap();
+
         b.begin_step()?;
 
-        if !batch.cow_copies.is_empty() {
-            b.copy_blocks(&mut kv_pool.k_caches, &mut kv_pool.v_caches, &batch.cow_copies)?;
-        }
-
-        let mut hidden = b.alloc(Shape::new(&[t, h])?, dt)?;
-        if self.pp_comm.rank() == 0 {
-            if let Some(embeds_f32) = &batch.input_embeds_f32 {
-                let emb_f32_t = b.from_host_bytes(
-                    bytemuck::cast_slice(embeds_f32),
-                    Shape::new(&[t, h])?,
-                    DType::F32,
-                )?;
-                b.cast_dtype(&emb_f32_t, &mut hidden)?;
-            } else {
-                let emb_tbl = self
-                    .embed_tokens
-                    .as_ref()
-                    .ok_or_else(|| RinferError::ConfigError("pp_rank 0 missing embed_tokens".into()))?;
-                let ids_t = b.from_host_bytes(
-                    bytemuck::cast_slice(&batch.input_ids),
-                    Shape::new(&[t])?,
-                    DType::U32,
-                )?;
-                b.embedding_gather(emb_tbl, &ids_t, &mut hidden)?;
-            }
-        } else {
-            self.pp_comm.recv(b, &mut hidden, self.pp_comm.rank() - 1)?;
+        // Prepare reusable host->device buffers BEFORE graph capture/replay
+        let mut hidden = sp.hidden_buf.slice_outer(0, t)?;
+        let mut ids_t_pre = None;
+        if self.pp_comm.rank() == 0 && batch.input_embeds_f32.is_none() {
+            let mut ids_t = sp.ids_buf.slice_outer(0, t)?;
+            b.write_host_bytes(&mut ids_t, bytemuck::cast_slice(&batch.input_ids))?;
+            ids_t_pre = Some(ids_t);
         }
 
         let pos_t = if let Some(p3d) = &batch.positions_3d {
             b.from_host_bytes(bytemuck::cast_slice(p3d), Shape::new(&[3, t])?, DType::I32)?
         } else {
-            b.from_host_bytes(
-                bytemuck::cast_slice(&batch.positions),
-                Shape::new(&[t])?,
-                DType::I32,
-            )?
+            let mut pt = sp.pos_buf.slice_outer(0, t)?;
+            b.write_host_bytes(&mut pt, bytemuck::cast_slice(&batch.positions))?;
+            pt
         };
-        let slot_t = b.from_host_bytes(
-            bytemuck::cast_slice(&batch.slot_mapping),
-            Shape::new(&[t])?,
-            DType::I32,
-        )?;
+        let mut slot_t = sp.slot_buf.slice_outer(0, t)?;
+        b.write_host_bytes(&mut slot_t, bytemuck::cast_slice(&batch.slot_mapping))?;
 
-        let p_toks = batch.num_prefill_tokens;
-        let d_seqs = batch.num_decode_seqs;
         let prefill_meta = if p_toks > 0 {
             let num_p_seqs = batch.prefill_seq_lens.len();
             Some((
@@ -1394,44 +1460,64 @@ impl DecoderTransformer {
         } else {
             None
         };
+
         let decode_meta = if d_seqs > 0 {
-            Some((
-                b.from_host_bytes(
-                    bytemuck::cast_slice(&batch.decode_context_lens),
-                    Shape::new(&[d_seqs])?,
-                    DType::I32,
-                )?,
-                b.from_host_bytes(
-                    bytemuck::cast_slice(&batch.decode_block_tables),
-                    Shape::new(&[d_seqs, batch.decode_max_blocks.max(1)])?,
-                    DType::I32,
-                )?,
-            ))
+            let mut ctx_t = sp.decode_ctx_lens_buf.slice_outer(0, d_seqs)?;
+            b.write_host_bytes(&mut ctx_t, bytemuck::cast_slice(&batch.decode_context_lens))?;
+            let bt_needed = d_seqs * d_max_blocks;
+            let mut bt_flat = sp.decode_bt_buf.slice_outer(0, bt_needed)?;
+            if !batch.decode_block_tables.is_empty() {
+                b.write_host_bytes(&mut bt_flat, bytemuck::cast_slice(&batch.decode_block_tables))?;
+            }
+            let bt_2d = bt_flat.view_reshape(&[d_seqs, d_max_blocks])?;
+            Some((ctx_t, bt_2d))
         } else {
             None
         };
 
-        let inter_local = (self.config.intermediate_size / self.tp_comm.world_size()).max(1);
-        let mut scratch_guard = self.scratch.lock().map_err(|_| {
-            RinferError::BackendError("transformer scratchpad mutex poisoned".into())
-        })?;
-        let need_realloc = match scratch_guard.as_ref() {
-            Some(s) => !s.matches(t, h, self.max_q_dim, self.max_kv_dim, inter_local, dt),
-            None => true,
+        let use_graph = self.is_cuda_graph_eligible(batch);
+        let graph_key = if use_graph {
+            let mut k = (d_seqs as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            k ^= (d_max_blocks as u64).wrapping_shl(16);
+            k ^= (kv_pool.dtype as u64).wrapping_shl(40);
+            k ^= (sp.cap_t as u64).wrapping_shl(48);
+            Some(k)
+        } else {
+            None
         };
-        if need_realloc {
-            let cap_t = t.max(16);
-            *scratch_guard = Some(StepScratchpad::new(
-                b,
-                cap_t,
-                h,
-                self.max_q_dim,
-                self.max_kv_dim,
-                inter_local,
-                dt,
-            )?);
+
+        if let Some(gk) = graph_key {
+            if b.has_captured_graph(gk) {
+                b.replay_graph(gk)?;
+                let logits_out = sp.logits_buf.slice_outer(0, d_seqs)?;
+                return Ok(Some(logits_out));
+            }
+            b.begin_graph_capture()?;
         }
-        let sp = scratch_guard.as_ref().unwrap();
+
+        if !batch.cow_copies.is_empty() {
+            b.copy_blocks(&mut kv_pool.k_caches, &mut kv_pool.v_caches, &batch.cow_copies)?;
+        }
+
+        if self.pp_comm.rank() == 0 {
+            if let Some(embeds_f32) = &batch.input_embeds_f32 {
+                let emb_f32_t = b.from_host_bytes(
+                    bytemuck::cast_slice(embeds_f32),
+                    Shape::new(&[t, h])?,
+                    DType::F32,
+                )?;
+                b.cast_dtype(&emb_f32_t, &mut hidden)?;
+            } else {
+                let emb_tbl = self
+                    .embed_tokens
+                    .as_ref()
+                    .ok_or_else(|| RinferError::ConfigError("pp_rank 0 missing embed_tokens".into()))?;
+                b.embedding_gather(emb_tbl, ids_t_pre.as_ref().unwrap(), &mut hidden)?;
+            }
+        } else {
+            self.pp_comm.recv(b, &mut hidden, self.pp_comm.rank() - 1)?;
+        }
+
         let mut norm_buf = sp.norm_buf.slice_outer(0, t)?;
         let mut qkv_buf = sp.qkv_buf.slice_outer(0, t)?;
         let mut q_buf = sp.q_buf.slice_outer(0, t)?;
@@ -1639,7 +1725,7 @@ impl DecoderTransformer {
                 sel
             };
 
-        let mut normed_last = b.alloc(Shape::new(&[num_out, h])?, dt)?;
+        let mut normed_last = sp.final_norm_buf.slice_outer(0, num_out)?;
         b.rmsnorm(
             &selected_hidden,
             norm,
@@ -1648,8 +1734,14 @@ impl DecoderTransformer {
             &mut normed_last,
         )?;
 
-        let mut logits_dt = b.alloc(Shape::new(&[num_out, self.config.vocab_size])?, dt)?;
+        let mut logits_dt = sp.logits_buf.slice_outer(0, num_out)?;
         lm_head.forward(b, self.tp_comm.as_ref(), &normed_last, &mut logits_dt)?;
+
+        if let Some(gk) = graph_key {
+            if b.end_graph_capture(gk)? {
+                b.replay_graph(gk)?;
+            }
+        }
 
         if let Some(cap) = self.config.logit_softcap {
             if cap > 0.0 {
@@ -1664,6 +1756,13 @@ impl DecoderTransformer {
             }
         }
         Ok(Some(logits_dt))
+    }
+
+    pub fn release_scratchpad_buffers(&self) {
+        if let Ok(mut g) = self.scratch.lock() {
+            *g = None;
+        }
+        self.backend.clear_captured_graphs();
     }
 
     /// Greedy-fast forward pass computing on-device `argmax_rows` without F32 cast or full-vocab host transfer.
@@ -1738,5 +1837,9 @@ impl TextModel for DecoderTransformer {
         b.end_step_and_sync()?;
         let bytes = b.copy_to_host(&out_f32)?;
         Ok(bytemuck::cast_slice(&bytes).to_vec())
+    }
+
+    fn release_scratchpad(&self) {
+        self.release_scratchpad_buffers();
     }
 }

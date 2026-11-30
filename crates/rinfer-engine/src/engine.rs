@@ -18,7 +18,7 @@ use rinfer_formats::{
 use rinfer_kv::KvStats;
 use rinfer_models::{DiffusionPipeline, ForwardBatch, ModelConfig, VisionEncoder};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -156,6 +156,44 @@ impl EngineMetrics {
 enum EngineCmd {
     Submit(ActiveSequence),
     EmbedTokens(Vec<u32>, crossbeam_channel::Sender<Result<Vec<f32>>>),
+    CancelSeq(u64),
+    Sleep {
+        level: u8,
+        reply: crossbeam_channel::Sender<Result<()>>,
+    },
+    WakeUp {
+        reply: crossbeam_channel::Sender<Result<()>>,
+    },
+    ReloadWeights {
+        model: Option<String>,
+        reply: crossbeam_channel::Sender<Result<()>>,
+    },
+    Shutdown,
+}
+
+enum OutputMsg {
+    Register {
+        seq_id: u64,
+        stop_words: Vec<String>,
+        tx: mpsc::UnboundedSender<StreamDelta>,
+    },
+    Token {
+        seq_id: u64,
+        token_id: u32,
+        prompt_tokens: usize,
+        completion_tokens: usize,
+        ttft_ms: Option<f64>,
+        logprob: Option<TokenLogprob>,
+        finish_reason: Option<String>,
+        is_eos: bool,
+    },
+    Error {
+        seq_id: u64,
+        prompt_tokens: usize,
+        completion_tokens: usize,
+        reason: String,
+    },
+    Remove(u64),
     Shutdown,
 }
 
@@ -169,6 +207,7 @@ pub struct EngineHandle {
     pub diffusion: Option<Arc<dyn DiffusionPipeline>>,
     pub diffusion_model_name: Option<String>,
     pub metrics: Arc<EngineMetrics>,
+    sleeping: Arc<AtomicBool>,
     cmd_tx: Option<mpsc::UnboundedSender<EngineCmd>>,
     next_seq_id: Arc<AtomicU64>,
 }
@@ -178,6 +217,11 @@ impl EngineHandle {
         &self,
         req: GenerateRequest,
     ) -> Result<mpsc::UnboundedReceiver<StreamDelta>> {
+        if self.sleeping.load(Ordering::Relaxed) {
+            return Err(RinferError::InvalidArgument(
+                "engine is sleeping; call /wake_up first".into(),
+            ));
+        }
         let tok = self
             .tokenizer
             .as_ref()
@@ -395,6 +439,49 @@ impl EngineHandle {
         Ok(delta_rx)
     }
 
+    pub fn is_sleeping(&self) -> bool {
+        self.sleeping.load(Ordering::Relaxed)
+    }
+
+    pub fn sleep(&self, level: u8) -> Result<()> {
+        let tx_cmd = self
+            .cmd_tx
+            .as_ref()
+            .ok_or_else(|| RinferError::Unsupported("text engine not running".into()))?;
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        tx_cmd
+            .send(EngineCmd::Sleep { level, reply: tx })
+            .map_err(|_| RinferError::BackendError("engine worker loop stopped".into()))?;
+        rx.recv()
+            .map_err(|_| RinferError::BackendError("sleep reply channel closed".into()))?
+    }
+
+    pub fn wake_up(&self) -> Result<()> {
+        let tx_cmd = self
+            .cmd_tx
+            .as_ref()
+            .ok_or_else(|| RinferError::Unsupported("text engine not running".into()))?;
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        tx_cmd
+            .send(EngineCmd::WakeUp { reply: tx })
+            .map_err(|_| RinferError::BackendError("engine worker loop stopped".into()))?;
+        rx.recv()
+            .map_err(|_| RinferError::BackendError("wake_up reply channel closed".into()))?
+    }
+
+    pub fn reload_weights(&self, model: Option<String>) -> Result<()> {
+        let tx_cmd = self
+            .cmd_tx
+            .as_ref()
+            .ok_or_else(|| RinferError::Unsupported("text engine not running".into()))?;
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        tx_cmd
+            .send(EngineCmd::ReloadWeights { model, reply: tx })
+            .map_err(|_| RinferError::BackendError("engine worker loop stopped".into()))?;
+        rx.recv()
+            .map_err(|_| RinferError::BackendError("reload reply channel closed".into()))?
+    }
+
     pub fn shutdown(&self) {
         if let Some(tx) = &self.cmd_tx {
             let _ = tx.send(EngineCmd::Shutdown);
@@ -405,6 +492,7 @@ impl EngineHandle {
 pub struct InferenceEngine {
     pub handle: EngineHandle,
     worker_thread: Option<std::thread::JoinHandle<()>>,
+    output_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl InferenceEngine {
@@ -533,11 +621,135 @@ impl InferenceEngine {
         let eos_ids = model_cfg.eos_token_ids.clone();
 
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<EngineCmd>();
+        let (out_tx, out_rx) = std::sync::mpsc::channel::<OutputMsg>();
         let metrics = Arc::new(EngineMetrics::default());
         let metrics_bg = Arc::clone(&metrics);
         let tok_bg = Arc::clone(&tokenizer);
+        let tok_out = Arc::clone(&tokenizer);
+        let cmd_tx_out = cmd_tx.clone();
+        let sleeping = Arc::new(AtomicBool::new(false));
+        let sleeping_bg = Arc::clone(&sleeping);
+
+        let output_thread = std::thread::Builder::new()
+            .name("rinfer-output-loop".into())
+            .spawn(move || {
+                struct ActiveOut<'t> {
+                    dec: StreamingDecoder<'t>,
+                    stop: StopStringMatcher,
+                    tx: mpsc::UnboundedSender<StreamDelta>,
+                }
+                let mut entries: HashMap<u64, ActiveOut<'_>> = HashMap::new();
+                while let Ok(msg) = out_rx.recv() {
+                    match msg {
+                        OutputMsg::Register {
+                            seq_id,
+                            stop_words,
+                            tx,
+                        } => {
+                            entries.insert(
+                                seq_id,
+                                ActiveOut {
+                                    dec: StreamingDecoder::new(&tok_out),
+                                    stop: StopStringMatcher::new(stop_words),
+                                    tx,
+                                },
+                            );
+                        }
+                        OutputMsg::Token {
+                            seq_id,
+                            token_id,
+                            prompt_tokens,
+                            completion_tokens,
+                            ttft_ms,
+                            logprob,
+                            finish_reason,
+                            is_eos,
+                        } => {
+                            let Some(entry) = entries.get_mut(&seq_id) else {
+                                continue;
+                            };
+                            if is_eos {
+                                let tail = entry.stop.flush();
+                                let _ = entry.tx.send(StreamDelta {
+                                    text: tail,
+                                    token_id: Some(token_id),
+                                    finish_reason: Some("stop".into()),
+                                    prompt_tokens,
+                                    completion_tokens,
+                                    ttft_ms,
+                                    logprob,
+                                });
+                                entries.remove(&seq_id);
+                                continue;
+                            }
+                            let raw_piece = entry.dec.push(token_id).ok().unwrap_or_default();
+                            let safe_piece = entry.stop.push(&raw_piece);
+                            let hit_stop_str = entry.stop.hit_stop.is_some();
+                            let eff_finish = if hit_stop_str {
+                                Some("stop".into())
+                            } else {
+                                finish_reason
+                            };
+                            let emit_text = if eff_finish.is_some() && !hit_stop_str {
+                                let mut s = safe_piece;
+                                s.push_str(&entry.stop.flush());
+                                s
+                            } else {
+                                safe_piece
+                            };
+                            let send_ok = entry
+                                .tx
+                                .send(StreamDelta {
+                                    text: emit_text,
+                                    token_id: Some(token_id),
+                                    finish_reason: eff_finish.clone(),
+                                    prompt_tokens,
+                                    completion_tokens,
+                                    ttft_ms,
+                                    logprob,
+                                })
+                                .is_ok();
+                            if hit_stop_str || !send_ok {
+                                if hit_stop_str && eff_finish.is_some() {
+                                    // Notify engine to cancel & free KV if max_tokens wasn't already hit
+                                    let _ = cmd_tx_out.send(EngineCmd::CancelSeq(seq_id));
+                                } else if !send_ok {
+                                    let _ = cmd_tx_out.send(EngineCmd::CancelSeq(seq_id));
+                                }
+                                entries.remove(&seq_id);
+                            } else if eff_finish.is_some() {
+                                entries.remove(&seq_id);
+                            }
+                        }
+                        OutputMsg::Error {
+                            seq_id,
+                            prompt_tokens,
+                            completion_tokens,
+                            reason,
+                        } => {
+                            if let Some(entry) = entries.remove(&seq_id) {
+                                let _ = entry.tx.send(StreamDelta {
+                                    text: String::new(),
+                                    token_id: None,
+                                    finish_reason: Some(reason),
+                                    prompt_tokens,
+                                    completion_tokens,
+                                    ttft_ms: None,
+                                    logprob: None,
+                                });
+                            }
+                        }
+                        OutputMsg::Remove(seq_id) => {
+                            entries.remove(&seq_id);
+                        }
+                        OutputMsg::Shutdown => break,
+                    }
+                }
+            })
+            .map_err(|e| RinferError::BackendError(format!("spawn output loop: {e}")))?;
 
         let backend_handle = Arc::clone(executor.primary_backend());
+        let cfg_reload = cfg.clone();
         let worker_thread = std::thread::Builder::new()
             .name("rinfer-engine-loop".into())
             .spawn(move || {
@@ -552,8 +764,30 @@ impl InferenceEngine {
                     let pool = de.kv_pool();
                     rinfer_kv::KvCacheManager::new(pool.num_blocks, pool.block_size, true)
                 });
-                let mut decoders: HashMap<u64, StreamingDecoder<'_>> = HashMap::new();
                 let spec_cfg = cfg.speculative.clone();
+
+                let cancel_sequence = |sid: u64,
+                                       sched: &mut ContinuousScheduler,
+                                       exec: &mut dyn ModelExecutor,
+                                       dkv_opt: &mut Option<rinfer_kv::KvCacheManager>,
+                                       dexec_opt: &mut Option<Box<dyn ModelExecutor>>| {
+                    if let Some(pos) = sched.running.iter().position(|s| s.seq_id == sid) {
+                        sched.running.remove(pos);
+                    }
+                    if let Some(pos) = sched.waiting.iter().position(|s| s.seq_id == sid) {
+                        sched.waiting.remove(pos);
+                    }
+                    if let Some(pos) = sched.swapped.iter().position(|s| s.seq_id == sid) {
+                        sched.swapped.remove(pos);
+                    }
+                    sched.kv_mgr.free_sequence(sid);
+                    exec.free_seq_state(sid);
+                    if let (Some(dkv), Some(de)) = (dkv_opt.as_mut(), dexec_opt.as_deref_mut()) {
+                        dkv.free_sequence(sid);
+                        de.free_seq_state(sid);
+                    }
+                    let _ = out_tx.send(OutputMsg::Remove(sid));
+                };
 
                 loop {
                     if scheduler.is_idle() {
@@ -570,7 +804,11 @@ impl InferenceEngine {
                                         &metrics_bg,
                                     );
                                 } else {
-                                    decoders.insert(seq.seq_id, StreamingDecoder::new(&tok_bg));
+                                    let _ = out_tx.send(OutputMsg::Register {
+                                        seq_id: seq.seq_id,
+                                        stop_words: seq.params.stop.clone(),
+                                        tx: seq.tx.clone(),
+                                    });
                                     scheduler.enqueue(seq);
                                 }
                             }
@@ -578,7 +816,71 @@ impl InferenceEngine {
                                 let _ = reply.send(executor.embed_tokens_f32(&ids));
                                 continue;
                             }
-                            Some(EngineCmd::Shutdown) | None => break,
+                            Some(EngineCmd::CancelSeq(sid)) => {
+                                cancel_sequence(
+                                    sid,
+                                    &mut scheduler,
+                                    executor.as_mut(),
+                                    &mut draft_kv_mgr,
+                                    &mut draft_executor,
+                                );
+                                continue;
+                            }
+                            Some(EngineCmd::Sleep { level, reply }) => {
+                                sleeping_bg.store(true, Ordering::Relaxed);
+                                scheduler.kv_mgr.clear_prefix_cache();
+                                if let Some(dkv) = draft_kv_mgr.as_mut() {
+                                    dkv.clear_prefix_cache();
+                                }
+                                if level >= 2 {
+                                    executor.release_scratchpad();
+                                    executor.primary_backend().clear_captured_graphs();
+                                    if let Some(de) = draft_executor.as_deref_mut() {
+                                        de.release_scratchpad();
+                                        de.primary_backend().clear_captured_graphs();
+                                    }
+                                }
+                                let _ = reply.send(Ok(()));
+                                continue;
+                            }
+                            Some(EngineCmd::WakeUp { reply }) => {
+                                sleeping_bg.store(false, Ordering::Relaxed);
+                                let _ = reply.send(Ok(()));
+                                continue;
+                            }
+                            Some(EngineCmd::ReloadWeights { model, reply }) => {
+                                let target = model.or_else(|| {
+                                    if cfg_reload.model.is_empty() {
+                                        None
+                                    } else {
+                                        Some(cfg_reload.model.clone())
+                                    }
+                                });
+                                let res = if let Some(m_spec) = target {
+                                    reload_single_executor(&m_spec, &cfg_reload).map(|new_exec| {
+                                        let np = new_exec.kv_pool();
+                                        scheduler = ContinuousScheduler::new(
+                                            cfg_reload.max_num_seqs,
+                                            cfg_reload.max_num_batched_tokens,
+                                            np.num_blocks,
+                                            np.block_size,
+                                            cfg_reload.enable_prefix_cache,
+                                        );
+                                        executor = new_exec;
+                                    })
+                                } else {
+                                    scheduler.kv_mgr.clear_prefix_cache();
+                                    executor.release_scratchpad();
+                                    executor.primary_backend().clear_captured_graphs();
+                                    Ok(())
+                                };
+                                let _ = reply.send(res);
+                                continue;
+                            }
+                            Some(EngineCmd::Shutdown) | None => {
+                                let _ = out_tx.send(OutputMsg::Shutdown);
+                                break;
+                            }
                         }
                     }
                     while let Ok(cmd) = cmd_rx.try_recv() {
@@ -595,14 +897,77 @@ impl InferenceEngine {
                                         &metrics_bg,
                                     );
                                 } else {
-                                    decoders.insert(seq.seq_id, StreamingDecoder::new(&tok_bg));
+                                    let _ = out_tx.send(OutputMsg::Register {
+                                        seq_id: seq.seq_id,
+                                        stop_words: seq.params.stop.clone(),
+                                        tx: seq.tx.clone(),
+                                    });
                                     scheduler.enqueue(seq);
                                 }
                             }
                             EngineCmd::EmbedTokens(ids, reply) => {
                                 let _ = reply.send(executor.embed_tokens_f32(&ids));
                             }
-                            EngineCmd::Shutdown => return,
+                            EngineCmd::CancelSeq(sid) => {
+                                cancel_sequence(
+                                    sid,
+                                    &mut scheduler,
+                                    executor.as_mut(),
+                                    &mut draft_kv_mgr,
+                                    &mut draft_executor,
+                                );
+                            }
+                            EngineCmd::Sleep { level, reply } => {
+                                sleeping_bg.store(true, Ordering::Relaxed);
+                                scheduler.kv_mgr.clear_prefix_cache();
+                                if level >= 2 {
+                                    executor.release_scratchpad();
+                                    executor.primary_backend().clear_captured_graphs();
+                                }
+                                let _ = reply.send(Ok(()));
+                            }
+                            EngineCmd::WakeUp { reply } => {
+                                sleeping_bg.store(false, Ordering::Relaxed);
+                                let _ = reply.send(Ok(()));
+                            }
+                            EngineCmd::ReloadWeights { model, reply } => {
+                                if !scheduler.is_idle() {
+                                    let _ = reply.send(Err(RinferError::InvalidArgument(
+                                        "cannot reload weights while sequences are active".into(),
+                                    )));
+                                } else {
+                                    let target = model.or_else(|| {
+                                        if cfg_reload.model.is_empty() {
+                                            None
+                                        } else {
+                                            Some(cfg_reload.model.clone())
+                                        }
+                                    });
+                                    let res = if let Some(m_spec) = target {
+                                        reload_single_executor(&m_spec, &cfg_reload).map(|new_exec| {
+                                            let np = new_exec.kv_pool();
+                                            scheduler = ContinuousScheduler::new(
+                                                cfg_reload.max_num_seqs,
+                                                cfg_reload.max_num_batched_tokens,
+                                                np.num_blocks,
+                                                np.block_size,
+                                                cfg_reload.enable_prefix_cache,
+                                            );
+                                            executor = new_exec;
+                                        })
+                                    } else {
+                                        scheduler.kv_mgr.clear_prefix_cache();
+                                        executor.release_scratchpad();
+                                        executor.primary_backend().clear_captured_graphs();
+                                        Ok(())
+                                    };
+                                    let _ = reply.send(res);
+                                }
+                            }
+                            EngineCmd::Shutdown => {
+                                let _ = out_tx.send(OutputMsg::Shutdown);
+                                return;
+                            }
                         }
                     }
 
@@ -626,7 +991,7 @@ impl InferenceEngine {
                             executor.as_mut(),
                             &mut draft_executor,
                             &mut draft_kv_mgr,
-                            &mut decoders,
+                            &out_tx,
                             &tok_bg,
                             &eos_ids,
                             vocab_size,
@@ -642,7 +1007,6 @@ impl InferenceEngine {
                                     dkv.free_sequence(sid);
                                     de.free_seq_state(sid);
                                 }
-                                decoders.remove(&sid);
                             }
                             *metrics_bg.kv_stats.write() = scheduler.kv_mgr.stats();
                             continue;
@@ -720,18 +1084,14 @@ impl InferenceEngine {
                         Err(e) => {
                             tracing::error!("forward_batch error: {e}");
                             for seq in scheduler.running.drain(..) {
-                                let _ = seq.tx.send(StreamDelta {
-                                    text: String::new(),
-                                    token_id: None,
-                                    finish_reason: Some(format!("error: {e}")),
+                                let _ = out_tx.send(OutputMsg::Error {
+                                    seq_id: seq.seq_id,
                                     prompt_tokens: seq.prompt_tokens.len(),
                                     completion_tokens: seq.generated_tokens.len(),
-                                    ttft_ms: None,
-                                    logprob: None,
+                                    reason: format!("error: {e}"),
                                 });
                                 scheduler.kv_mgr.free_sequence(seq.seq_id);
                                 executor.free_seq_state(seq.seq_id);
-                                decoders.remove(&seq.seq_id);
                             }
                             continue;
                         }
@@ -759,11 +1119,11 @@ impl InferenceEngine {
                         if all_greedy {
                             seq.sampler.record_token(next_tok);
                         }
-                        if emit_token_for_sequence(
+                        if emit_token_async(
                             seq,
                             next_tok,
                             lp_meta,
-                            decoders.get_mut(sid),
+                            &out_tx,
                             &tok_bg,
                             &eos_ids,
                             &metrics_bg,
@@ -778,7 +1138,6 @@ impl InferenceEngine {
                         }
                         scheduler.kv_mgr.free_sequence(sid);
                         executor.free_seq_state(sid);
-                        decoders.remove(&sid);
                     }
                     *metrics_bg.kv_stats.write() = scheduler.kv_mgr.stats();
                 }
@@ -795,10 +1154,12 @@ impl InferenceEngine {
                 diffusion,
                 diffusion_model_name: None,
                 metrics,
+                sleeping,
                 cmd_tx: Some(cmd_tx),
                 next_seq_id: Arc::new(AtomicU64::new(1)),
             },
             worker_thread: Some(worker_thread),
+            output_thread: Some(output_thread),
         })
     }
 
@@ -814,10 +1175,12 @@ impl InferenceEngine {
                 diffusion: Some(diffusion),
                 diffusion_model_name: Some(model_name),
                 metrics: Arc::new(EngineMetrics::default()),
+                sleeping: Arc::new(AtomicBool::new(false)),
                 cmd_tx: None,
                 next_seq_id: Arc::new(AtomicU64::new(1)),
             },
             worker_thread: None,
+            output_thread: None,
         }
     }
 }
@@ -828,7 +1191,87 @@ impl Drop for InferenceEngine {
         if let Some(h) = self.worker_thread.take() {
             let _ = h.join();
         }
+        if let Some(h) = self.output_thread.take() {
+            let _ = h.join();
+        }
     }
+}
+
+fn reload_single_executor(
+    model_spec: &str,
+    cfg: &EngineConfig,
+) -> Result<Box<dyn ModelExecutor>> {
+    let resolved = resolve_model_path_with_download(model_spec, cfg.auto_download)?;
+    let source = WeightSource::open(&resolved)?;
+    let model_cfg = match &resolved {
+        ResolvedModel::SafetensorsDir(dir) => ModelConfig::from_hf_dir(dir, Some(&source))?,
+        ResolvedModel::GgufFile(_) => match &source {
+            WeightSource::Gguf { archive } => ModelConfig::from_gguf(archive)?,
+            _ => unreachable!(),
+        },
+    };
+    Ok(Box::new(SingleDeviceExecutor::new(
+        model_cfg,
+        &source,
+        cfg.device,
+        cfg.kv_dtype,
+        cfg.gpu_memory_utilization,
+        cfg.max_kv_blocks,
+    )?))
+}
+
+fn emit_token_async(
+    seq: &mut ActiveSequence,
+    next_tok: u32,
+    lp_meta: Option<TokenLogprob>,
+    out_tx: &std::sync::mpsc::Sender<OutputMsg>,
+    tok: &RinferTokenizer,
+    eos_ids: &[u32],
+    metrics: &Arc<EngineMetrics>,
+) -> bool {
+    let now = std::time::Instant::now();
+    let ttft_ms = if seq.first_token_at.is_none() {
+        seq.first_token_at = Some(now);
+        let ms = now.duration_since(seq.admitted_at).as_secs_f64() * 1000.0;
+        metrics
+            .ttft_ms_sum_x1000
+            .fetch_add((ms * 1000.0) as u64, Ordering::Relaxed);
+        metrics.ttft_count.fetch_add(1, Ordering::Relaxed);
+        Some(ms)
+    } else {
+        None
+    };
+
+    let is_eos = eos_ids.contains(&next_tok) || seq.params.stop_token_ids.contains(&next_tok);
+    if !is_eos {
+        seq.generated_tokens.push(next_tok);
+        metrics.generated_tokens_total.fetch_add(1, Ordering::Relaxed);
+        if let Some(g) = seq.guided.as_mut() {
+            let guide_piece = tok.decode_token_piece(next_tok);
+            g.advance(&guide_piece);
+        }
+    }
+
+    let finish_reason = if is_eos {
+        Some("stop".into())
+    } else if seq.generated_tokens.len() >= seq.params.max_tokens {
+        Some("length".into())
+    } else {
+        None
+    };
+
+    let _ = out_tx.send(OutputMsg::Token {
+        seq_id: seq.seq_id,
+        token_id: next_tok,
+        prompt_tokens: seq.prompt_tokens.len(),
+        completion_tokens: seq.generated_tokens.len(),
+        ttft_ms,
+        logprob: lp_meta,
+        finish_reason: finish_reason.clone(),
+        is_eos,
+    });
+
+    finish_reason.is_some()
 }
 
 fn emit_token_for_sequence(
@@ -916,14 +1359,14 @@ fn emit_token_for_sequence(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn try_speculative_decode_step<'t>(
+fn try_speculative_decode_step(
     spec_cfg: &SpeculativeConfig,
     scheduler: &mut ContinuousScheduler,
     executor: &mut dyn ModelExecutor,
     draft_executor: &mut Option<Box<dyn ModelExecutor>>,
     draft_kv_mgr: &mut Option<rinfer_kv::KvCacheManager>,
-    decoders: &mut HashMap<u64, StreamingDecoder<'t>>,
-    tok: &'t RinferTokenizer,
+    out_tx: &std::sync::mpsc::Sender<OutputMsg>,
+    tok: &RinferTokenizer,
     eos_ids: &[u32],
     vocab_size: usize,
     metrics: &Arc<EngineMetrics>,
@@ -1183,16 +1626,13 @@ fn try_speculative_decode_step<'t>(
 
     let mut finished = false;
     let seq = &mut scheduler.running[0];
-    let dec = decoders.get_mut(&seq_id);
-    // Use temporary refcell-free borrow via sequential calls:
-    let mut dec_opt = dec;
     for tok_id in res.emitted_tokens {
         seq.sampler.record_token(tok_id);
-        let stop = emit_token_for_sequence(
+        let stop = emit_token_async(
             seq,
             tok_id,
             None,
-            dec_opt.as_deref_mut(),
+            out_tx,
             tok,
             eos_ids,
             metrics,

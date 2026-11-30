@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 /// Rotary Position Embedding pairing convention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RopeStyle {
-    /// Pair `(x[i], x[i + head_dim/2])` — used by Llama, Qwen2, Qwen3, Mistral, Gemma.
+    /// Pair `(x[i], x[i + head_dim/2])` - used by Llama, Qwen2, Qwen3, Mistral, Gemma.
     NeoX,
-    /// Interleaved `(x[2*i], x[2*i + 1])` — used by GPT-J / older models.
+    /// Interleaved `(x[2*i], x[2*i + 1])` - used by GPT-J / older models.
     GptJ,
 }
 
@@ -288,4 +288,58 @@ pub trait ComputeBackend: Send + Sync {
         eps: f32,
         out: &mut Tensor,
     ) -> Result<()>;
+
+    // ---- Zero-alloc & W8A8 & MoE & Graph extensions (Milestone 2) ----
+
+    /// Writes `bytes` in place into an existing contiguous device tensor without reallocating.
+    fn write_host_bytes(&self, dst: &mut Tensor, bytes: &[u8]) -> Result<()>;
+
+    /// Zeroes `tensor` storage in place on device.
+    fn zero_fill(&self, tensor: &mut Tensor) -> Result<()>;
+
+    /// Accumulates weighted rows in place: `dst[indices[r], :] += weights[r] * src[r, :]`.
+    fn scatter_add_weighted(
+        &self,
+        src: &Tensor,
+        indices: &Tensor,
+        weights: &Tensor,
+        dst: &mut Tensor,
+    ) -> Result<()>;
+
+    /// Dynamic per-token FP8 E4M3 quantization: `out_scales[m] = max(amax(x[m])/448, 1e-12)`.
+    fn quantize_fp8_per_token(
+        &self,
+        x: &Tensor,
+        out_fp8: &mut Tensor,
+        out_scales: &mut Tensor,
+    ) -> Result<()>;
+
+    /// W8A8 FP8 E4M3 matmul: `out[m, n] = a_scales[m] * sum_k fp8(a_fp8[m, k]) * fp8(w_fp8[n, k]) * w_scale_inv[...]`.
+    fn matmul_fp8_w8a8(
+        &self,
+        a_fp8: &Tensor,
+        a_scales: &Tensor,
+        w_fp8: &Tensor,
+        w_scale_inv: &Tensor,
+        block_size: [usize; 2],
+        out: &mut Tensor,
+    ) -> Result<()>;
+
+    // ---- CUDA Graph capture / replay hooks ----
+    fn supports_cuda_graphs(&self) -> bool {
+        false
+    }
+    fn begin_graph_capture(&self) -> Result<()> {
+        Ok(())
+    }
+    fn end_graph_capture(&self, _key: u64) -> Result<bool> {
+        Ok(false)
+    }
+    fn replay_graph(&self, _key: u64) -> Result<bool> {
+        Ok(false)
+    }
+    fn has_captured_graph(&self, _key: u64) -> bool {
+        false
+    }
+    fn clear_captured_graphs(&self) {}
 }

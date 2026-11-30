@@ -88,6 +88,9 @@ pub fn build_router_with_auth(engine: EngineHandle, api_key: Option<String>) -> 
         .route("/v1/batches/{id}/cancel", post(cancel_batch))
         .route("/tokenize", post(tokenize_endpoint))
         .route("/detokenize", post(detokenize_endpoint))
+        .route("/sleep", post(sleep_endpoint))
+        .route("/wake_up", post(wake_up_endpoint))
+        .route("/v1/weights/reload", post(reload_weights_endpoint))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
@@ -1093,5 +1096,44 @@ async fn cancel_batch(State(st): State<AppState>, AxumPath(id): AxumPath<String>
             Json(job.clone()).into_response()
         }
         None => err_resp(StatusCode::NOT_FOUND, format!("unknown batch {id}")),
+    }
+}
+
+#[derive(serde::Deserialize, Default)]
+struct SleepRequest {
+    level: Option<u8>,
+}
+
+async fn sleep_endpoint(
+    State(st): State<AppState>,
+    body: Option<Json<SleepRequest>>,
+) -> Response {
+    let level = body.and_then(|b| b.0.level).unwrap_or(1);
+    match st.engine.sleep(level) {
+        Ok(()) => Json(serde_json::json!({ "status": "sleeping", "level": level })).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn wake_up_endpoint(State(st): State<AppState>) -> Response {
+    match st.engine.wake_up() {
+        Ok(()) => Json(serde_json::json!({ "status": "awake" })).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(serde::Deserialize, Default)]
+struct ReloadWeightsRequest {
+    model: Option<String>,
+}
+
+async fn reload_weights_endpoint(
+    State(st): State<AppState>,
+    body: Option<Json<ReloadWeightsRequest>>,
+) -> Response {
+    let model = body.and_then(|b| b.0.model);
+    match st.engine.reload_weights(model) {
+        Ok(()) => Json(serde_json::json!({ "status": "reloaded" })).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }

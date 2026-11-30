@@ -95,6 +95,7 @@ pub trait ModelExecutor: Send {
     fn swap_out_seq(&mut self, seq_id: u64, blocks: &[u32]) -> Result<()>;
     fn swap_in_seq(&mut self, seq_id: u64, blocks: &[u32]) -> Result<()>;
     fn free_seq_state(&mut self, seq_id: u64);
+    fn release_scratchpad(&mut self) {}
 }
 
 pub struct SingleDeviceExecutor {
@@ -194,6 +195,9 @@ impl ModelExecutor for SingleDeviceExecutor {
     fn free_seq_state(&mut self, seq_id: u64) {
         self.kv_pool.hybrid_states.remove_seq(seq_id);
         self.swapped_blocks.remove(&seq_id);
+    }
+    fn release_scratchpad(&mut self) {
+        self.model.release_scratchpad();
     }
 }
 

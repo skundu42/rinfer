@@ -586,4 +586,144 @@ mod metal_parity {
             assert_eq!(c_ids, m_ids, "argmax mismatch for dt={dt}");
         }
     }
+
+    #[test]
+    fn parity_m2_flash_prefill_w8a8_moe_and_512d() {
+        let cpu = CpuBackend::new();
+        let mtl = MetalBackend::new(0).unwrap();
+
+        // 1. Packed multi-sequence FlashPagedAttention prefill (crossing BQ=8 boundary, prefix cache, sliding window)
+        for head_dim in [64usize, 128, 256, 512] {
+            let num_q_heads = 4usize;
+            let num_kv_heads = 2usize;
+            let block_size = 16usize;
+            // Seq 0: prefix 4 + query 11 = 15 tokens; Seq 1: prefix 0 + query 7 = 7 tokens -> total_q = 18
+            let seq0_len = 15usize;
+            let seq1_len = 7usize;
+            let num_blocks = 2usize;
+            let slots0: Vec<i32> = (0..seq0_len as i32).collect();
+            let slots1: Vec<i32> = (16..16 + seq1_len as i32).collect();
+            let mut all_slots = slots0.clone();
+            all_slots.extend_from_slice(&slots1);
+
+            let total_kv = seq0_len + seq1_len;
+            let k_data: Vec<f32> = (0..total_kv * num_kv_heads * head_dim)
+                .map(|i| (((i * 17) % 23) as f32 - 11.0) * 0.05)
+                .collect();
+            let v_data: Vec<f32> = (0..total_kv * num_kv_heads * head_dim)
+                .map(|i| (((i * 13) % 19) as f32 - 9.0) * 0.05)
+                .collect();
+
+            // Queries cover seq0 tokens [4..15] (11 tokens) and seq1 tokens [0..7] (7 tokens) => total_q = 18
+            let total_q = 18usize;
+            let q_data: Vec<f32> = (0..total_q * num_q_heads * head_dim)
+                .map(|i| (((i * 7) % 11) as f32 - 5.0) * 0.1)
+                .collect();
+            let bt = [0i32, 1i32]; // 2 seqs, max_blocks = 1
+            let qs = [0i32, 11, 18];
+            let sl = [15i32, 7];
+            let scale = 1.0 / (head_dim as f32).sqrt();
+
+            for kv_dt in [DType::BF16, DType::F16] {
+                let mut c_kc = cpu
+                    .alloc_zeros(Shape::from_dims(&[num_blocks, num_kv_heads, block_size, head_dim]), kv_dt)
+                    .unwrap();
+                let mut c_vc = cpu
+                    .alloc_zeros(Shape::from_dims(&[num_blocks, num_kv_heads, block_size, head_dim]), kv_dt)
+                    .unwrap();
+                let ck = upload_f32_as(&cpu, &k_data, &[total_kv, num_kv_heads, head_dim], kv_dt);
+                let cv = upload_f32_as(&cpu, &v_data, &[total_kv, num_kv_heads, head_dim], kv_dt);
+                let c_slots = cpu
+                    .from_host_bytes(bytemuck::cast_slice(&all_slots), Shape::from_dims(&[total_kv]), DType::I32)
+                    .unwrap();
+                cpu.reshape_and_cache(&ck, &cv, &mut c_kc, &mut c_vc, &c_slots, None).unwrap();
+
+                let cq = upload_f32_as(&cpu, &q_data, &[total_q, num_q_heads, head_dim], kv_dt);
+                let c_bt = cpu.from_host_bytes(bytemuck::cast_slice(&bt), Shape::from_dims(&[2, 1]), DType::I32).unwrap();
+                let c_qs = cpu.from_host_bytes(bytemuck::cast_slice(&qs), Shape::from_dims(&[3]), DType::I32).unwrap();
+                let c_sl = cpu.from_host_bytes(bytemuck::cast_slice(&sl), Shape::from_dims(&[2]), DType::I32).unwrap();
+                let mut c_out = cpu.alloc_zeros(Shape::from_dims(&[total_q, num_q_heads, head_dim]), kv_dt).unwrap();
+                cpu.paged_attention_prefill(&cq, &c_kc, &c_vc, &c_bt, &c_qs, &c_sl, scale, Some(8), Some(20.0), None, &mut c_out).unwrap();
+
+                mtl.begin_step().unwrap();
+                let mut m_kc = mtl
+                    .alloc_zeros(Shape::from_dims(&[num_blocks, num_kv_heads, block_size, head_dim]), kv_dt)
+                    .unwrap();
+                let mut m_vc = mtl
+                    .alloc_zeros(Shape::from_dims(&[num_blocks, num_kv_heads, block_size, head_dim]), kv_dt)
+                    .unwrap();
+                let mk = upload_f32_as(&mtl, &k_data, &[total_kv, num_kv_heads, head_dim], kv_dt);
+                let mv = upload_f32_as(&mtl, &v_data, &[total_kv, num_kv_heads, head_dim], kv_dt);
+                let m_slots = mtl
+                    .from_host_bytes(bytemuck::cast_slice(&all_slots), Shape::from_dims(&[total_kv]), DType::I32)
+                    .unwrap();
+                mtl.reshape_and_cache(&mk, &mv, &mut m_kc, &mut m_vc, &m_slots, None).unwrap();
+
+                let mq = upload_f32_as(&mtl, &q_data, &[total_q, num_q_heads, head_dim], kv_dt);
+                let m_bt = mtl.from_host_bytes(bytemuck::cast_slice(&bt), Shape::from_dims(&[2, 1]), DType::I32).unwrap();
+                let m_qs = mtl.from_host_bytes(bytemuck::cast_slice(&qs), Shape::from_dims(&[3]), DType::I32).unwrap();
+                let m_sl = mtl.from_host_bytes(bytemuck::cast_slice(&sl), Shape::from_dims(&[2]), DType::I32).unwrap();
+                let mut m_out = mtl.alloc_zeros(Shape::from_dims(&[total_q, num_q_heads, head_dim]), kv_dt).unwrap();
+                mtl.paged_attention_prefill(&mq, &m_kc, &m_vc, &m_bt, &m_qs, &m_sl, scale, Some(8), Some(20.0), None, &mut m_out).unwrap();
+                mtl.end_step_and_sync().unwrap();
+
+                let diff = max_abs_diff(&cpu, &mtl, &c_out, &m_out);
+                assert!(diff < 0.03, "flash prefill mismatch hd={head_dim} dt={kv_dt} diff={diff}");
+            }
+        }
+
+        // 2. full_attention at head_dim = 512 (Gemma 4 global attention parity)
+        let fq: Vec<f32> = (0..1 * 4 * 2 * 512).map(|i| ((i % 13) as f32 - 6.0) * 0.02).collect();
+        let c_fq = upload_f32_as(&cpu, &fq, &[1, 4, 2, 512], DType::F32);
+        let m_fq = upload_f32_as(&mtl, &fq, &[1, 4, 2, 512], DType::F32);
+        let mut c_fa = cpu.alloc_zeros(Shape::from_dims(&[1, 4, 2, 512]), DType::F32).unwrap();
+        let mut m_fa = mtl.alloc_zeros(Shape::from_dims(&[1, 4, 2, 512]), DType::F32).unwrap();
+        cpu.full_attention(&c_fq, &c_fq, &c_fq, 1.0 / (512.0f32).sqrt(), true, &mut c_fa).unwrap();
+        mtl.full_attention(&m_fq, &m_fq, &m_fq, 1.0 / (512.0f32).sqrt(), true, &mut m_fa).unwrap();
+        assert!(max_abs_diff(&cpu, &mtl, &c_fa, &m_fa) < 1e-4);
+
+        // 3. W8A8 dynamic FP8 quantize + matmul_fp8_w8a8 + write_host_bytes + scatter_add_weighted
+        let (m, k, n) = (4usize, 64usize, 32usize);
+        let a_data: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.03).sin()).collect();
+        let w_raw: Vec<u8> = (0..n * k).map(|i| rinfer_core::dtype::f32_to_e4m3((((i % 11) as f32) - 5.0) * 0.25)).collect();
+        let ws_data: Vec<f32> = (0..n).map(|i| 0.5 + (i as f32) * 0.01).collect();
+
+        let c_a = upload_f32_as(&cpu, &a_data, &[m, k], DType::BF16);
+        let mut c_afp8 = cpu.alloc(Shape::from_dims(&[m, k]), DType::F8E4M3).unwrap();
+        let mut c_asc = cpu.alloc(Shape::from_dims(&[m]), DType::F32).unwrap();
+        cpu.quantize_fp8_per_token(&c_a, &mut c_afp8, &mut c_asc).unwrap();
+        let c_w = cpu.from_host_bytes(&w_raw, Shape::from_dims(&[n, k]), DType::F8E4M3).unwrap();
+        let c_ws = cpu.from_host_bytes(bytemuck::cast_slice(&ws_data), Shape::from_dims(&[n]), DType::F32).unwrap();
+        let mut c_mm = cpu.alloc_zeros(Shape::from_dims(&[m, n]), DType::BF16).unwrap();
+        cpu.matmul_fp8_w8a8(&c_afp8, &c_asc, &c_w, &c_ws, [0, 0], &mut c_mm).unwrap();
+
+        let mut m_a = upload_f32_as(&mtl, &a_data, &[m, k], DType::BF16);
+        // Also exercise in-place write_host_bytes
+        mtl.write_host_bytes(&mut m_a, &cpu.copy_to_host(&c_a).unwrap()).unwrap();
+        let mut m_afp8 = mtl.alloc(Shape::from_dims(&[m, k]), DType::F8E4M3).unwrap();
+        let mut m_asc = mtl.alloc(Shape::from_dims(&[m]), DType::F32).unwrap();
+        mtl.quantize_fp8_per_token(&m_a, &mut m_afp8, &mut m_asc).unwrap();
+        let m_w = mtl.from_host_bytes(&w_raw, Shape::from_dims(&[n, k]), DType::F8E4M3).unwrap();
+        let m_ws = mtl.from_host_bytes(bytemuck::cast_slice(&ws_data), Shape::from_dims(&[n]), DType::F32).unwrap();
+        let mut m_mm = mtl.alloc_zeros(Shape::from_dims(&[m, n]), DType::BF16).unwrap();
+        mtl.matmul_fp8_w8a8(&m_afp8, &m_asc, &m_w, &m_ws, [0, 0], &mut m_mm).unwrap();
+        assert!(max_abs_diff(&cpu, &mtl, &c_mm, &m_mm) < 0.05);
+
+        // scatter_add_weighted parity
+        let idx = [2u32, 0u32];
+        let wts = [0.75f32, 0.25f32];
+        let src_vals: Vec<f32> = (0..2 * n).map(|i| (i as f32) * 0.1).collect();
+        let c_src = upload_f32_as(&cpu, &src_vals, &[2, n], DType::F32);
+        let c_idx = cpu.from_host_bytes(bytemuck::cast_slice(&idx), Shape::from_dims(&[2]), DType::U32).unwrap();
+        let c_wt = cpu.from_host_bytes(bytemuck::cast_slice(&wts), Shape::from_dims(&[2]), DType::F32).unwrap();
+        cpu.zero_fill(&mut c_mm).unwrap();
+        cpu.scatter_add_weighted(&c_src, &c_idx, &c_wt, &mut c_mm).unwrap();
+
+        let m_src = upload_f32_as(&mtl, &src_vals, &[2, n], DType::F32);
+        let m_idx = mtl.from_host_bytes(bytemuck::cast_slice(&idx), Shape::from_dims(&[2]), DType::U32).unwrap();
+        let m_wt = mtl.from_host_bytes(bytemuck::cast_slice(&wts), Shape::from_dims(&[2]), DType::F32).unwrap();
+        mtl.zero_fill(&mut m_mm).unwrap();
+        mtl.scatter_add_weighted(&m_src, &m_idx, &m_wt, &mut m_mm).unwrap();
+        assert!(max_abs_diff(&cpu, &mtl, &c_mm, &m_mm) < 1e-2);
+    }
 }

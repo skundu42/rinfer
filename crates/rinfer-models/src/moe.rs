@@ -371,6 +371,9 @@ impl SparseMoE {
             return Ok(());
         }
 
+        // Clamped SwiGLU (GPT-OSS) uses host clamping if present; standard MoE runs 100% on device.
+        let use_host_fallback = self.swiglu_limit.is_some();
+
         let mut logits = b.alloc(Shape::new(&[t, ne])?, dt)?;
         self.router.forward(b, comm, x, &mut logits)?;
         let l_bytes = b.copy_to_host(&logits)?;
@@ -418,49 +421,106 @@ impl SparseMoE {
             }
         }
 
-        let mut acc = vec![0.0f32; t * h];
+        if use_host_fallback {
+            let mut acc = vec![0.0f32; t * h];
+            for (e, assign) in expert_assign.iter().enumerate() {
+                if assign.is_empty() {
+                    continue;
+                }
+                let idx_u32: Vec<u32> = assign.iter().map(|&(ti, _)| ti as u32).collect();
+                let idx_t = b.from_host_bytes(bytemuck::cast_slice(&idx_u32), Shape::new(&[assign.len()])?, DType::U32)?;
+                let mut sub_x = b.alloc(Shape::new(&[assign.len(), h])?, dt)?;
+                b.select_rows(x, &idx_t, &mut sub_x)?;
+                let sub_out = self.run_expert_mlp(&self.experts[e], b, comm, &sub_x)?;
+                let sub_b = b.copy_to_host(&sub_out)?;
+                for (row_i, &(ti, w)) in assign.iter().enumerate() {
+                    for hi in 0..h {
+                        acc[ti * h + hi] += w * read_f32_elem(&sub_b, row_i * h + hi, dt);
+                    }
+                }
+            }
+
+            if let Some((shared, gate_opt)) = &self.shared_expert {
+                let shared_out = self.run_expert_mlp(shared, b, comm, x)?;
+                let sh_b = b.copy_to_host(&shared_out)?;
+                let g_weights = if let Some(glin) = gate_opt {
+                    let mut gt = b.alloc(Shape::new(&[t, 1])?, dt)?;
+                    glin.forward(b, comm, x, &mut gt)?;
+                    let gb = b.copy_to_host(&gt)?;
+                    Some((0..t).map(|ti| 1.0 / (1.0 + (-read_f32_elem(&gb, ti, dt)).exp())).collect::<Vec<f32>>())
+                } else {
+                    None
+                };
+                for ti in 0..t {
+                    let gw = g_weights.as_ref().map_or(1.0, |v| v[ti]);
+                    for hi in 0..h {
+                        acc[ti * h + hi] += gw * read_f32_elem(&sh_b, ti * h + hi, dt);
+                    }
+                }
+            }
+
+            let mut out_bytes = vec![0u8; t * h * dt.size_bytes()];
+            for (i, &v) in acc.iter().enumerate() {
+                write_f32_elem(&mut out_bytes, i, dt, v);
+            }
+            let res = b.from_host_bytes(&out_bytes, Shape::new(&[t, h])?, dt)?;
+            b.copy_tensor(&res, out)?;
+            if self.tp_sharded && comm.world_size() > 1 {
+                comm.all_reduce_sum(b, out)?;
+            }
+            return Ok(());
+        }
+
+        // On-device scatter_add_weighted accumulation across all active experts (zero per-expert host copies)
+        b.zero_fill(out)?;
         for (e, assign) in expert_assign.iter().enumerate() {
             if assign.is_empty() {
                 continue;
             }
             let idx_u32: Vec<u32> = assign.iter().map(|&(ti, _)| ti as u32).collect();
-            let idx_t = b.from_host_bytes(bytemuck::cast_slice(&idx_u32), Shape::new(&[assign.len()])?, DType::U32)?;
+            let w_f32: Vec<f32> = assign.iter().map(|&(_, w)| w).collect();
+            let idx_t = b.from_host_bytes(
+                bytemuck::cast_slice(&idx_u32),
+                Shape::new(&[assign.len()])?,
+                DType::U32,
+            )?;
+            let w_t = b.from_host_bytes(
+                bytemuck::cast_slice(&w_f32),
+                Shape::new(&[assign.len()])?,
+                DType::F32,
+            )?;
             let mut sub_x = b.alloc(Shape::new(&[assign.len(), h])?, dt)?;
             b.select_rows(x, &idx_t, &mut sub_x)?;
             let sub_out = self.run_expert_mlp(&self.experts[e], b, comm, &sub_x)?;
-            let sub_b = b.copy_to_host(&sub_out)?;
-            for (row_i, &(ti, w)) in assign.iter().enumerate() {
-                for hi in 0..h {
-                    acc[ti * h + hi] += w * read_f32_elem(&sub_b, row_i * h + hi, dt);
-                }
-            }
+            b.scatter_add_weighted(&sub_out, &idx_t, &w_t, out)?;
         }
 
         if let Some((shared, gate_opt)) = &self.shared_expert {
             let shared_out = self.run_expert_mlp(shared, b, comm, x)?;
-            let sh_b = b.copy_to_host(&shared_out)?;
-            let g_weights = if let Some(glin) = gate_opt {
+            if let Some(glin) = gate_opt {
                 let mut gt = b.alloc(Shape::new(&[t, 1])?, dt)?;
                 glin.forward(b, comm, x, &mut gt)?;
                 let gb = b.copy_to_host(&gt)?;
-                Some((0..t).map(|ti| 1.0 / (1.0 + (-read_f32_elem(&gb, ti, dt)).exp())).collect::<Vec<f32>>())
+                let gw: Vec<f32> = (0..t)
+                    .map(|ti| 1.0 / (1.0 + (-read_f32_elem(&gb, ti, dt)).exp()))
+                    .collect();
+                let idx_u32: Vec<u32> = (0..t as u32).collect();
+                let idx_t = b.from_host_bytes(
+                    bytemuck::cast_slice(&idx_u32),
+                    Shape::new(&[t])?,
+                    DType::U32,
+                )?;
+                let w_t = b.from_host_bytes(
+                    bytemuck::cast_slice(&gw),
+                    Shape::new(&[t])?,
+                    DType::F32,
+                )?;
+                b.scatter_add_weighted(&shared_out, &idx_t, &w_t, out)?;
             } else {
-                None
-            };
-            for ti in 0..t {
-                let gw = g_weights.as_ref().map_or(1.0, |v| v[ti]);
-                for hi in 0..h {
-                    acc[ti * h + hi] += gw * read_f32_elem(&sh_b, ti * h + hi, dt);
-                }
+                b.add_inplace(out, &shared_out)?;
             }
         }
 
-        let mut out_bytes = vec![0u8; t * h * dt.size_bytes()];
-        for (i, &v) in acc.iter().enumerate() {
-            write_f32_elem(&mut out_bytes, i, dt, v);
-        }
-        let res = b.from_host_bytes(&out_bytes, Shape::new(&[t, h])?, dt)?;
-        b.copy_tensor(&res, out)?;
         if self.tp_sharded && comm.world_size() > 1 {
             comm.all_reduce_sum(b, out)?;
         }

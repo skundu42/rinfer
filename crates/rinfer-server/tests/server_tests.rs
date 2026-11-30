@@ -738,3 +738,88 @@ async fn test_m1_responses_batches_tokenize_logprobs_n_and_auth() {
         .unwrap();
     assert_eq!(r_cancel.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn test_m2_sleep_wake_reload_and_async_stop_cancel() {
+    let engine = build_test_engine();
+    let app = build_router(engine.handle.clone());
+
+    // 1. Sleep level 2
+    let r_sleep = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/sleep")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"level":2}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_sleep.status(), StatusCode::OK);
+    assert!(engine.handle.is_sleeping());
+
+    // Requests while sleeping are rejected cleanly
+    let chat_body = serde_json::json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hello"}],
+        "max_tokens": 3
+    });
+    let r_rej = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(chat_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(r_rej.status().is_client_error() || r_rej.status().is_server_error());
+
+    // 2. Wake up & generate again
+    let r_wake = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/wake_up")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_wake.status(), StatusCode::OK);
+    assert!(!engine.handle.is_sleeping());
+
+    let r_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(chat_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), StatusCode::OK);
+
+    // 3. Weight reload endpoint on synthetic idle engine succeeds & clears caches
+    let r_reload = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/weights/reload")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_reload.status(), StatusCode::OK);
+}

@@ -113,6 +113,92 @@ kernel void paged_attention_v1(
     float exp_sum = 0.0f;
     device const int* seq_bt = block_tables + seq * p.max_num_blocks;
 
+    if (p.kv_dtype == DTYPE_BF16 && p.head_dim <= 128u && (p.head_dim & 3u) == 0u) {
+        uint hd4 = p.head_dim >> 2;
+        bool active_lane = (lane < hd4);
+        float4 q4 = float4(0.0f);
+        if (active_lane) {
+            uint d0 = lane * 4u;
+            q4 = float4(
+                load_elem(Q, q_base + d0, p.q_dtype),
+                load_elem(Q, q_base + d0 + 1u, p.q_dtype),
+                load_elem(Q, q_base + d0 + 2u, p.q_dtype),
+                load_elem(Q, q_base + d0 + 3u, p.q_dtype)
+            );
+        }
+        float4 acc4 = float4(0.0f);
+        device const bfloat4* kc4 = reinterpret_cast<device const bfloat4*>(k_cache);
+        device const bfloat4* vc4 = reinterpret_cast<device const bfloat4*>(v_cache);
+        for (uint kv_pos = kv_start; kv_pos < ctx_len; kv_pos++) {
+            uint phys_blk = uint(seq_bt[kv_pos / p.block_size]);
+            uint blk_off = kv_pos % p.block_size;
+            uint kv_base4 = (((phys_blk * p.num_kv_heads + kvh) * p.block_size + blk_off) * p.head_dim) >> 2;
+            float pd = active_lane ? dot(q4, float4(kc4[kv_base4 + lane])) : 0.0f;
+            float logit = simd_sum(pd) * p.scale * p.k_scale;
+            if (p.logit_softcap > 0.0f) logit = p.logit_softcap * tanh(logit / p.logit_softcap);
+            float new_max = max(max_logit, logit);
+            float resc = isfinite(max_logit) ? exp(max_logit - new_max) : 0.0f;
+            float prob = exp(logit - new_max);
+            exp_sum = exp_sum * resc + prob;
+            if (active_lane) {
+                acc4 = acc4 * resc + prob * (float4(vc4[kv_base4 + lane]) * p.v_scale);
+            }
+            max_logit = new_max;
+        }
+        float inv = (exp_sum > 0.0f) ? (1.0f / exp_sum) : 0.0f;
+        if (active_lane) {
+            uint d0 = lane * 4u;
+            float4 outv = acc4 * inv;
+            store_elem(Out, q_base + d0, p.out_dtype, outv.x);
+            store_elem(Out, q_base + d0 + 1u, p.out_dtype, outv.y);
+            store_elem(Out, q_base + d0 + 2u, p.out_dtype, outv.z);
+            store_elem(Out, q_base + d0 + 3u, p.out_dtype, outv.w);
+        }
+        return;
+    } else if (p.kv_dtype == DTYPE_F16 && p.head_dim <= 128u && (p.head_dim & 3u) == 0u) {
+        uint hd4 = p.head_dim >> 2;
+        bool active_lane = (lane < hd4);
+        float4 q4 = float4(0.0f);
+        if (active_lane) {
+            uint d0 = lane * 4u;
+            q4 = float4(
+                load_elem(Q, q_base + d0, p.q_dtype),
+                load_elem(Q, q_base + d0 + 1u, p.q_dtype),
+                load_elem(Q, q_base + d0 + 2u, p.q_dtype),
+                load_elem(Q, q_base + d0 + 3u, p.q_dtype)
+            );
+        }
+        float4 acc4 = float4(0.0f);
+        device const half4* kc4 = reinterpret_cast<device const half4*>(k_cache);
+        device const half4* vc4 = reinterpret_cast<device const half4*>(v_cache);
+        for (uint kv_pos = kv_start; kv_pos < ctx_len; kv_pos++) {
+            uint phys_blk = uint(seq_bt[kv_pos / p.block_size]);
+            uint blk_off = kv_pos % p.block_size;
+            uint kv_base4 = (((phys_blk * p.num_kv_heads + kvh) * p.block_size + blk_off) * p.head_dim) >> 2;
+            float pd = active_lane ? dot(q4, float4(kc4[kv_base4 + lane])) : 0.0f;
+            float logit = simd_sum(pd) * p.scale * p.k_scale;
+            if (p.logit_softcap > 0.0f) logit = p.logit_softcap * tanh(logit / p.logit_softcap);
+            float new_max = max(max_logit, logit);
+            float resc = isfinite(max_logit) ? exp(max_logit - new_max) : 0.0f;
+            float prob = exp(logit - new_max);
+            exp_sum = exp_sum * resc + prob;
+            if (active_lane) {
+                acc4 = acc4 * resc + prob * (float4(vc4[kv_base4 + lane]) * p.v_scale);
+            }
+            max_logit = new_max;
+        }
+        float inv = (exp_sum > 0.0f) ? (1.0f / exp_sum) : 0.0f;
+        if (active_lane) {
+            uint d0 = lane * 4u;
+            float4 outv = acc4 * inv;
+            store_elem(Out, q_base + d0, p.out_dtype, outv.x);
+            store_elem(Out, q_base + d0 + 1u, p.out_dtype, outv.y);
+            store_elem(Out, q_base + d0 + 2u, p.out_dtype, outv.z);
+            store_elem(Out, q_base + d0 + 3u, p.out_dtype, outv.w);
+        }
+        return;
+    }
+
     if (p.kv_dtype == DTYPE_BF16) {
         device const bfloat* kc_bf = reinterpret_cast<device const bfloat*>(k_cache);
         device const bfloat* vc_bf = reinterpret_cast<device const bfloat*>(v_cache);
@@ -259,6 +345,102 @@ kernel void paged_attention_v2(
     float exp_sum = 0.0f;
     device const int* seq_bt = block_tables + seq * p.max_num_blocks;
 
+    if (p.kv_dtype == DTYPE_BF16 && p.head_dim <= 128u && (p.head_dim & 3u) == 0u) {
+        uint hd4 = p.head_dim >> 2;
+        bool active_lane = (lane < hd4);
+        float4 q4 = float4(0.0f);
+        if (active_lane) {
+            uint d0 = lane * 4u;
+            q4 = float4(
+                load_elem(Q, q_base + d0, p.q_dtype),
+                load_elem(Q, q_base + d0 + 1u, p.q_dtype),
+                load_elem(Q, q_base + d0 + 2u, p.q_dtype),
+                load_elem(Q, q_base + d0 + 3u, p.q_dtype)
+            );
+        }
+        float4 acc4 = float4(0.0f);
+        device const bfloat4* kc4 = reinterpret_cast<device const bfloat4*>(k_cache);
+        device const bfloat4* vc4 = reinterpret_cast<device const bfloat4*>(v_cache);
+        for (uint kv_pos = part_start; kv_pos < part_end; kv_pos++) {
+            uint phys_blk = uint(seq_bt[kv_pos / p.block_size]);
+            uint blk_off = kv_pos % p.block_size;
+            uint kv_base4 = (((phys_blk * p.num_kv_heads + kvh) * p.block_size + blk_off) * p.head_dim) >> 2;
+            float pd = active_lane ? dot(q4, float4(kc4[kv_base4 + lane])) : 0.0f;
+            float logit = simd_sum(pd) * p.scale * p.k_scale;
+            if (p.logit_softcap > 0.0f) logit = p.logit_softcap * tanh(logit / p.logit_softcap);
+            float new_max = max(max_logit, logit);
+            float resc = isfinite(max_logit) ? exp(max_logit - new_max) : 0.0f;
+            float prob = exp(logit - new_max);
+            exp_sum = exp_sum * resc + prob;
+            if (active_lane) {
+                acc4 = acc4 * resc + prob * (float4(vc4[kv_base4 + lane]) * p.v_scale);
+            }
+            max_logit = new_max;
+        }
+        if (lane == 0u) {
+            tmp_max[meta_idx] = max_logit;
+            tmp_sum[meta_idx] = exp_sum;
+        }
+        uint out_base = meta_idx * p.head_dim;
+        float inv = (exp_sum > 0.0f) ? (1.0f / exp_sum) : 0.0f;
+        if (active_lane) {
+            uint d0 = lane * 4u;
+            float4 outv = acc4 * inv;
+            tmp_out[out_base + d0] = outv.x;
+            tmp_out[out_base + d0 + 1u] = outv.y;
+            tmp_out[out_base + d0 + 2u] = outv.z;
+            tmp_out[out_base + d0 + 3u] = outv.w;
+        }
+        return;
+    } else if (p.kv_dtype == DTYPE_F16 && p.head_dim <= 128u && (p.head_dim & 3u) == 0u) {
+        uint hd4 = p.head_dim >> 2;
+        bool active_lane = (lane < hd4);
+        float4 q4 = float4(0.0f);
+        if (active_lane) {
+            uint d0 = lane * 4u;
+            q4 = float4(
+                load_elem(Q, q_base + d0, p.q_dtype),
+                load_elem(Q, q_base + d0 + 1u, p.q_dtype),
+                load_elem(Q, q_base + d0 + 2u, p.q_dtype),
+                load_elem(Q, q_base + d0 + 3u, p.q_dtype)
+            );
+        }
+        float4 acc4 = float4(0.0f);
+        device const half4* kc4 = reinterpret_cast<device const half4*>(k_cache);
+        device const half4* vc4 = reinterpret_cast<device const half4*>(v_cache);
+        for (uint kv_pos = part_start; kv_pos < part_end; kv_pos++) {
+            uint phys_blk = uint(seq_bt[kv_pos / p.block_size]);
+            uint blk_off = kv_pos % p.block_size;
+            uint kv_base4 = (((phys_blk * p.num_kv_heads + kvh) * p.block_size + blk_off) * p.head_dim) >> 2;
+            float pd = active_lane ? dot(q4, float4(kc4[kv_base4 + lane])) : 0.0f;
+            float logit = simd_sum(pd) * p.scale * p.k_scale;
+            if (p.logit_softcap > 0.0f) logit = p.logit_softcap * tanh(logit / p.logit_softcap);
+            float new_max = max(max_logit, logit);
+            float resc = isfinite(max_logit) ? exp(max_logit - new_max) : 0.0f;
+            float prob = exp(logit - new_max);
+            exp_sum = exp_sum * resc + prob;
+            if (active_lane) {
+                acc4 = acc4 * resc + prob * (float4(vc4[kv_base4 + lane]) * p.v_scale);
+            }
+            max_logit = new_max;
+        }
+        if (lane == 0u) {
+            tmp_max[meta_idx] = max_logit;
+            tmp_sum[meta_idx] = exp_sum;
+        }
+        uint out_base = meta_idx * p.head_dim;
+        float inv = (exp_sum > 0.0f) ? (1.0f / exp_sum) : 0.0f;
+        if (active_lane) {
+            uint d0 = lane * 4u;
+            float4 outv = acc4 * inv;
+            tmp_out[out_base + d0] = outv.x;
+            tmp_out[out_base + d0 + 1u] = outv.y;
+            tmp_out[out_base + d0 + 2u] = outv.z;
+            tmp_out[out_base + d0 + 3u] = outv.w;
+        }
+        return;
+    }
+
     if (p.kv_dtype == DTYPE_BF16) {
         device const bfloat* kc_bf = reinterpret_cast<device const bfloat*>(k_cache);
         device const bfloat* vc_bf = reinterpret_cast<device const bfloat*>(v_cache);
@@ -401,6 +583,184 @@ kernel void paged_attention_v2_reduce(
             float val = (global_sum > 0.0f) ? (acc / global_sum) : 0.0f;
             store_elem(Out, out_base + d, p.out_dtype, val);
         }
+    }
+}
+
+// Tiled FlashPagedAttention prefill for head_dim <= 128 && (head_dim % 4) == 0:
+// BQ = 8 query tokens per threadgroup (256 threads = 8 simdgroups), BKV = 16 KV tokens cached in shared mem.
+// Grid: (num_q_heads, ceil(total_q / 8), 1), Threadgroup: (256, 1, 1).
+// p.partition_size carries total_q.
+kernel void paged_attention_prefill_flash(
+    device const uchar* Q [[buffer(0)]],
+    device const uchar* k_cache [[buffer(1)]],
+    device const uchar* v_cache [[buffer(2)]],
+    device const int* block_tables [[buffer(3)]],
+    device const int* query_start_loc [[buffer(4)]],
+    device const int* seq_lens [[buffer(5)]],
+    device uchar* Out [[buffer(6)]],
+    constant PagedAttnParams& p [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint qh = tgid.x;
+    uint sg = tid >> 5;
+    uint lane = tid & 31u;
+    uint total_q = p.partition_size;
+    uint tok = tgid.y * 8u + sg;
+    if (qh >= p.num_q_heads) return;
+
+    threadgroup float K_tile[16 * 128];
+    threadgroup float V_tile[16 * 128];
+    threadgroup uint tg_seq[8];
+    threadgroup uint tg_qpos[8];
+
+    bool active = (tok < total_q);
+    uint seq = 0u;
+    uint q_pos = 0u;
+    if (active) {
+        for (uint s = 0u; s < p.num_seqs; s++) {
+            uint q0 = uint(query_start_loc[s]);
+            uint q1 = uint(query_start_loc[s + 1u]);
+            if (tok >= q0 && tok < q1) {
+                uint q_len = q1 - q0;
+                uint prefix_len = uint(seq_lens[s]) - q_len;
+                seq = s;
+                q_pos = prefix_len + (tok - q0);
+                break;
+            }
+        }
+    }
+    if (lane == 0u) {
+        tg_seq[sg] = active ? seq : 0xFFFFFFFFu;
+        tg_qpos[sg] = q_pos;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint s0 = tg_seq[0];
+    bool uniform_seq = (s0 != 0xFFFFFFFFu);
+    uint min_qpos = tg_qpos[0];
+    uint max_qpos = tg_qpos[0];
+    for (uint i = 1u; i < 8u; i++) {
+        uint si = tg_seq[i];
+        if (si != 0xFFFFFFFFu) {
+            if (si != s0) uniform_seq = false;
+            min_qpos = min(min_qpos, tg_qpos[i]);
+            max_qpos = max(max_qpos, tg_qpos[i]);
+        }
+    }
+
+    uint gqa = p.num_q_heads / p.num_kv_heads;
+    uint kvh = qh / gqa;
+    uint hd = p.head_dim;
+    uint hd4 = hd >> 2;
+    bool active_lane = active && (lane < hd4);
+    uint q_base = (tok * p.num_q_heads + qh) * hd;
+
+    float4 q4 = float4(0.0f);
+    if (active_lane) {
+        uint d0 = lane * 4u;
+        q4 = float4(
+            load_elem(Q, q_base + d0, p.q_dtype),
+            load_elem(Q, q_base + d0 + 1u, p.q_dtype),
+            load_elem(Q, q_base + d0 + 2u, p.q_dtype),
+            load_elem(Q, q_base + d0 + 3u, p.q_dtype)
+        );
+    }
+    float4 acc4 = float4(0.0f);
+    float max_logit = -INFINITY;
+    float exp_sum = 0.0f;
+    uint my_kv_end = active ? (q_pos + 1u) : 0u;
+    uint my_kv_start = (p.sliding_window > 0u && my_kv_end > p.sliding_window) ? (my_kv_end - p.sliding_window) : 0u;
+
+    if (uniform_seq) {
+        uint global_end = max_qpos + 1u;
+        uint global_start = (p.sliding_window > 0u && (min_qpos + 1u) > p.sliding_window)
+            ? (min_qpos + 1u - p.sliding_window)
+            : 0u;
+        device const int* seq_bt = block_tables + s0 * p.max_num_blocks;
+        for (uint tile_start = global_start; tile_start < global_end; tile_start += 16u) {
+            uint tile_len = min(16u, global_end - tile_start);
+            uint total_elems = tile_len * hd;
+            for (uint idx = tid; idx < total_elems; idx += 256u) {
+                uint kt = idx / hd;
+                uint kd = idx - kt * hd;
+                uint kv_pos = tile_start + kt;
+                uint phys_blk = uint(seq_bt[kv_pos / p.block_size]);
+                uint blk_off = kv_pos % p.block_size;
+                uint kv_base = ((phys_blk * p.num_kv_heads + kvh) * p.block_size + blk_off) * hd;
+                K_tile[kt * 128u + kd] = load_elem(k_cache, kv_base + kd, p.kv_dtype);
+                V_tile[kt * 128u + kd] = load_elem(v_cache, kv_base + kd, p.kv_dtype) * p.v_scale;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (active) {
+                for (uint kt = 0u; kt < tile_len; kt++) {
+                    uint kv_pos = tile_start + kt;
+                    if (kv_pos < my_kv_start || kv_pos >= my_kv_end) continue;
+                    uint k_off = kt * 128u + lane * 4u;
+                    float pd = active_lane
+                        ? dot(q4, float4(K_tile[k_off], K_tile[k_off + 1u], K_tile[k_off + 2u], K_tile[k_off + 3u]))
+                        : 0.0f;
+                    float logit = simd_sum(pd) * p.scale * p.k_scale;
+                    if (p.logit_softcap > 0.0f) logit = p.logit_softcap * tanh(logit / p.logit_softcap);
+                    float new_max = max(max_logit, logit);
+                    float resc = isfinite(max_logit) ? exp(max_logit - new_max) : 0.0f;
+                    float prob = exp(logit - new_max);
+                    exp_sum = exp_sum * resc + prob;
+                    if (active_lane) {
+                        float4 vv = float4(V_tile[k_off], V_tile[k_off + 1u], V_tile[k_off + 2u], V_tile[k_off + 3u]);
+                        acc4 = acc4 * resc + prob * vv;
+                    }
+                    max_logit = new_max;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else if (active) {
+        device const int* seq_bt = block_tables + seq * p.max_num_blocks;
+        for (uint kv_pos = my_kv_start; kv_pos < my_kv_end; kv_pos++) {
+            uint phys_blk = uint(seq_bt[kv_pos / p.block_size]);
+            uint blk_off = kv_pos % p.block_size;
+            uint kv_base = ((phys_blk * p.num_kv_heads + kvh) * p.block_size + blk_off) * hd;
+            float pd = 0.0f;
+            if (active_lane) {
+                uint d0 = lane * 4u;
+                float4 kv4 = float4(
+                    load_elem(k_cache, kv_base + d0, p.kv_dtype),
+                    load_elem(k_cache, kv_base + d0 + 1u, p.kv_dtype),
+                    load_elem(k_cache, kv_base + d0 + 2u, p.kv_dtype),
+                    load_elem(k_cache, kv_base + d0 + 3u, p.kv_dtype)
+                );
+                pd = dot(q4, kv4);
+            }
+            float logit = simd_sum(pd) * p.scale * p.k_scale;
+            if (p.logit_softcap > 0.0f) logit = p.logit_softcap * tanh(logit / p.logit_softcap);
+            float new_max = max(max_logit, logit);
+            float resc = isfinite(max_logit) ? exp(max_logit - new_max) : 0.0f;
+            float prob = exp(logit - new_max);
+            exp_sum = exp_sum * resc + prob;
+            if (active_lane) {
+                uint d0 = lane * 4u;
+                float4 vv4 = float4(
+                    load_elem(v_cache, kv_base + d0, p.kv_dtype),
+                    load_elem(v_cache, kv_base + d0 + 1u, p.kv_dtype),
+                    load_elem(v_cache, kv_base + d0 + 2u, p.kv_dtype),
+                    load_elem(v_cache, kv_base + d0 + 3u, p.kv_dtype)
+                ) * p.v_scale;
+                acc4 = acc4 * resc + prob * vv4;
+            }
+            max_logit = new_max;
+        }
+    }
+
+    if (active_lane) {
+        float inv = (exp_sum > 0.0f) ? (1.0f / exp_sum) : 0.0f;
+        uint d0 = lane * 4u;
+        float4 outv = acc4 * inv;
+        store_elem(Out, q_base + d0, p.out_dtype, outv.x);
+        store_elem(Out, q_base + d0 + 1u, p.out_dtype, outv.y);
+        store_elem(Out, q_base + d0 + 2u, p.out_dtype, outv.z);
+        store_elem(Out, q_base + d0 + 3u, p.out_dtype, outv.w);
     }
 }
 
@@ -568,9 +928,10 @@ kernel void full_attention(
     uint kv_limit = (p.is_causal != 0) ? min(qi + 1, p.skv) : p.skv;
     uint q_base = ((bi * p.sq + qi) * p.hq + qh) * p.head_dim;
 
-    float q_reg[8];
-    float acc[8];
-    for (uint i = 0; i < 8; i++) {
+    uint n_iters = (p.head_dim + 31u) >> 5;
+    float q_reg[16];
+    float acc[16];
+    for (uint i = 0; i < n_iters; i++) {
         uint d = lane + i * 32;
         q_reg[i] = (d < p.head_dim) ? load_elem(Q, q_base + d, p.q_dtype) : 0.0f;
         acc[i] = 0.0f;
@@ -581,7 +942,7 @@ kernel void full_attention(
     for (uint kvi = 0; kvi < kv_limit; kvi++) {
         uint k_base = ((bi * p.skv + kvi) * p.hkv + kvh) * p.head_dim;
         float pd = 0.0f;
-        for (uint i = 0; i < 8; i++) {
+        for (uint i = 0; i < n_iters; i++) {
             uint d = lane + i * 32;
             if (d < p.head_dim) pd += q_reg[i] * load_elem(K, k_base + d, p.k_dtype);
         }
@@ -590,14 +951,14 @@ kernel void full_attention(
         float resc = isfinite(max_l) ? exp(max_l - nm) : 0.0f;
         float pr = exp(l - nm);
         sum_e = sum_e * resc + pr;
-        for (uint i = 0; i < 8; i++) {
+        for (uint i = 0; i < n_iters; i++) {
             uint d = lane + i * 32;
             if (d < p.head_dim) acc[i] = acc[i] * resc + pr * load_elem(V, k_base + d, p.v_dtype);
         }
         max_l = nm;
     }
     float inv = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
-    for (uint i = 0; i < 8; i++) {
+    for (uint i = 0; i < n_iters; i++) {
         uint d = lane + i * 32;
         if (d < p.head_dim) store_elem(Out, q_base + d, p.out_dtype, acc[i] * inv);
     }

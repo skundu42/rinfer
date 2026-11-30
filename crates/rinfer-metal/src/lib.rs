@@ -290,6 +290,33 @@ mod backend_impl {
         logits_dtype: i32,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ZeroBytesParams {
+        num_bytes: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ScatterAddWeightedParams {
+        num_rows: u32,
+        hidden: u32,
+        dst_rows: u32,
+        src_dtype: i32,
+        idx_dtype: i32,
+        w_dtype: i32,
+        dst_dtype: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Fp8QuantParams {
+        rows: u32,
+        cols: u32,
+        x_dtype: i32,
+        scale_dtype: i32,
+    }
+
     fn build_rope_params(
         num_tokens: usize,
         num_heads: usize,
@@ -577,7 +604,7 @@ mod backend_impl {
             if m == 1 {
                 self.ctx.dispatch(
                     "gemv_generic",
-                    mtl_size(n.div_ceil(8), 1, 1),
+                    mtl_size(n.div_ceil(16), 1, 1),
                     mtl_size(32, 4, 1),
                     |enc| unsafe {
                         let _ = set_tensor(enc, a, 0);
@@ -601,6 +628,18 @@ mod backend_impl {
             } else if m <= 8 {
                 self.ctx.dispatch(
                     "gemv_batched_8",
+                    mtl_size(n.div_ceil(4), 1, 1),
+                    mtl_size(32, 4, 1),
+                    |enc| unsafe {
+                        let _ = set_tensor(enc, a, 0);
+                        let _ = set_tensor(enc, b_t, 1);
+                        let _ = set_tensor(enc, out, 2);
+                        set_bytes(enc, &p, 3);
+                    },
+                )
+            } else if m <= 16 {
+                self.ctx.dispatch(
+                    "gemv_batched_16",
                     mtl_size(n.div_ceil(4), 1, 1),
                     mtl_size(32, 4, 1),
                     |enc| unsafe {
@@ -801,7 +840,16 @@ mod backend_impl {
                         scale_dtype: dtype_code(scale_inv.dtype)?,
                         out_dtype: dtype_code(out.dtype)?,
                     };
-                    self.ctx.dispatch("quant_matmul_fp8", grid, tg, |enc| unsafe {
+                    let (kname, g) = if m == 1 {
+                        ("quant_matmul_fp8_vec1", mtl_size(n.div_ceil(16), 1, 1))
+                    } else if m <= 4 {
+                        ("quant_matmul_fp8_batched_4", mtl_size(n.div_ceil(4), 1, 1))
+                    } else if m <= 8 {
+                        ("quant_matmul_fp8_batched_8", mtl_size(n.div_ceil(4), 1, 1))
+                    } else {
+                        ("quant_matmul_fp8", grid)
+                    };
+                    self.ctx.dispatch(kname, g, tg, |enc| unsafe {
                         let _ = set_tensor(enc, a, 0);
                         let _ = set_tensor(enc, weight, 1);
                         let _ = set_tensor(enc, scale_inv, 2);
@@ -1523,6 +1571,43 @@ mod backend_impl {
             let q_starts = read_shared_i32_slice(query_start_loc)?;
             let s_lens = read_shared_i32_slice(seq_lens)?;
             let num_seqs = s_lens.len();
+            let (ks, vs) = kv_scale.unwrap_or((1.0, 1.0));
+
+            if head_dim <= 128 && (head_dim & 3) == 0 {
+                let p = PagedAttnParams {
+                    num_seqs: num_seqs as u32,
+                    num_q_heads: num_q_heads as u32,
+                    num_kv_heads: num_kv_heads as u32,
+                    head_dim: head_dim as u32,
+                    block_size: block_size as u32,
+                    max_num_blocks: max_num_blocks as u32,
+                    sliding_window: sliding_window.unwrap_or(0) as u32,
+                    scale,
+                    logit_softcap: logit_softcap.unwrap_or(0.0),
+                    k_scale: ks,
+                    v_scale: vs,
+                    q_dtype: dtype_code(q.dtype)?,
+                    kv_dtype: dtype_code(k_cache.dtype)?,
+                    out_dtype: dtype_code(out.dtype)?,
+                    partition_size: total_q as u32,
+                    max_num_partitions: 1,
+                };
+                return self.ctx.dispatch(
+                    "paged_attention_prefill_flash",
+                    mtl_size(num_q_heads, total_q.div_ceil(8), 1),
+                    mtl_size(256, 1, 1),
+                    |enc| unsafe {
+                        let _ = set_tensor(enc, q, 0);
+                        let _ = set_tensor(enc, k_cache, 1);
+                        let _ = set_tensor(enc, v_cache, 2);
+                        let _ = set_tensor(enc, block_tables, 3);
+                        let _ = set_tensor(enc, query_start_loc, 4);
+                        let _ = set_tensor(enc, seq_lens, 5);
+                        let _ = set_tensor(enc, out, 6);
+                        set_bytes(enc, &p, 7);
+                    },
+                );
+            }
 
             let mut tok_seq_pos = vec![0u32; total_q * 2];
             for seq in 0..num_seqs {
@@ -1543,7 +1628,6 @@ mod backend_impl {
                 DType::U32,
             )?;
 
-            let (ks, vs) = kv_scale.unwrap_or((1.0, 1.0));
             let p = PagedAttnParams {
                 num_seqs: num_seqs as u32,
                 num_q_heads: num_q_heads as u32,
@@ -1921,6 +2005,164 @@ mod backend_impl {
                     let _ = set_tensor(enc, scale, 2);
                     let _ = set_tensor(enc, out, 3);
                     set_bytes(enc, &p, 4);
+                },
+            )
+        }
+
+        fn write_host_bytes(&self, dst: &mut Tensor, bytes: &[u8]) -> Result<()> {
+            if !dst.is_contiguous() {
+                return Err(RinferError::ShapeMismatch(
+                    "write_host_bytes requires contiguous tensor".into(),
+                ));
+            }
+            let (mb, off) = mtl_buf_of(dst)?;
+            if bytes.len() > dst.size_bytes() {
+                return Err(RinferError::ShapeMismatch(format!(
+                    "write_host_bytes len {} > dst len {}",
+                    bytes.len(),
+                    dst.size_bytes()
+                )));
+            }
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            self.ctx.sync_if_needed()?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), mb.contents_ptr().add(off), bytes.len());
+            }
+            Ok(())
+        }
+
+        fn zero_fill(&self, tensor: &mut Tensor) -> Result<()> {
+            let len = tensor.size_bytes();
+            if len == 0 {
+                return Ok(());
+            }
+            let (mb, off) = mtl_buf_of(tensor)?;
+            let aligned16 = ((mb.contents_ptr() as usize + off) & 15) == 0;
+            let n_threads = if aligned16 {
+                (len >> 4) + (len & 15)
+            } else {
+                len
+            };
+            let p = ZeroBytesParams {
+                num_bytes: len as u64,
+            };
+            self.ctx.dispatch(
+                "zero_bytes_kernel",
+                mtl_size(n_threads.div_ceil(256), 1, 1),
+                mtl_size(256, 1, 1),
+                |enc| unsafe {
+                    let _ = set_tensor(enc, tensor, 0);
+                    set_bytes(enc, &p, 1);
+                },
+            )
+        }
+
+        fn scatter_add_weighted(
+            &self,
+            src: &Tensor,
+            indices: &Tensor,
+            weights: &Tensor,
+            dst: &mut Tensor,
+        ) -> Result<()> {
+            let num_rows = src.shape.dim(0)?;
+            let hidden = src.shape.dim(1)?;
+            let dst_rows = dst.shape.dim(0)?;
+            if num_rows == 0 || hidden == 0 {
+                return Ok(());
+            }
+            let p = ScatterAddWeightedParams {
+                num_rows: num_rows as u32,
+                hidden: hidden as u32,
+                dst_rows: dst_rows as u32,
+                src_dtype: dtype_code(src.dtype)?,
+                idx_dtype: dtype_code(indices.dtype)?,
+                w_dtype: dtype_code(weights.dtype)?,
+                dst_dtype: dtype_code(dst.dtype)?,
+            };
+            self.ctx.dispatch(
+                "scatter_add_weighted_kernel",
+                mtl_size(hidden.div_ceil(16), num_rows.div_ceil(16), 1),
+                mtl_size(16, 16, 1),
+                |enc| unsafe {
+                    let _ = set_tensor(enc, src, 0);
+                    let _ = set_tensor(enc, indices, 1);
+                    let _ = set_tensor(enc, weights, 2);
+                    let _ = set_tensor(enc, dst, 3);
+                    set_bytes(enc, &p, 4);
+                },
+            )
+        }
+
+        fn quantize_fp8_per_token(
+            &self,
+            x: &Tensor,
+            out_fp8: &mut Tensor,
+            out_scales: &mut Tensor,
+        ) -> Result<()> {
+            let rows = x.shape.dim(0)?;
+            let cols = x.shape.dim(1)?;
+            if rows == 0 || cols == 0 {
+                return Ok(());
+            }
+            let p = Fp8QuantParams {
+                rows: rows as u32,
+                cols: cols as u32,
+                x_dtype: dtype_code(x.dtype)?,
+                scale_dtype: dtype_code(out_scales.dtype)?,
+            };
+            self.ctx.dispatch(
+                "quantize_fp8_per_token_kernel",
+                mtl_size(rows, 1, 1),
+                mtl_size(256, 1, 1),
+                |enc| unsafe {
+                    let _ = set_tensor(enc, x, 0);
+                    let _ = set_tensor(enc, out_fp8, 1);
+                    let _ = set_tensor(enc, out_scales, 2);
+                    set_bytes(enc, &p, 3);
+                },
+            )
+        }
+
+        fn matmul_fp8_w8a8(
+            &self,
+            a_fp8: &Tensor,
+            a_scales: &Tensor,
+            w_fp8: &Tensor,
+            w_scale_inv: &Tensor,
+            block_size: [usize; 2],
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let m = a_fp8.shape.dim(0)?;
+            let k = a_fp8.shape.dim(1)?;
+            let n = w_fp8.shape.dim(0)?;
+            if m == 0 || n == 0 || k == 0 {
+                return Ok(());
+            }
+            let p = QuantParams {
+                m: m as u32,
+                n: n as u32,
+                k: k as u32,
+                group_size: 0,
+                block_rows: block_size[0] as u32,
+                block_cols: block_size[1] as u32,
+                scale_elems: w_scale_inv.numel() as u32,
+                a_dtype: dtype_code(a_scales.dtype)?,
+                scale_dtype: dtype_code(w_scale_inv.dtype)?,
+                out_dtype: dtype_code(out.dtype)?,
+            };
+            self.ctx.dispatch(
+                "matmul_fp8_w8a8_kernel",
+                mtl_size(n.div_ceil(4), m, 1),
+                mtl_size(32, 4, 1),
+                |enc| unsafe {
+                    let _ = set_tensor(enc, a_fp8, 0);
+                    let _ = set_tensor(enc, a_scales, 1);
+                    let _ = set_tensor(enc, w_fp8, 2);
+                    let _ = set_tensor(enc, w_scale_inv, 3);
+                    let _ = set_tensor(enc, out, 4);
+                    set_bytes(enc, &p, 5);
                 },
             )
         }

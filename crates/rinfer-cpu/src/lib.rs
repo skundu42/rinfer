@@ -371,4 +371,155 @@ impl ComputeBackend for CpuBackend {
     ) -> Result<()> {
         ops::ada_ln_zero(x, shift, scale, eps, out)
     }
+
+    fn write_host_bytes(&self, dst: &mut Tensor, bytes: &[u8]) -> Result<()> {
+        let buf = cpu_bytes_mut(dst)?;
+        if bytes.len() > buf.len() {
+            return Err(RinferError::ShapeMismatch(format!(
+                "write_host_bytes len {} > dst len {}",
+                bytes.len(),
+                buf.len()
+            )));
+        }
+        buf[..bytes.len()].copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn zero_fill(&self, tensor: &mut Tensor) -> Result<()> {
+        cpu_bytes_mut(tensor)?.fill(0);
+        Ok(())
+    }
+
+    fn scatter_add_weighted(
+        &self,
+        src: &Tensor,
+        indices: &Tensor,
+        weights: &Tensor,
+        dst: &mut Tensor,
+    ) -> Result<()> {
+        use rinfer_core::dtype::{read_f32_elem, write_f32_elem};
+        let rows = src.shape.dim(0)?;
+        let cols = src.shape.dim(1)?;
+        if rows == 0 {
+            return Ok(());
+        }
+        let sb = cpu_bytes(src)?;
+        let ib = cpu_bytes(indices)?;
+        let wb = cpu_bytes(weights)?;
+        let dst_dt = dst.dtype;
+        let src_dt = src.dtype;
+        let w_dt = weights.dtype;
+        let dst_rows = dst.shape.dim(0)?;
+        let db = cpu_bytes_mut(dst)?;
+        for r in 0..rows {
+            let idx = match indices.dtype {
+                DType::U32 => u32::from_le_bytes(ib[r * 4..r * 4 + 4].try_into().unwrap()) as usize,
+                DType::I32 => i32::from_le_bytes(ib[r * 4..r * 4 + 4].try_into().unwrap()).max(0) as usize,
+                _ => {
+                    return Err(RinferError::Unsupported(
+                        "scatter_add_weighted indices must be U32 or I32".into(),
+                    ))
+                }
+            };
+            if idx >= dst_rows {
+                continue;
+            }
+            let w = read_f32_elem(wb, r, w_dt);
+            for c in 0..cols {
+                let s_val = read_f32_elem(sb, r * cols + c, src_dt);
+                let cur = read_f32_elem(db, idx * cols + c, dst_dt);
+                write_f32_elem(db, idx * cols + c, dst_dt, cur + w * s_val);
+            }
+        }
+        Ok(())
+    }
+
+    fn quantize_fp8_per_token(
+        &self,
+        x: &Tensor,
+        out_fp8: &mut Tensor,
+        out_scales: &mut Tensor,
+    ) -> Result<()> {
+        use rinfer_core::dtype::{f32_to_e4m3, read_f32_elem, write_f32_elem};
+        let rows = x.shape.dim(0)?;
+        let cols = x.shape.dim(1)?;
+        let xb = cpu_bytes(x)?;
+        let x_dt = x.dtype;
+        let mut fp8_bytes = vec![0u8; rows * cols];
+        let mut scales = vec![1.0f32; rows];
+        for m in 0..rows {
+            let mut amax = 0.0f32;
+            for k in 0..cols {
+                amax = amax.max(read_f32_elem(xb, m * cols + k, x_dt).abs());
+            }
+            let sc = (amax / 448.0).max(1e-12);
+            scales[m] = sc;
+            let inv = 1.0 / sc;
+            for k in 0..cols {
+                fp8_bytes[m * cols + k] = f32_to_e4m3(read_f32_elem(xb, m * cols + k, x_dt) * inv);
+            }
+        }
+        cpu_bytes_mut(out_fp8)?[..rows * cols].copy_from_slice(&fp8_bytes);
+        let sc_dt = out_scales.dtype;
+        let sb = cpu_bytes_mut(out_scales)?;
+        for (m, &sc) in scales.iter().enumerate() {
+            write_f32_elem(sb, m, sc_dt, sc);
+        }
+        Ok(())
+    }
+
+    fn matmul_fp8_w8a8(
+        &self,
+        a_fp8: &Tensor,
+        a_scales: &Tensor,
+        w_fp8: &Tensor,
+        w_scale_inv: &Tensor,
+        block_size: [usize; 2],
+        out: &mut Tensor,
+    ) -> Result<()> {
+        use rinfer_core::dtype::{e4m3_to_f32, read_f32_elem, write_f32_elem};
+        let m_dim = a_fp8.shape.dim(0)?;
+        let k_dim = a_fp8.shape.dim(1)?;
+        let n_dim = w_fp8.shape.dim(0)?;
+        let ab = cpu_bytes(a_fp8)?;
+        let ascb = cpu_bytes(a_scales)?;
+        let wb = cpu_bytes(w_fp8)?;
+        let wscb = cpu_bytes(w_scale_inv)?;
+        let as_dt = a_scales.dtype;
+        let ws_dt = w_scale_inv.dtype;
+        let out_dt = out.dtype;
+        let ws_elems = w_scale_inv.numel();
+        let br = block_size[0];
+        let bc = block_size[1];
+        let ob = cpu_bytes_mut(out)?;
+
+        for m in 0..m_dim {
+            let a_sc = read_f32_elem(ascb, m, as_dt);
+            for n in 0..n_dim {
+                let acc = if br == 0 || bc == 0 {
+                    let w_sc = if ws_elems == 1 {
+                        read_f32_elem(wscb, 0, ws_dt)
+                    } else {
+                        read_f32_elem(wscb, n, ws_dt)
+                    };
+                    let mut s = 0.0f32;
+                    for k in 0..k_dim {
+                        s += e4m3_to_f32(ab[m * k_dim + k]) * e4m3_to_f32(wb[n * k_dim + k]);
+                    }
+                    s * a_sc * w_sc
+                } else {
+                    let sc_cols = k_dim.div_ceil(bc);
+                    let rb = n / br;
+                    let mut s = 0.0f32;
+                    for k in 0..k_dim {
+                        let w_sc = read_f32_elem(wscb, rb * sc_cols + k / bc, ws_dt);
+                        s += e4m3_to_f32(ab[m * k_dim + k]) * e4m3_to_f32(wb[n * k_dim + k]) * w_sc;
+                    }
+                    s * a_sc
+                };
+                write_f32_elem(ob, m * n_dim + n, out_dt, acc);
+            }
+        }
+        Ok(())
+    }
 }

@@ -310,6 +310,10 @@ impl KvCacheManager {
         }
     }
 
+    pub fn clear_prefix_cache(&mut self) {
+        self.allocator.clear_cached_blocks();
+    }
+
     pub fn get_sequence(&self, seq_id: u64) -> Option<&SequenceKvState> {
         self.sequences.get(&seq_id)
     }

@@ -861,3 +861,59 @@ kernel void argmax_rows_kernel(
         }
     }
 }
+
+struct ZeroBytesParams {
+    ulong num_bytes;
+};
+
+kernel void zero_bytes_kernel(
+    device uchar* Dst [[buffer(0)]],
+    constant ZeroBytesParams& p [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if ((ulong(Dst) & 15ul) == 0ul) {
+        ulong num_16 = p.num_bytes >> 4;
+        if (ulong(gid) < num_16) {
+            reinterpret_cast<device uint4*>(Dst)[gid] = uint4(0u);
+        } else {
+            ulong tail = num_16 * 16ul + (ulong(gid) - num_16);
+            if (tail < p.num_bytes) {
+                Dst[tail] = 0u;
+            }
+        }
+    } else if (ulong(gid) < p.num_bytes) {
+        Dst[gid] = 0u;
+    }
+}
+
+struct ScatterAddWeightedParams {
+    uint num_rows;
+    uint hidden;
+    uint dst_rows;
+    int src_dtype;
+    int idx_dtype;
+    int w_dtype;
+    int dst_dtype;
+};
+
+kernel void scatter_add_weighted_kernel(
+    device const uchar* Src [[buffer(0)]],
+    device const uchar* Indices [[buffer(1)]],
+    device const uchar* Weights [[buffer(2)]],
+    device uchar* Dst [[buffer(3)]],
+    constant ScatterAddWeightedParams& p [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint col = gid.x;
+    uint r = gid.y;
+    if (r >= p.num_rows || col >= p.hidden) return;
+    int dst_row = (p.idx_dtype == DTYPE_U32)
+        ? int(reinterpret_cast<device const uint*>(Indices)[r])
+        : reinterpret_cast<device const int*>(Indices)[r];
+    if (dst_row < 0 || uint(dst_row) >= p.dst_rows) return;
+    float w = load_elem(Weights, r, p.w_dtype);
+    float s = load_elem(Src, r * p.hidden + col, p.src_dtype);
+    uint d_idx = uint(dst_row) * p.hidden + col;
+    float cur = load_elem(Dst, d_idx, p.dst_dtype);
+    store_elem(Dst, d_idx, p.dst_dtype, cur + w * s);
+}

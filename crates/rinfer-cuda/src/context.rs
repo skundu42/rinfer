@@ -1,12 +1,16 @@
 #[cfg(feature = "cuda")]
 mod cuda_ctx {
     use cudarc::cublas::CudaBlas;
-    use cudarc::driver::{CudaContext as DriverCtx, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr};
+    use cudarc::driver::{
+        sys, CudaContext as DriverCtx, CudaFunction, CudaGraph, CudaModule, CudaSlice, CudaStream,
+        DevicePtr,
+    };
     use cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions, Ptx};
     use parking_lot::Mutex;
     use rinfer_core::{BufferPool, DeviceId, RawBuffer, Result, RinferError, Tensor};
     use std::any::Any;
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
     const COMMON_CUH: &str = include_str!("../kernels/common.cuh");
@@ -97,21 +101,23 @@ mod cuda_ctx {
         pub kv_dtype: u8,
     }
 
+    pub struct SendCudaGraph(pub CudaGraph);
+    unsafe impl Send for SendCudaGraph {}
+    unsafe impl Sync for SendCudaGraph {}
+
     #[derive(Default)]
     pub struct DecodeGraphCache {
-        pub captured_keys: Mutex<Vec<DecodeGraphKey>>,
+        pub captured: Mutex<HashMap<u64, SendCudaGraph>>,
+        pub capturing: AtomicBool,
     }
 
     impl DecodeGraphCache {
-        pub fn has_key(&self, key: &DecodeGraphKey) -> bool {
-            self.captured_keys.lock().contains(key)
+        pub fn has_key(&self, key: u64) -> bool {
+            self.captured.lock().contains_key(&key)
         }
 
-        pub fn register(&self, key: DecodeGraphKey) {
-            let mut g = self.captured_keys.lock();
-            if !g.contains(&key) {
-                g.push(key);
-            }
+        pub fn clear(&self) {
+            self.captured.lock().clear();
         }
     }
 
@@ -205,6 +211,45 @@ mod cuda_ctx {
                 self.pool.flush_pending();
             }
             Ok(())
+        }
+
+        #[inline]
+        pub fn is_capturing(&self) -> bool {
+            self.decode_graphs.capturing.load(Ordering::Relaxed)
+        }
+
+        pub fn begin_graph_capture(&self) -> Result<()> {
+            self.stream
+                .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+                .map_err(|e| RinferError::BackendError(format!("cuda begin_capture: {e:?}")))?;
+            self.decode_graphs.capturing.store(true, Ordering::Release);
+            Ok(())
+        }
+
+        pub fn end_graph_capture(&self, key: u64) -> Result<bool> {
+            self.decode_graphs.capturing.store(false, Ordering::Release);
+            let graph_opt = self
+                .stream
+                .end_capture(sys::CUgraphInstantiate_flags(0))
+                .map_err(|e| RinferError::BackendError(format!("cuda end_capture: {e:?}")))?;
+            if let Some(g) = graph_opt {
+                let _ = g.upload();
+                self.decode_graphs.captured.lock().insert(key, SendCudaGraph(g));
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+
+        pub fn replay_graph(&self, key: u64) -> Result<bool> {
+            let guard = self.decode_graphs.captured.lock();
+            if let Some(sg) = guard.get(&key) {
+                sg.0.launch()
+                    .map_err(|e| RinferError::BackendError(format!("cuda graph launch: {e:?}")))?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
         }
     }
 

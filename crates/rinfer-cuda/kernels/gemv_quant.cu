@@ -356,3 +356,85 @@ extern "C" __global__ void quant_matmul_mxfp4(
     sum = warp_reduce_sum(sum);
     if (lane == 0u) store_elem(C, m * N + n, out_dtype, sum);
 }
+
+extern "C" __global__ void quantize_fp8_per_token_kernel(
+    const uint8_t* X,
+    uint8_t* OutFp8,
+    uint8_t* OutScales,
+    uint32_t rows,
+    uint32_t cols,
+    int x_dtype,
+    int scale_dtype
+) {
+    uint32_t r = blockIdx.x;
+    if (r >= rows) return;
+    __shared__ float s_max[8];
+    __shared__ float s_sc;
+    uint32_t tid = threadIdx.x;
+    size_t base = (size_t)r * cols;
+    float amax = 0.0f;
+    for (uint32_t c = tid; c < cols; c += blockDim.x) {
+        float v = load_elem(X, base + c, x_dtype);
+        amax = fmaxf(amax, fabsf(v));
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, off));
+    }
+    if ((tid & 31u) == 0u) s_max[tid >> 5] = amax;
+    __syncthreads();
+    if (tid == 0u) {
+        float gmax = 0.0f;
+        uint32_t warps = (blockDim.x + 31u) >> 5;
+        for (uint32_t w = 0; w < warps; w++) gmax = fmaxf(gmax, s_max[w]);
+        float sc = fmaxf(gmax / 448.0f, 1e-12f);
+        s_sc = sc;
+        store_elem(OutScales, r, scale_dtype, sc);
+    }
+    __syncthreads();
+    float inv = 1.0f / s_sc;
+    for (uint32_t c = tid; c < cols; c += blockDim.x) {
+        OutFp8[base + c] = float_to_fp8_e4m3(load_elem(X, base + c, x_dtype) * inv);
+    }
+}
+
+extern "C" __global__ void matmul_fp8_w8a8_kernel(
+    const uint8_t* AFp8,
+    const uint8_t* AScales,
+    const uint8_t* WFp8,
+    const uint8_t* WScaleInv,
+    uint8_t* C,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t block_rows,
+    uint32_t block_cols,
+    uint32_t w_scale_elems,
+    int a_sc_dtype,
+    int w_sc_dtype,
+    int out_dtype
+) {
+    uint32_t m = blockIdx.y;
+    uint32_t n = blockIdx.x * 4u + threadIdx.y;
+    if (m >= M || n >= N) return;
+    uint32_t lane = threadIdx.x;
+    float a_sc = load_elem(AScales, m, a_sc_dtype);
+    float sum = 0.0f;
+    if (block_rows == 0u || block_cols == 0u) {
+        float w_sc = (w_scale_elems == 1u)
+            ? load_elem(WScaleInv, 0u, w_sc_dtype)
+            : load_elem(WScaleInv, n, w_sc_dtype);
+        for (uint32_t k = lane; k < K; k += 32u) {
+            sum += fp8_e4m3_to_float(AFp8[(size_t)m * K + k]) * fp8_e4m3_to_float(WFp8[(size_t)n * K + k]);
+        }
+        sum = warp_reduce_sum(sum) * a_sc * w_sc;
+    } else {
+        uint32_t sc_cols = (K + block_cols - 1u) / block_cols;
+        uint32_t rb = n / block_rows;
+        for (uint32_t k = lane; k < K; k += 32u) {
+            float w_sc = load_elem(WScaleInv, rb * sc_cols + (k / block_cols), w_sc_dtype);
+            sum += fp8_e4m3_to_float(AFp8[(size_t)m * K + k]) * fp8_e4m3_to_float(WFp8[(size_t)n * K + k]) * w_sc;
+        }
+        sum = warp_reduce_sum(sum) * a_sc;
+    }
+    if (lane == 0u) store_elem(C, (size_t)m * N + n, out_dtype, sum);
+}

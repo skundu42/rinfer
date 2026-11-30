@@ -51,6 +51,9 @@ pub trait TextModel: Send + Sync {
             "embed_tokens_f32 not implemented".into(),
         ))
     }
+
+    /// Releases transient step scratchpad buffers (used during engine sleep level 2).
+    fn release_scratchpad(&self) {}
 }
 
 /// Output of encoding images for a Vision-Language Model.

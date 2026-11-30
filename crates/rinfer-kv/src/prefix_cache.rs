@@ -178,4 +178,15 @@ impl PhysicalBlockAllocator {
             }
         }
     }
+
+    /// Evicts all zero-ref cached blocks back to the free list (used on engine sleep/reload).
+    pub fn clear_cached_blocks(&mut self) {
+        while let Some(bid) = self.evict_lru.pop_front() {
+            let meta = &mut self.blocks[bid as usize];
+            if let Some(h) = meta.content_hash.take() {
+                self.hash_to_block.remove(&h);
+            }
+            self.free_list.push(bid);
+        }
+    }
 }

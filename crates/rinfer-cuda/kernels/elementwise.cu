@@ -650,3 +650,30 @@ extern "C" __global__ void argmax_rows_kernel(
         OutIds[r] = bi;
     }
 }
+
+extern "C" __global__ void scatter_add_weighted_kernel(
+    const uint8_t* Src,
+    const uint8_t* Indices,
+    const uint8_t* Weights,
+    uint8_t* Dst,
+    uint32_t num_rows,
+    uint32_t hidden,
+    uint32_t dst_rows,
+    int src_dt,
+    int idx_dt,
+    int w_dt,
+    int dst_dt
+) {
+    uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t r = blockIdx.y;
+    if (r >= num_rows || col >= hidden) return;
+    int dst_row = (idx_dt == DTYPE_U32)
+        ? (int)reinterpret_cast<const uint32_t*>(Indices)[r]
+        : reinterpret_cast<const int*>(Indices)[r];
+    if (dst_row < 0 || (uint32_t)dst_row >= dst_rows) return;
+    float w = load_elem(Weights, r, w_dt);
+    float s = load_elem(Src, (size_t)r * hidden + col, src_dt);
+    size_t d_idx = (size_t)dst_row * hidden + col;
+    float cur = load_elem(Dst, d_idx, dst_dt);
+    store_elem(Dst, d_idx, dst_dt, cur + w * s);
+}

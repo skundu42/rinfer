@@ -1155,9 +1155,13 @@ mod cuda_backend {
             let sw = sliding_window.unwrap_or(0) as u32;
             let cap = logit_softcap.unwrap_or(0.0);
             let (ks, vs) = kv_scale.unwrap_or((1.0, 1.0));
-            let ctx_b = self.copy_to_host(context_lens)?;
-            let ctx_slice: &[i32] = bytemuck::cast_slice(&ctx_b);
-            let max_ctx = ctx_slice.iter().copied().max().unwrap_or(0).max(0) as usize;
+            let max_ctx = if self.rt.is_capturing() {
+                0usize
+            } else {
+                let ctx_b = self.copy_to_host(context_lens)?;
+                let ctx_slice: &[i32] = bytemuck::cast_slice(&ctx_b);
+                ctx_slice.iter().copied().max().unwrap_or(0).max(0) as usize
+            };
             let partition_size = 512usize;
 
             let (qp, kcp, vcp, btp, clp, op) = (
@@ -1811,6 +1815,215 @@ mod cuda_backend {
             .map_err(|e| RinferError::BackendError(format!("cuda ada_ln_zero: {e:?}")))?;
             let _ = cuda_buf;
             Ok(())
+        }
+
+        fn write_host_bytes(&self, dst: &mut Tensor, bytes: &[u8]) -> Result<()> {
+            if !dst.is_contiguous() {
+                return Err(RinferError::ShapeMismatch(
+                    "write_host_bytes requires contiguous tensor".into(),
+                ));
+            }
+            if bytes.len() > dst.size_bytes() {
+                return Err(RinferError::ShapeMismatch(format!(
+                    "write_host_bytes len {} > dst len {}",
+                    bytes.len(),
+                    dst.size_bytes()
+                )));
+            }
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            let ptr = cuda_ptr(dst)?;
+            let mut view = unsafe { self.rt.stream.upgrade_device_ptr::<u8>(ptr, bytes.len()) };
+            let res = self.rt.stream.memcpy_htod(bytes, &mut view);
+            view.leak();
+            res.map_err(|e| RinferError::BackendError(format!("cuda write_host_bytes: {e:?}")))?;
+            Ok(())
+        }
+
+        fn zero_fill(&self, tensor: &mut Tensor) -> Result<()> {
+            let len = tensor.size_bytes();
+            if len == 0 {
+                return Ok(());
+            }
+            let ptr = cuda_ptr(tensor)?;
+            let mut view = unsafe { self.rt.stream.upgrade_device_ptr::<u8>(ptr, len) };
+            let res = self.rt.stream.memset_zeros(&mut view);
+            view.leak();
+            res.map_err(|e| RinferError::BackendError(format!("cuda zero_fill: {e:?}")))?;
+            Ok(())
+        }
+
+        fn scatter_add_weighted(
+            &self,
+            src: &Tensor,
+            indices: &Tensor,
+            weights: &Tensor,
+            dst: &mut Tensor,
+        ) -> Result<()> {
+            let num_rows = src.shape.dim(0)? as u32;
+            let hidden = src.shape.dim(1)? as u32;
+            let dst_rows = dst.shape.dim(0)? as u32;
+            if num_rows == 0 || hidden == 0 {
+                return Ok(());
+            }
+            let f = self.rt.func("scatter_add_weighted_kernel")?;
+            let (sp, ip, wp, dp) = (
+                cuda_ptr(src)?,
+                cuda_ptr(indices)?,
+                cuda_ptr(weights)?,
+                cuda_ptr(dst)?,
+            );
+            let (sdt, idt, wdt, ddt) = (
+                dtype_code(src.dtype)?,
+                dtype_code(indices.dtype)?,
+                dtype_code(weights.dtype)?,
+                dtype_code(dst.dtype)?,
+            );
+            let cfg = LaunchConfig {
+                grid_dim: (hidden.div_ceil(256), num_rows, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&sp)
+                    .arg(&ip)
+                    .arg(&wp)
+                    .arg(&dp)
+                    .arg(&num_rows)
+                    .arg(&hidden)
+                    .arg(&dst_rows)
+                    .arg(&sdt)
+                    .arg(&idt)
+                    .arg(&wdt)
+                    .arg(&ddt)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda scatter_add_weighted: {e:?}")))?;
+            Ok(())
+        }
+
+        fn quantize_fp8_per_token(
+            &self,
+            x: &Tensor,
+            out_fp8: &mut Tensor,
+            out_scales: &mut Tensor,
+        ) -> Result<()> {
+            let rows = x.shape.dim(0)? as u32;
+            let cols = x.shape.dim(1)? as u32;
+            if rows == 0 || cols == 0 {
+                return Ok(());
+            }
+            let f = self.rt.func("quantize_fp8_per_token_kernel")?;
+            let (xp, op, sp) = (cuda_ptr(x)?, cuda_ptr(out_fp8)?, cuda_ptr(out_scales)?);
+            let (xdt, sdt) = (dtype_code(x.dtype)?, dtype_code(out_scales.dtype)?);
+            let cfg = LaunchConfig {
+                grid_dim: (rows, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&xp)
+                    .arg(&op)
+                    .arg(&sp)
+                    .arg(&rows)
+                    .arg(&cols)
+                    .arg(&xdt)
+                    .arg(&sdt)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda quantize_fp8_per_token: {e:?}")))?;
+            Ok(())
+        }
+
+        fn matmul_fp8_w8a8(
+            &self,
+            a_fp8: &Tensor,
+            a_scales: &Tensor,
+            w_fp8: &Tensor,
+            w_scale_inv: &Tensor,
+            block_size: [usize; 2],
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let m = a_fp8.shape.dim(0)? as u32;
+            let k = a_fp8.shape.dim(1)? as u32;
+            let n = w_fp8.shape.dim(0)? as u32;
+            if m == 0 || n == 0 || k == 0 {
+                return Ok(());
+            }
+            let f = self.rt.func("matmul_fp8_w8a8_kernel")?;
+            let (ap, asp, wp, wsp, cp) = (
+                cuda_ptr(a_fp8)?,
+                cuda_ptr(a_scales)?,
+                cuda_ptr(w_fp8)?,
+                cuda_ptr(w_scale_inv)?,
+                cuda_ptr(out)?,
+            );
+            let br = block_size[0] as u32;
+            let bc = block_size[1] as u32;
+            let ws_elems = w_scale_inv.numel() as u32;
+            let (as_dt, ws_dt, out_dt) = (
+                dtype_code(a_scales.dtype)?,
+                dtype_code(w_scale_inv.dtype)?,
+                dtype_code(out.dtype)?,
+            );
+            let cfg = LaunchConfig {
+                grid_dim: (n.div_ceil(4), m, 1),
+                block_dim: (32, 4, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&ap)
+                    .arg(&asp)
+                    .arg(&wp)
+                    .arg(&wsp)
+                    .arg(&cp)
+                    .arg(&m)
+                    .arg(&n)
+                    .arg(&k)
+                    .arg(&br)
+                    .arg(&bc)
+                    .arg(&ws_elems)
+                    .arg(&as_dt)
+                    .arg(&ws_dt)
+                    .arg(&out_dt)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda matmul_fp8_w8a8: {e:?}")))?;
+            Ok(())
+        }
+
+        fn supports_cuda_graphs(&self) -> bool {
+            true
+        }
+
+        fn begin_graph_capture(&self) -> Result<()> {
+            self.rt.begin_graph_capture()
+        }
+
+        fn end_graph_capture(&self, key: u64) -> Result<bool> {
+            self.rt.end_graph_capture(key)
+        }
+
+        fn replay_graph(&self, key: u64) -> Result<bool> {
+            self.rt.replay_graph(key)
+        }
+
+        fn has_captured_graph(&self, key: u64) -> bool {
+            self.rt.decode_graphs.has_key(key)
+        }
+
+        fn clear_captured_graphs(&self) {
+            self.rt.decode_graphs.clear();
         }
     }
 }
