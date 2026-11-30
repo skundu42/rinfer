@@ -1,0 +1,31 @@
+[package]
+name = "rinfer-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+cuda = ["rinfer-cuda/cuda"]
+nccl = ["cuda", "rinfer-cuda/nccl"]
+
+[dependencies]
+bytemuck.workspace = true
+crossbeam-channel.workspace = true
+minijinja.workspace = true
+minijinja-contrib.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+rinfer-core.workspace = true
+rinfer-cpu.workspace = true
+rinfer-cuda.workspace = true
+rinfer-formats.workspace = true
+rinfer-kv.workspace = true
+rinfer-metal.workspace = true
+rinfer-models.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokenizers.workspace = true
+tokio.workspace = true
+tracing.workspace = true

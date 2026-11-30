@@ -1,0 +1,661 @@
+#include "common.h"
+
+struct NormParams {
+    uint rows;
+    uint hidden;
+    float eps;
+    float offset;
+    int x_dtype;
+    int r_dtype;
+    int w_dtype;
+    int b_dtype;
+    int out_dtype;
+    uint has_weight;
+    uint has_bias;
+};
+
+// Grid: (rows, 1, 1), Threadgroup: (256, 1, 1)
+kernel void rmsnorm_kernel(
+    device const uchar* X [[buffer(0)]],
+    device const uchar* W [[buffer(1)]],
+    device uchar* Out [[buffer(2)]],
+    constant NormParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (tgid >= p.rows) return;
+    threadgroup float shared[32];
+    uint base = tgid * p.hidden;
+
+    float ss = 0.0f;
+    for (uint i = tid; i < p.hidden; i += 256) {
+        float v = load_elem(X, base + i, p.x_dtype);
+        ss += v * v;
+    }
+    ss = simd_sum(ss);
+    if ((tid & 31u) == 0u) shared[tid >> 5] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        float v = (tid < 8u) ? shared[tid] : 0.0f;
+        v = simd_sum(v);
+        if (tid == 0u) shared[0] = rsqrt(v / float(p.hidden) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_rms = shared[0];
+
+    for (uint i = tid; i < p.hidden; i += 256) {
+        float x = load_elem(X, base + i, p.x_dtype);
+        float w = load_elem(W, i, p.w_dtype) + p.offset;
+        store_elem(Out, base + i, p.out_dtype, x * inv_rms * w);
+    }
+}
+
+kernel void add_rmsnorm_kernel(
+    device uchar* X [[buffer(0)]],
+    device const uchar* R [[buffer(1)]],
+    device const uchar* W [[buffer(2)]],
+    device uchar* NormOut [[buffer(3)]],
+    constant NormParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (tgid >= p.rows) return;
+    threadgroup float shared[32];
+    uint base = tgid * p.hidden;
+
+    float ss = 0.0f;
+    for (uint i = tid; i < p.hidden; i += 256) {
+        float v = load_elem(X, base + i, p.x_dtype) + load_elem(R, base + i, p.r_dtype);
+        store_elem(X, base + i, p.x_dtype, v);
+        ss += v * v;
+    }
+    ss = simd_sum(ss);
+    if ((tid & 31u) == 0u) shared[tid >> 5] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        float v = (tid < 8u) ? shared[tid] : 0.0f;
+        v = simd_sum(v);
+        if (tid == 0u) shared[0] = rsqrt(v / float(p.hidden) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_rms = shared[0];
+
+    for (uint i = tid; i < p.hidden; i += 256) {
+        float x = load_elem(X, base + i, p.x_dtype);
+        float w = load_elem(W, i, p.w_dtype) + p.offset;
+        store_elem(NormOut, base + i, p.out_dtype, x * inv_rms * w);
+    }
+}
+
+kernel void layer_norm_kernel(
+    device const uchar* X [[buffer(0)]],
+    device const uchar* W [[buffer(1)]],
+    device const uchar* B [[buffer(2)]],
+    device uchar* Out [[buffer(3)]],
+    constant NormParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (tgid >= p.rows) return;
+    threadgroup float shared_sum[32];
+    threadgroup float shared_sq[32];
+    uint base = tgid * p.hidden;
+
+    float s = 0.0f;
+    float sq = 0.0f;
+    for (uint i = tid; i < p.hidden; i += 256) {
+        float v = load_elem(X, base + i, p.x_dtype);
+        s += v;
+        sq += v * v;
+    }
+    s = simd_sum(s);
+    sq = simd_sum(sq);
+    if ((tid & 31u) == 0u) {
+        shared_sum[tid >> 5] = s;
+        shared_sq[tid >> 5] = sq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        float ts = simd_sum((tid < 8u) ? shared_sum[tid] : 0.0f);
+        float tsq = simd_sum((tid < 8u) ? shared_sq[tid] : 0.0f);
+        if (tid == 0u) {
+            float mean = ts / float(p.hidden);
+            float var = max(tsq / float(p.hidden) - mean * mean, 0.0f);
+            shared_sum[0] = mean;
+            shared_sq[0] = rsqrt(var + p.eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mean = shared_sum[0];
+    float inv = shared_sq[0];
+
+    for (uint i = tid; i < p.hidden; i += 256) {
+        float v = (load_elem(X, base + i, p.x_dtype) - mean) * inv;
+        if (p.has_weight) v *= load_elem(W, i, p.w_dtype);
+        if (p.has_bias) v += load_elem(B, i, p.b_dtype);
+        store_elem(Out, base + i, p.out_dtype, v);
+    }
+}
+
+struct GroupNormParams {
+    uint batch;
+    uint channels;
+    uint num_groups;
+    uint hw;
+    float eps;
+    int x_dtype;
+    int w_dtype;
+    int b_dtype;
+    int out_dtype;
+    uint has_weight;
+    uint has_bias;
+};
+
+// Grid: (batch * num_groups, 1, 1), Threadgroup: (256, 1, 1)
+kernel void group_norm_kernel(
+    device const uchar* X [[buffer(0)]],
+    device const uchar* W [[buffer(1)]],
+    device const uchar* B [[buffer(2)]],
+    device uchar* Out [[buffer(3)]],
+    constant GroupNormParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint bi = tgid / p.num_groups;
+    uint gi = tgid % p.num_groups;
+    if (bi >= p.batch) return;
+
+    uint c_per_g = p.channels / p.num_groups;
+    uint c_start = gi * c_per_g;
+    uint group_elems = c_per_g * p.hw;
+    uint x_base = (bi * p.channels + c_start) * p.hw;
+
+    threadgroup float shared_s[32];
+    threadgroup float shared_sq[32];
+
+    float s = 0.0f;
+    float sq = 0.0f;
+    for (uint i = tid; i < group_elems; i += 256) {
+        float v = load_elem(X, x_base + i, p.x_dtype);
+        s += v;
+        sq += v * v;
+    }
+    s = simd_sum(s);
+    sq = simd_sum(sq);
+    if ((tid & 31u) == 0u) {
+        shared_s[tid >> 5] = s;
+        shared_sq[tid >> 5] = sq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        float ts = simd_sum((tid < 8u) ? shared_s[tid] : 0.0f);
+        float tsq = simd_sum((tid < 8u) ? shared_sq[tid] : 0.0f);
+        if (tid == 0u) {
+            float mean = ts / float(group_elems);
+            float var = max(tsq / float(group_elems) - mean * mean, 0.0f);
+            shared_s[0] = mean;
+            shared_sq[0] = rsqrt(var + p.eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mean = shared_s[0];
+    float inv = shared_sq[0];
+
+    for (uint i = tid; i < group_elems; i += 256) {
+        uint ch = c_start + (i / p.hw);
+        float v = (load_elem(X, x_base + i, p.x_dtype) - mean) * inv;
+        if (p.has_weight) v *= load_elem(W, ch, p.w_dtype);
+        if (p.has_bias) v += load_elem(B, ch, p.b_dtype);
+        store_elem(Out, x_base + i, p.out_dtype, v);
+    }
+}
+
+struct AdaLnParams {
+    uint rows;
+    uint hidden;
+    float eps;
+    int x_dtype;
+    int sh_dtype;
+    int sc_dtype;
+    int out_dtype;
+};
+
+kernel void ada_ln_zero_kernel(
+    device const uchar* X [[buffer(0)]],
+    device const uchar* Shift [[buffer(1)]],
+    device const uchar* Scale [[buffer(2)]],
+    device uchar* Out [[buffer(3)]],
+    constant AdaLnParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (tgid >= p.rows) return;
+    threadgroup float shared_s[32];
+    threadgroup float shared_sq[32];
+    uint base = tgid * p.hidden;
+
+    float s = 0.0f;
+    float sq = 0.0f;
+    for (uint i = tid; i < p.hidden; i += 256) {
+        float v = load_elem(X, base + i, p.x_dtype);
+        s += v;
+        sq += v * v;
+    }
+    s = simd_sum(s);
+    sq = simd_sum(sq);
+    if ((tid & 31u) == 0u) {
+        shared_s[tid >> 5] = s;
+        shared_sq[tid >> 5] = sq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        float ts = simd_sum((tid < 8u) ? shared_s[tid] : 0.0f);
+        float tsq = simd_sum((tid < 8u) ? shared_sq[tid] : 0.0f);
+        if (tid == 0u) {
+            float mean = ts / float(p.hidden);
+            float var = max(tsq / float(p.hidden) - mean * mean, 0.0f);
+            shared_s[0] = mean;
+            shared_sq[0] = rsqrt(var + p.eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mean = shared_s[0];
+    float inv = shared_sq[0];
+
+    for (uint i = tid; i < p.hidden; i += 256) {
+        float n = (load_elem(X, base + i, p.x_dtype) - mean) * inv;
+        float sc = load_elem(Scale, i, p.sc_dtype);
+        float sh = load_elem(Shift, i, p.sh_dtype);
+        store_elem(Out, base + i, p.out_dtype, n * (1.0f + sc) + sh);
+    }
+}
+
+struct RopeParams {
+    uint num_tokens;
+    uint num_heads;
+    uint head_dim;
+    uint rotary_dim;
+    float theta;
+    float eps;
+    uint style;       // 0 = NeoX, 1 = GptJ
+    uint has_norm;
+    int x_dtype;
+    int norm_dtype;
+    int pos_dtype;
+    // Scaling
+    uint scaling_kind; // 0=None, 1=Linear, 2=Llama3, 3=YaRN
+    float factor;
+    float low_freq_factor;
+    float high_freq_factor;
+    float orig_max_pos;
+    float beta_fast;
+    float beta_slow;
+    float attn_factor;
+    // MRope
+    uint sec0;
+    uint sec1;
+    uint sec2;
+    uint interleaved;
+};
+
+inline void compute_inv_freq(uint p_idx, constant RopeParams& p, thread float& inv_freq, thread float& mscale) {
+    float base_f = 1.0f / pow(p.theta, float(2 * p_idx) / float(p.rotary_dim));
+    mscale = 1.0f;
+    if (p.scaling_kind == 1u) {
+        inv_freq = base_f / p.factor;
+    } else if (p.scaling_kind == 2u) {
+        float wavelen = 6.28318530718f / base_f;
+        float high_w = p.orig_max_pos / p.high_freq_factor;
+        float low_w = p.orig_max_pos / p.low_freq_factor;
+        if (wavelen < high_w) inv_freq = base_f;
+        else if (wavelen > low_w) inv_freq = base_f / p.factor;
+        else {
+            float sm = (p.orig_max_pos / wavelen - p.low_freq_factor) / (p.high_freq_factor - p.low_freq_factor);
+            inv_freq = (1.0f - sm) * base_f / p.factor + sm * base_f;
+        }
+    } else if (p.scaling_kind == 3u) {
+        float low = floor(max(0.0f, float(p.rotary_dim) * log(p.orig_max_pos / (p.beta_fast * 6.28318530718f)) / (2.0f * log(p.theta))));
+        float high = ceil(min(float(p.rotary_dim - 1), float(p.rotary_dim) * log(p.orig_max_pos / (p.beta_slow * 6.28318530718f)) / (2.0f * log(p.theta))));
+        float ramp = (abs(high - low) < 1e-6f) ? 0.0f : clamp((float(p_idx) - low) / (high - low), 0.0f, 1.0f);
+        inv_freq = base_f * ((1.0f - ramp) / p.factor + ramp);
+        mscale = p.attn_factor;
+    } else {
+        inv_freq = base_f;
+    }
+}
+
+inline int read_pos_i32(device const uchar* pos, uint idx, int pos_dtype) {
+    if (pos_dtype == DTYPE_I32 || pos_dtype == DTYPE_U32) {
+        return reinterpret_cast<device const int*>(pos)[idx];
+    }
+    return int(reinterpret_cast<device const long*>(pos)[idx]);
+}
+
+// 1 threadgroup (32 lanes) per (token, head). Grid: (num_heads, num_tokens, 1)
+kernel void qk_norm_rope_kernel(
+    device uchar* X [[buffer(0)]],
+    device const uchar* norm_w [[buffer(1)]],
+    device const uchar* positions [[buffer(2)]],
+    constant RopeParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    uint h = tgid.x;
+    uint tok = tgid.y;
+    if (h >= p.num_heads || tok >= p.num_tokens) return;
+
+    uint base = (tok * p.num_heads + h) * p.head_dim;
+    float pos = float(read_pos_i32(positions, tok, p.pos_dtype));
+
+    threadgroup float vals[256];
+    float ss = 0.0f;
+    for (uint d = lane; d < p.head_dim; d += 32) {
+        float v = load_elem(X, base + d, p.x_dtype);
+        vals[d] = v;
+        ss += v * v;
+    }
+    if (p.has_norm) {
+        ss = simd_sum(ss);
+        float inv = rsqrt(ss / float(p.head_dim) + p.eps);
+        for (uint d = lane; d < p.head_dim; d += 32) {
+            vals[d] = vals[d] * inv * load_elem(norm_w, d, p.norm_dtype);
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint half_rot = p.rotary_dim >> 1;
+    for (uint pr = lane; pr < half_rot; pr += 32) {
+        float inv_f, mscale;
+        compute_inv_freq(pr, p, inv_f, mscale);
+        float angle = pos * inv_f;
+        float s = sin(angle);
+        float c = cos(angle);
+        uint i0 = (p.style == 0u) ? pr : (2 * pr);
+        uint i1 = (p.style == 0u) ? (pr + half_rot) : (2 * pr + 1);
+        float x0 = vals[i0];
+        float x1 = vals[i1];
+        vals[i0] = (x0 * c - x1 * s) * mscale;
+        vals[i1] = (x0 * s + x1 * c) * mscale;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint d = lane; d < p.head_dim; d += 32) {
+        store_elem(X, base + d, p.x_dtype, vals[d]);
+    }
+}
+
+kernel void mrope_kernel(
+    device uchar* X [[buffer(0)]],
+    device const uchar* norm_w [[buffer(1)]],
+    device const uchar* positions_3d [[buffer(2)]],
+    constant RopeParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    uint h = tgid.x;
+    uint tok = tgid.y;
+    if (h >= p.num_heads || tok >= p.num_tokens) return;
+
+    uint base = (tok * p.num_heads + h) * p.head_dim;
+    float pt = float(read_pos_i32(positions_3d, tok, p.pos_dtype));
+    float ph = float(read_pos_i32(positions_3d, p.num_tokens + tok, p.pos_dtype));
+    float pw = float(read_pos_i32(positions_3d, 2 * p.num_tokens + tok, p.pos_dtype));
+
+    threadgroup float vals[256];
+    float ss = 0.0f;
+    for (uint d = lane; d < p.head_dim; d += 32) {
+        float v = load_elem(X, base + d, p.x_dtype);
+        vals[d] = v;
+        ss += v * v;
+    }
+    if (p.has_norm) {
+        ss = simd_sum(ss);
+        float inv = rsqrt(ss / float(p.head_dim) + p.eps);
+        for (uint d = lane; d < p.head_dim; d += 32) {
+            vals[d] = vals[d] * inv * load_elem(norm_w, d, p.norm_dtype);
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint half_rot = p.rotary_dim >> 1;
+    for (uint pr = lane; pr < half_rot; pr += 32) {
+        uint axis = (p.interleaved != 0u) ? (pr % 3u)
+            : ((pr < p.sec0) ? 0u : ((pr < p.sec0 + p.sec1) ? 1u : 2u));
+        float pos = (axis == 0u) ? pt : ((axis == 1u) ? ph : pw);
+        float inv_f = 1.0f / pow(p.theta, float(2 * pr) / float(p.rotary_dim));
+        float angle = pos * inv_f;
+        float s = sin(angle);
+        float c = cos(angle);
+        float x0 = vals[pr];
+        float x1 = vals[pr + half_rot];
+        vals[pr] = x0 * c - x1 * s;
+        vals[pr + half_rot] = x0 * s + x1 * c;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint d = lane; d < p.head_dim; d += 32) {
+        store_elem(X, base + d, p.x_dtype, vals[d]);
+    }
+}
+
+struct ActMulParams {
+    uint rows;
+    uint inter;
+    int in_dtype;
+    int out_dtype;
+};
+
+kernel void silu_mul_kernel(
+    device const uchar* In [[buffer(0)]],
+    device uchar* Out [[buffer(1)]],
+    constant ActMulParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint i = gid.x;
+    uint r = gid.y;
+    if (i >= p.inter || r >= p.rows) return;
+    uint base = r * (p.inter * 2);
+    float g = load_elem(In, base + i, p.in_dtype);
+    float u = load_elem(In, base + p.inter + i, p.in_dtype);
+    float silu = g / (1.0f + exp(-g));
+    store_elem(Out, r * p.inter + i, p.out_dtype, silu * u);
+}
+
+kernel void gelu_mul_kernel(
+    device const uchar* In [[buffer(0)]],
+    device uchar* Out [[buffer(1)]],
+    constant ActMulParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint i = gid.x;
+    uint r = gid.y;
+    if (i >= p.inter || r >= p.rows) return;
+    uint base = r * (p.inter * 2);
+    float g = load_elem(In, base + i, p.in_dtype);
+    float u = load_elem(In, base + p.inter + i, p.in_dtype);
+    store_elem(Out, r * p.inter + i, p.out_dtype, gelu_tanh_f(g) * u);
+}
+
+struct EmbedParams {
+    uint num_tokens;
+    uint hidden;
+    int tbl_dtype;
+    int ids_dtype;
+    int out_dtype;
+};
+
+kernel void embedding_gather_kernel(
+    device const uchar* Table [[buffer(0)]],
+    device const uchar* Ids [[buffer(1)]],
+    device uchar* Out [[buffer(2)]],
+    constant EmbedParams& p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint d = gid.x;
+    uint t = gid.y;
+    if (d >= p.hidden || t >= p.num_tokens) return;
+    uint tid = uint(read_pos_i32(Ids, t, p.ids_dtype));
+    float v = load_elem(Table, tid * p.hidden + d, p.tbl_dtype);
+    store_elem(Out, t * p.hidden + d, p.out_dtype, v);
+}
+
+struct ElemParams {
+    uint count;
+    uint cols;
+    float scalar;
+    uint mode;
+    int a_dtype;
+    int b_dtype;
+};
+
+kernel void add_inplace_kernel(
+    device uchar* A [[buffer(0)]],
+    device const uchar* B [[buffer(1)]],
+    constant ElemParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.count) return;
+    float v = load_elem(A, gid, p.a_dtype) + load_elem(B, gid, p.b_dtype);
+    store_elem(A, gid, p.a_dtype, v);
+}
+
+kernel void add_bias_inplace_kernel(
+    device uchar* A [[buffer(0)]],
+    device const uchar* Bias [[buffer(1)]],
+    constant ElemParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.count) return;
+    uint col = gid % p.cols;
+    float v = load_elem(A, gid, p.a_dtype) + load_elem(Bias, col, p.b_dtype);
+    store_elem(A, gid, p.a_dtype, v);
+}
+
+kernel void scale_inplace_kernel(
+    device uchar* A [[buffer(0)]],
+    constant ElemParams& p [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.count) return;
+    store_elem(A, gid, p.a_dtype, load_elem(A, gid, p.a_dtype) * p.scalar);
+}
+
+kernel void cast_dtype_kernel(
+    device const uchar* Src [[buffer(0)]],
+    device uchar* Dst [[buffer(1)]],
+    constant ElemParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.count) return;
+    store_elem(Dst, gid, p.b_dtype, load_elem(Src, gid, p.a_dtype));
+}
+
+kernel void gelu_inplace_kernel(
+    device uchar* X [[buffer(0)]],
+    constant ElemParams& p [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.count) return;
+    float v = load_elem(X, gid, p.a_dtype);
+    float o = (p.mode != 0u) ? gelu_tanh_f(v) : gelu_exact_f(v);
+    store_elem(X, gid, p.a_dtype, o);
+}
+
+kernel void silu_inplace_kernel(
+    device uchar* X [[buffer(0)]],
+    constant ElemParams& p [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.count) return;
+    float v = load_elem(X, gid, p.a_dtype);
+    store_elem(X, gid, p.a_dtype, v / (1.0f + exp(-v)));
+}
+
+struct Conv2dParamsGpu {
+    uint batch;
+    uint cin;
+    uint h;
+    uint w;
+    uint cout;
+    uint kh;
+    uint kw;
+    uint oh;
+    uint ow;
+    uint stride_h;
+    uint stride_w;
+    uint pad_h;
+    uint pad_w;
+    uint dil_h;
+    uint dil_w;
+    uint groups;
+    uint has_bias;
+    int in_dtype;
+    int w_dtype;
+    int b_dtype;
+    int out_dtype;
+};
+
+kernel void conv2d_kernel(
+    device const uchar* Input [[buffer(0)]],
+    device const uchar* Weight [[buffer(1)]],
+    device const uchar* Bias [[buffer(2)]],
+    device uchar* Out [[buffer(3)]],
+    constant Conv2dParamsGpu& p [[buffer(4)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint ox = gid.x;
+    uint oy = gid.y;
+    uint bc = gid.z;
+    if (ox >= p.ow || oy >= p.oh || bc >= p.batch * p.cout) return;
+
+    uint bi = bc / p.cout;
+    uint co = bc % p.cout;
+    uint cout_g = p.cout / p.groups;
+    uint cin_g = p.cin / p.groups;
+    uint grp = co / cout_g;
+    uint cin_start = grp * cin_g;
+
+    float sum = p.has_bias ? load_elem(Bias, co, p.b_dtype) : 0.0f;
+    for (uint ci = 0; ci < cin_g; ci++) {
+        uint ic = cin_start + ci;
+        for (uint ky = 0; ky < p.kh; ky++) {
+            int iy = int(oy * p.stride_h + ky * p.dil_h) - int(p.pad_h);
+            if (iy < 0 || iy >= int(p.h)) continue;
+            for (uint kx = 0; kx < p.kw; kx++) {
+                int ix = int(ox * p.stride_w + kx * p.dil_w) - int(p.pad_w);
+                if (ix < 0 || ix >= int(p.w)) continue;
+                uint in_idx = ((bi * p.cin + ic) * p.h + uint(iy)) * p.w + uint(ix);
+                uint w_idx = ((co * cin_g + ci) * p.kh + ky) * p.kw + kx;
+                sum += load_elem(Input, in_idx, p.in_dtype) * load_elem(Weight, w_idx, p.w_dtype);
+            }
+        }
+    }
+    uint out_idx = (bc * p.oh + oy) * p.ow + ox;
+    store_elem(Out, out_idx, p.out_dtype, sum);
+}
+
+struct UpsampleParams {
+    uint bc_total;
+    uint h;
+    uint w;
+    uint oh;
+    uint ow;
+    int in_dtype;
+    int out_dtype;
+};
+
+kernel void upsample_nearest_2x_kernel(
+    device const uchar* Input [[buffer(0)]],
+    device uchar* Out [[buffer(1)]],
+    constant UpsampleParams& p [[buffer(2)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint ox = gid.x;
+    uint oy = gid.y;
+    uint bc = gid.z;
+    if (ox >= p.ow || oy >= p.oh || bc >= p.bc_total) return;
+    uint iy = oy >> 1;
+    uint ix = ox >> 1;
+    float v = load_elem(Input, (bc * p.h + iy) * p.w + ix, p.in_dtype);
+    store_elem(Out, (bc * p.oh + oy) * p.ow + ox, p.out_dtype, v);
+}

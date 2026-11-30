@@ -1,0 +1,160 @@
+#[cfg(feature = "nccl")]
+mod nccl_impl {
+    use crate::context::CudaBuffer;
+    use cudarc::driver::CudaStream;
+    use cudarc::nccl::{Comm, ReduceOp};
+    use rinfer_core::{Communicator, ComputeBackend, DType, Result, RinferError, Shape, Tensor};
+    use std::sync::Arc;
+
+    /// Multi-GPU NCCL collective communicator backed by `cudarc::nccl::Comm`.
+    pub struct NcclCommunicator {
+        comm: Comm,
+    }
+
+    unsafe impl Send for NcclCommunicator {}
+    unsafe impl Sync for NcclCommunicator {}
+
+    impl NcclCommunicator {
+        pub fn from_streams(streams: Vec<Arc<CudaStream>>) -> Result<Vec<Arc<Self>>> {
+            let comms = Comm::from_devices(streams)
+                .map_err(|e| RinferError::CommError(format!("NCCL init: {e:?}")))?;
+            Ok(comms
+                .into_iter()
+                .map(|comm| Arc::new(Self { comm }))
+                .collect())
+        }
+    }
+
+    impl Communicator for NcclCommunicator {
+        fn rank(&self) -> usize {
+            self.comm.rank()
+        }
+
+        fn world_size(&self) -> usize {
+            self.comm.world_size()
+        }
+
+        fn all_reduce_sum(&self, backend: &dyn ComputeBackend, tensor: &mut Tensor) -> Result<()> {
+            if self.world_size() == 1 {
+                return Ok(());
+            }
+            let stream = self.comm.stream();
+            match tensor.dtype {
+                DType::F32 => {
+                    let count = tensor.numel();
+                    let ptr = crate::context::cuda_ptr(tensor)?;
+                    let mut view = unsafe {
+                        stream.upgrade_device_ptr::<f32>(ptr, count)
+                    };
+                    self.comm
+                        .all_reduce_in_place(&mut view, &ReduceOp::Sum)
+                        .map_err(|e| RinferError::CommError(format!("NCCL all_reduce: {e:?}")))?;
+                    view.leak();
+                    Ok(())
+                }
+                DType::F16 => {
+                    let count = tensor.numel();
+                    let ptr = crate::context::cuda_ptr(tensor)?;
+                    let mut view = unsafe {
+                        stream.upgrade_device_ptr::<half::f16>(ptr, count)
+                    };
+                    self.comm
+                        .all_reduce_in_place(&mut view, &ReduceOp::Sum)
+                        .map_err(|e| RinferError::CommError(format!("NCCL all_reduce f16: {e:?}")))?;
+                    view.leak();
+                    Ok(())
+                }
+                DType::BF16 => {
+                    let count = tensor.numel();
+                    let ptr = crate::context::cuda_ptr(tensor)?;
+                    let mut view = unsafe {
+                        stream.upgrade_device_ptr::<half::bf16>(ptr, count)
+                    };
+                    self.comm
+                        .all_reduce_in_place(&mut view, &ReduceOp::Sum)
+                        .map_err(|e| RinferError::CommError(format!("NCCL all_reduce bf16: {e:?}")))?;
+                    view.leak();
+                    Ok(())
+                }
+                dt => {
+                    let mut f32_t = backend.alloc(tensor.shape, DType::F32)?;
+                    backend.cast_dtype(tensor, &mut f32_t)?;
+                    self.all_reduce_sum(backend, &mut f32_t)?;
+                    backend.cast_dtype(&f32_t, tensor)?;
+                    let _ = dt;
+                    Ok(())
+                }
+            }
+        }
+
+        fn all_gather(&self, backend: &dyn ComputeBackend, tensor: &Tensor, dim: usize) -> Result<Tensor> {
+            if self.world_size() == 1 {
+                let mut out = backend.alloc(tensor.shape, tensor.dtype)?;
+                backend.copy_tensor(tensor, &mut out)?;
+                return Ok(out);
+            }
+            if dim != 0 {
+                return Err(RinferError::Unsupported(
+                    "NCCL all_gather currently fast-paths dim == 0".into(),
+                ));
+            }
+            let mut out_dims = tensor.shape.as_slice().to_vec();
+            out_dims[0] *= self.world_size();
+            let out = backend.alloc(Shape::new(&out_dims)?, tensor.dtype)?;
+            let stream = self.comm.stream();
+            let s_ptr = crate::context::cuda_ptr(tensor)?;
+            let r_ptr = crate::context::cuda_ptr(&out)?;
+            let n_bytes = tensor.size_bytes();
+            let mut s_view = unsafe { stream.upgrade_device_ptr::<u8>(s_ptr, n_bytes) };
+            let mut r_view =
+                unsafe { stream.upgrade_device_ptr::<u8>(r_ptr, n_bytes * self.world_size()) };
+            self.comm
+                .all_gather(&s_view, &mut r_view)
+                .map_err(|e| RinferError::CommError(format!("NCCL all_gather: {e:?}")))?;
+            let _ = (&mut s_view, &mut r_view);
+            s_view.leak();
+            r_view.leak();
+            let _ = CudaBuffer::alloc;
+            Ok(out)
+        }
+
+        fn broadcast(&self, _backend: &dyn ComputeBackend, tensor: &mut Tensor, root: usize) -> Result<()> {
+            if self.world_size() == 1 {
+                return Ok(());
+            }
+            let stream = self.comm.stream();
+            let ptr = crate::context::cuda_ptr(tensor)?;
+            let mut view = unsafe { stream.upgrade_device_ptr::<u8>(ptr, tensor.size_bytes()) };
+            self.comm
+                .broadcast_in_place(&mut view, root as i32)
+                .map_err(|e| RinferError::CommError(format!("NCCL broadcast: {e:?}")))?;
+            view.leak();
+            Ok(())
+        }
+
+        fn send(&self, _backend: &dyn ComputeBackend, tensor: &Tensor, dst: usize) -> Result<()> {
+            let stream = self.comm.stream();
+            let ptr = crate::context::cuda_ptr(tensor)?;
+            let view = unsafe { stream.upgrade_device_ptr::<u8>(ptr, tensor.size_bytes()) };
+            self.comm
+                .send(&view, dst as i32)
+                .map_err(|e| RinferError::CommError(format!("NCCL send: {e:?}")))?;
+            view.leak();
+            Ok(())
+        }
+
+        fn recv(&self, _backend: &dyn ComputeBackend, tensor: &mut Tensor, src: usize) -> Result<()> {
+            let stream = self.comm.stream();
+            let ptr = crate::context::cuda_ptr(tensor)?;
+            let mut view = unsafe { stream.upgrade_device_ptr::<u8>(ptr, tensor.size_bytes()) };
+            self.comm
+                .recv(&mut view, src as i32)
+                .map_err(|e| RinferError::CommError(format!("NCCL recv: {e:?}")))?;
+            view.leak();
+            Ok(())
+        }
+    }
+}
+
+#[cfg(feature = "nccl")]
+pub use nccl_impl::NcclCommunicator;

@@ -1,0 +1,637 @@
+use clap::{Parser, Subcommand};
+use rinfer_core::{DType, DeviceId, Result, RinferError};
+use rinfer_diffusion::DiffusionEngine;
+use rinfer_engine::{
+    default_auto_device, make_backend, ChatMessage, EngineConfig, EngineHandle, GenerateRequest,
+    InferenceEngine, ParallelConfig, PromptInput, SamplingParams,
+};
+use rinfer_formats::{resolve_model_path, ResolvedModel, WeightSource};
+use rinfer_kv::KvBlockPool;
+use rinfer_models::{DiffusionPipeline, ImageGenRequest, ModelConfig};
+use rinfer_server::serve_http;
+use std::io::{self, BufRead, Write};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+#[derive(Parser)]
+#[command(
+    name = "rinfer",
+    version,
+    about = "High-performance single-binary Rust inference engine for Text & Image (Metal / CUDA / CPU)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run one-shot or interactive streaming inference
+    Run {
+        model: String,
+        #[arg(long)]
+        prompt: Option<String>,
+        #[arg(long)]
+        image: Vec<PathBuf>,
+        #[arg(long)]
+        system: Option<String>,
+        #[arg(long, default_value = "auto")]
+        device: String,
+        #[arg(long, default_value = "bf16")]
+        kv_dtype: String,
+        #[arg(long, default_value_t = 1)]
+        tp: usize,
+        #[arg(long, default_value_t = 1)]
+        pp: usize,
+        #[arg(long, default_value_t = 256)]
+        max_tokens: usize,
+        #[arg(long)]
+        temp: Option<f32>,
+        #[arg(long)]
+        top_p: Option<f32>,
+        #[arg(long)]
+        top_k: Option<usize>,
+        #[arg(long)]
+        seed: Option<u64>,
+        #[arg(long, default_value_t = false)]
+        no_think: bool,
+        #[arg(long, default_value_t = false)]
+        no_prefix_cache: bool,
+    },
+    /// Start an OpenAI-compatible HTTP / SSE server
+    Serve {
+        model: String,
+        #[arg(long, default_value = "0.0.0.0")]
+        host: String,
+        #[arg(long, default_value_t = 8000)]
+        port: u16,
+        #[arg(long, default_value = "auto")]
+        device: String,
+        #[arg(long, default_value_t = 64)]
+        max_num_seqs: usize,
+        #[arg(long, default_value_t = 2048)]
+        max_batched_tokens: usize,
+        #[arg(long, default_value_t = 0.85)]
+        gpu_mem_util: f32,
+        #[arg(long, default_value = "bf16")]
+        kv_dtype: String,
+        #[arg(long, default_value_t = 1)]
+        tp: usize,
+        #[arg(long, default_value_t = 1)]
+        pp: usize,
+        #[arg(long)]
+        diffusion_model: Option<String>,
+        #[arg(long, default_value_t = false)]
+        no_prefix_cache: bool,
+    },
+    /// Benchmark TTFT, prefill/decode tok/s, and concurrency scaling
+    Bench {
+        model: String,
+        #[arg(long, default_value_t = 256)]
+        prompt_len: usize,
+        #[arg(long, default_value_t = 64)]
+        gen_len: usize,
+        #[arg(long, default_value = "1,4")]
+        concurrency: String,
+        #[arg(long, default_value = "auto")]
+        device: String,
+        #[arg(long, default_value = "bf16")]
+        kv_dtype: String,
+        #[arg(long, default_value_t = 1)]
+        tp: usize,
+    },
+    /// Inspect model architecture, weights, quantization scheme, and memory footprint
+    Inspect { model: String },
+    /// Generate images with a Diffusion / Flow-Matching pipeline (FLUX / SDXL / SD1.5)
+    Image {
+        model: String,
+        #[arg(long)]
+        prompt: String,
+        #[arg(long)]
+        negative_prompt: Option<String>,
+        #[arg(long, default_value = "512x512")]
+        size: String,
+        #[arg(long, default_value_t = 4)]
+        steps: usize,
+        #[arg(long, default_value_t = 3.5)]
+        guidance: f32,
+        #[arg(long)]
+        seed: Option<u64>,
+        #[arg(long, default_value = "auto")]
+        device: String,
+        #[arg(long, default_value_t = false)]
+        offload: bool,
+        #[arg(short, long, default_value = "out.png")]
+        output: PathBuf,
+    },
+}
+
+fn parse_device(s: &str) -> Result<DeviceId> {
+    let lower = s.to_ascii_lowercase();
+    if lower == "auto" {
+        return Ok(default_auto_device());
+    }
+    if lower == "cpu" {
+        return Ok(DeviceId::Cpu);
+    }
+    if let Some(rest) = lower.strip_prefix("metal") {
+        let idx = rest.strip_prefix(':').unwrap_or("0").parse().unwrap_or(0);
+        return Ok(DeviceId::Metal(idx));
+    }
+    if let Some(rest) = lower.strip_prefix("cuda") {
+        let idx = rest.strip_prefix(':').unwrap_or("0").parse().unwrap_or(0);
+        return Ok(DeviceId::Cuda(idx));
+    }
+    Err(RinferError::InvalidArgument(format!(
+        "unknown device '{s}' (expected auto|cpu|metal|cuda|cuda:N)"
+    )))
+}
+
+fn parse_kv_dtype(s: &str) -> Result<DType> {
+    match s.to_ascii_lowercase().as_str() {
+        "bf16" | "bfloat16" => Ok(DType::BF16),
+        "f16" | "fp16" | "float16" => Ok(DType::F16),
+        "f32" | "fp32" | "float32" => Ok(DType::F32),
+        "fp8" | "f8e4m3" | "e4m3" => Ok(DType::F8E4M3),
+        other => Err(RinferError::InvalidArgument(format!(
+            "unsupported kv-dtype '{other}' (expected bf16|f16|f32|fp8)"
+        ))),
+    }
+}
+
+fn build_parallel(device: DeviceId, tp: usize, pp: usize) -> ParallelConfig {
+    let world = tp * pp;
+    let devices = match device {
+        DeviceId::Cuda(start) if world > 1 => (0..world).map(|i| DeviceId::Cuda(start + i)).collect(),
+        _ => vec![device],
+    };
+    ParallelConfig {
+        tp_size: tp,
+        pp_size: pp,
+        devices,
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "rinfer=info,warn".into()),
+        )
+        .init();
+
+    if let Err(e) = real_main().await {
+        eprintln!("rinfer error: {e}");
+        std::process::exit(1);
+    }
+}
+
+async fn real_main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Command::Inspect { model } => cmd_inspect(&model),
+        Command::Run {
+            model,
+            prompt,
+            image,
+            system,
+            device,
+            kv_dtype,
+            tp,
+            pp,
+            max_tokens,
+            temp,
+            top_p,
+            top_k,
+            seed,
+            no_think,
+            no_prefix_cache,
+        } => {
+            let dev = parse_device(&device)?;
+            let kv_dt = parse_kv_dtype(&kv_dtype)?;
+            let eng_cfg = EngineConfig {
+                model: model.clone(),
+                device: dev,
+                kv_dtype: kv_dt,
+                enable_prefix_cache: !no_prefix_cache,
+                parallel: build_parallel(dev, tp, pp),
+                ..Default::default()
+            };
+            let t0 = Instant::now();
+            let engine = InferenceEngine::load(eng_cfg)?;
+            eprintln!(
+                "Loaded '{}' on {} (tp={}, pp={}, kv={}) in {:.2}s",
+                model,
+                dev,
+                tp,
+                pp,
+                kv_dt,
+                t0.elapsed().as_secs_f64()
+            );
+
+            let mut imgs = Vec::new();
+            for p in &image {
+                imgs.push(std::fs::read(p)?);
+            }
+
+            let mcfg = engine.handle.model_config.as_ref().unwrap();
+            let sampling = SamplingParams {
+                temperature: temp.unwrap_or(mcfg.default_temperature),
+                top_p: top_p.unwrap_or(mcfg.default_top_p),
+                top_k: top_k.unwrap_or(mcfg.default_top_k),
+                max_tokens,
+                seed,
+                ..Default::default()
+            };
+
+            if let Some(p_txt) = prompt {
+                run_one_turn(
+                    &engine.handle,
+                    system.as_deref(),
+                    &p_txt,
+                    imgs,
+                    sampling,
+                    if no_think { Some(false) } else { None },
+                )
+                .await?;
+            } else {
+                // Interactive multi-turn REPL leveraging Automatic Prefix Caching across turns!
+                eprintln!("Interactive chat ready. Type /exit to quit.");
+                let mut history: Vec<ChatMessage> = Vec::new();
+                if let Some(sys) = &system {
+                    history.push(ChatMessage {
+                        role: "system".into(),
+                        content: sys.clone(),
+                    });
+                }
+                let stdin = io::stdin();
+                loop {
+                    print!("\n> ");
+                    io::stdout().flush()?;
+                    let mut line = String::new();
+                    if stdin.lock().read_line(&mut line)? == 0 {
+                        break;
+                    }
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if line == "/exit" || line == "/quit" {
+                        break;
+                    }
+                    history.push(ChatMessage {
+                        role: "user".into(),
+                        content: line.to_string(),
+                    });
+                    let mut rx = engine.handle.submit(GenerateRequest {
+                        prompt: PromptInput::Chat {
+                            messages: history.clone(),
+                            enable_thinking: if no_think { Some(false) } else { None },
+                        },
+                        images: Vec::new(),
+                        sampling: sampling.clone(),
+                    })?;
+                    let mut reply = String::new();
+                    let t_start = Instant::now();
+                    let mut ttft = None;
+                    let mut c_toks = 0;
+                    while let Some(d) = rx.recv().await {
+                        if ttft.is_none() {
+                            ttft = d.ttft_ms;
+                        }
+                        if !d.text.is_empty() {
+                            print!("{}", d.text);
+                            io::stdout().flush()?;
+                            reply.push_str(&d.text);
+                        }
+                        c_toks = d.completion_tokens;
+                        if d.finish_reason.is_some() {
+                            break;
+                        }
+                    }
+                    let elapsed = t_start.elapsed().as_secs_f64();
+                    let tps = if elapsed > 0.0 {
+                        c_toks as f64 / elapsed
+                    } else {
+                        0.0
+                    };
+                    eprintln!(
+                        "\n[tokens={c_toks}, ttft={:.1}ms, speed={tps:.1} tok/s]",
+                        ttft.unwrap_or(0.0)
+                    );
+                    history.push(ChatMessage {
+                        role: "assistant".into(),
+                        content: reply,
+                    });
+                }
+            }
+            Ok(())
+        }
+        Command::Serve {
+            model,
+            host,
+            port,
+            device,
+            max_num_seqs,
+            max_batched_tokens,
+            gpu_mem_util,
+            kv_dtype,
+            tp,
+            pp,
+            diffusion_model,
+            no_prefix_cache,
+        } => {
+            let dev = parse_device(&device)?;
+            let kv_dt = parse_kv_dtype(&kv_dtype)?;
+            let eng_cfg = EngineConfig {
+                model: model.clone(),
+                device: dev,
+                kv_dtype: kv_dt,
+                max_num_seqs,
+                max_num_batched_tokens: max_batched_tokens,
+                gpu_memory_utilization: gpu_mem_util,
+                max_kv_blocks: None,
+                enable_prefix_cache: !no_prefix_cache,
+                parallel: build_parallel(dev, tp, pp),
+            };
+            let mut engine = InferenceEngine::load(eng_cfg)?;
+            if let Some(d_path) = diffusion_model {
+                let backend = make_backend(dev)?;
+                let diff = Arc::new(DiffusionEngine::load_from_dir(
+                    &PathBuf::from(&d_path),
+                    backend,
+                    false,
+                )?);
+                engine.handle.diffusion = Some(diff);
+            }
+            let addr: SocketAddr = format!("{host}:{port}")
+                .parse()
+                .map_err(|e| RinferError::InvalidArgument(format!("bad addr: {e}")))?;
+            serve_http(engine.handle.clone(), addr).await
+        }
+        Command::Bench {
+            model,
+            prompt_len,
+            gen_len,
+            concurrency,
+            device,
+            kv_dtype,
+            tp,
+        } => {
+            let dev = parse_device(&device)?;
+            let kv_dt = parse_kv_dtype(&kv_dtype)?;
+            let eng_cfg = EngineConfig {
+                model: model.clone(),
+                device: dev,
+                kv_dtype: kv_dt,
+                enable_prefix_cache: false,
+                parallel: build_parallel(dev, tp, 1),
+                ..Default::default()
+            };
+            let engine = InferenceEngine::load(eng_cfg)?;
+            let concs: Vec<usize> = concurrency
+                .split(',')
+                .filter_map(|s| s.trim().parse().ok())
+                .collect();
+
+            println!(
+                "Benchmarking '{}' on {} (kv={}, tp={}, prompt_len={}, gen_len={})",
+                model, dev, kv_dt, tp, prompt_len, gen_len
+            );
+            for conc in concs {
+                let prompt_ids: Vec<u32> = (0..prompt_len).map(|i| 100 + (i as u32 % 500)).collect();
+                let t0 = Instant::now();
+                let mut tasks = Vec::with_capacity(conc);
+                for _ in 0..conc {
+                    let h = engine.handle.clone();
+                    let pids = prompt_ids.clone();
+                    tasks.push(tokio::spawn(async move {
+                        let mut rx = h
+                            .submit(GenerateRequest {
+                                prompt: PromptInput::Tokens(pids),
+                                images: Vec::new(),
+                                sampling: SamplingParams {
+                                    temperature: 0.0,
+                                    max_tokens: gen_len,
+                                    stop_token_ids: Vec::new(),
+                                    ..Default::default()
+                                },
+                            })
+                            .unwrap();
+                        let mut ttft = 0.0;
+                        let mut ctoks = 0;
+                        while let Some(d) = rx.recv().await {
+                            if ttft == 0.0 {
+                                if let Some(ms) = d.ttft_ms {
+                                    ttft = ms;
+                                }
+                            }
+                            ctoks = d.completion_tokens;
+                            if d.finish_reason.is_some() {
+                                break;
+                            }
+                        }
+                        (ttft, ctoks)
+                    }));
+                }
+                let mut ttfts = Vec::new();
+                let mut total_gen = 0usize;
+                for t in tasks {
+                    let (ttft, ct) = t.await.unwrap();
+                    ttfts.push(ttft);
+                    total_gen += ct;
+                }
+                let wall = t0.elapsed().as_secs_f64();
+                let avg_ttft = ttfts.iter().sum::<f64>() / ttfts.len().max(1) as f64;
+                let total_tps = total_gen as f64 / wall;
+                let per_req_tps = total_tps / conc as f64;
+                println!(
+                    "  concurrency={conc:<2} | wall={wall:.2}s | avg_ttft={avg_ttft:.1}ms | total_gen={total_gen} toks | agg_decode={total_tps:.1} tok/s ({per_req_tps:.1} tok/s/req)"
+                );
+            }
+            Ok(())
+        }
+        Command::Image {
+            model,
+            prompt,
+            negative_prompt,
+            size,
+            steps,
+            guidance,
+            seed,
+            device,
+            offload,
+            output,
+        } => {
+            let dev = parse_device(&device)?;
+            let backend = make_backend(dev)?;
+            let (w, h) = size
+                .split_once('x')
+                .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
+                .unwrap_or((512, 512));
+            let diff = if model == "synthetic-flux" {
+                DiffusionEngine::new_synthetic_flux(backend, DType::F32)?
+            } else {
+                DiffusionEngine::load_from_dir(&PathBuf::from(&model), backend, offload)?
+            };
+            let t0 = Instant::now();
+            let imgs = diff.generate(&ImageGenRequest {
+                prompt,
+                negative_prompt,
+                width: w,
+                height: h,
+                steps,
+                guidance_scale: guidance,
+                seed,
+                n: 1,
+            })?;
+            std::fs::write(&output, &imgs[0].png_bytes)?;
+            println!(
+                "Generated {}x{} image to {} in {:.2}s",
+                imgs[0].width,
+                imgs[0].height,
+                output.display(),
+                t0.elapsed().as_secs_f64()
+            );
+            Ok(())
+        }
+    }
+}
+
+async fn run_one_turn(
+    handle: &EngineHandle,
+    system: Option<&str>,
+    prompt: &str,
+    images: Vec<Vec<u8>>,
+    sampling: SamplingParams,
+    enable_thinking: Option<bool>,
+) -> Result<()> {
+    let mut messages = Vec::new();
+    if let Some(sys) = system {
+        messages.push(ChatMessage {
+            role: "system".into(),
+            content: sys.into(),
+        });
+    }
+    messages.push(ChatMessage {
+        role: "user".into(),
+        content: prompt.into(),
+    });
+    let mut rx = handle.submit(GenerateRequest {
+        prompt: PromptInput::Chat {
+            messages,
+            enable_thinking,
+        },
+        images,
+        sampling,
+    })?;
+
+    let t0 = Instant::now();
+    let mut ttft = None;
+    let mut p_toks = 0;
+    let mut c_toks = 0;
+    while let Some(d) = rx.recv().await {
+        if ttft.is_none() {
+            ttft = d.ttft_ms;
+        }
+        if !d.text.is_empty() {
+            print!("{}", d.text);
+            io::stdout().flush()?;
+        }
+        p_toks = d.prompt_tokens;
+        c_toks = d.completion_tokens;
+        if d.finish_reason.is_some() {
+            break;
+        }
+    }
+    let wall = t0.elapsed().as_secs_f64();
+    let decode_secs = (wall - ttft.unwrap_or(0.0) / 1000.0).max(1e-4);
+    let decode_tps = if c_toks > 1 {
+        (c_toks - 1) as f64 / decode_secs
+    } else {
+        c_toks as f64 / wall.max(1e-4)
+    };
+    println!(
+        "\n\n--- prompt={p_toks} toks | generated={c_toks} toks | ttft={:.1}ms | decode={decode_tps:.1} tok/s | wall={wall:.2}s ---",
+        ttft.unwrap_or(0.0)
+    );
+    Ok(())
+}
+
+fn cmd_inspect(model: &str) -> Result<()> {
+    let resolved = resolve_model_path(model)?;
+    let source = WeightSource::open(&resolved)?;
+    let cfg = match &resolved {
+        ResolvedModel::SafetensorsDir(dir) => ModelConfig::from_hf_dir(dir, Some(&source))?,
+        ResolvedModel::GgufFile(_) => match &source {
+            WeightSource::Gguf { archive } => ModelConfig::from_gguf(archive)?,
+            _ => unreachable!(),
+        },
+    };
+    let (total_params, total_bytes, fmt_str) = match &source {
+        WeightSource::Safetensors { archive, quant_cfg } => {
+            let p: usize = archive
+                .tensors
+                .values()
+                .map(|i| i.shape.iter().product::<usize>())
+                .sum();
+            let b: usize = archive
+                .tensors
+                .values()
+                .map(|i| i.byte_end - i.byte_start)
+                .sum();
+            let qm = quant_cfg
+                .quant_method
+                .as_deref()
+                .unwrap_or("none (dense)");
+            (p, b, format!("Safetensors (quant={qm})"))
+        }
+        WeightSource::Gguf { archive } => {
+            let p: usize = archive
+                .tensors
+                .values()
+                .map(|i| i.shape.iter().product::<usize>())
+                .sum();
+            let b: usize = archive.tensors.values().map(|i| i.byte_len).sum();
+            (p, b, format!("GGUF v{}", archive.version))
+        }
+    };
+
+    println!("Model:         {model}");
+    println!("Resolved Path: {}", resolved.root_dir().display());
+    println!("Format:        {fmt_str}");
+    println!("Architecture:  {} ({:?})", cfg.model_type, cfg.architectures);
+    println!("Parameters:    {:.2}M ({total_params})", total_params as f64 / 1e6);
+    println!("Weight Size:   {:.2} MiB", total_bytes as f64 / (1024.0 * 1024.0));
+    println!(
+        "Layers/Heads:  {} layers | {} Q-heads | {} KV-heads | head_dim={} | hidden={} | inter={}",
+        cfg.num_hidden_layers,
+        cfg.num_attention_heads,
+        cfg.num_key_value_heads,
+        cfg.head_dim,
+        cfg.hidden_size,
+        cfg.intermediate_size
+    );
+    println!(
+        "Features:      qk_norm={} | attn_bias={} | act={:?} | tied_emb={} | dtype={} | vocab={}",
+        cfg.use_qk_norm,
+        cfg.attention_bias,
+        cfg.hidden_act,
+        cfg.tie_word_embeddings,
+        cfg.compute_dtype,
+        cfg.vocab_size
+    );
+    let kv_per_tok_bytes =
+        2 * cfg.num_hidden_layers * cfg.num_key_value_heads * cfg.head_dim * cfg.compute_dtype.size_bytes();
+    println!(
+        "KV Cache/tok:  {:.1} KiB/tok ({}) | {:.1} MiB per 1K ctx",
+        kv_per_tok_bytes as f64 / 1024.0,
+        cfg.compute_dtype,
+        (kv_per_tok_bytes * 1024) as f64 / (1024.0 * 1024.0)
+    );
+    let _ = KvBlockPool::estimate_num_blocks;
+    Ok(())
+}

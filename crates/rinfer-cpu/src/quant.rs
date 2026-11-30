@@ -1,0 +1,296 @@
+use crate::allocator::{cpu_bytes, cpu_bytes_mut, cpu_raw_buf};
+use half::{bf16, f16};
+use rayon::prelude::*;
+use rinfer_core::{e4m3_to_f32, read_f32_elem, write_f32_elem, DType, QuantizedTensor, Result, RinferError, Tensor};
+
+fn load_a_f32(a: &Tensor, m: usize, k: usize) -> Result<Vec<f32>> {
+    let bytes = cpu_bytes(a)?;
+    let mut out = vec![0.0f32; m * k];
+    for i in 0..(m * k) {
+        out[i] = read_f32_elem(bytes, i, a.dtype);
+    }
+    Ok(out)
+}
+
+fn store_out_f32(out: &mut Tensor, data: &[f32]) -> Result<()> {
+    let dt = out.dtype;
+    let bytes = cpu_bytes_mut(out)?;
+    for (i, &v) in data.iter().enumerate() {
+        write_f32_elem(bytes, i, dt, v);
+    }
+    Ok(())
+}
+
+/// Unpacks GGUF Q4_K 6-bit scale & min at sub-block index `j` (`0..8`) from 12-byte `scales`.
+#[inline]
+pub fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (q[j] & 63, q[j + 4] & 63)
+    } else {
+        let sc = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        let mn = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+        (sc, mn)
+    }
+}
+
+/// AutoAWQ nibble unpack shift order for col `0..8` inside a `u32`:
+/// AutoAWQ packs columns `[0, 2, 4, 6, 1, 3, 5, 7]` into nibbles `[0..8]`.
+/// Therefore column `j` in `0..8` lives at nibble index:
+/// col 0 -> nibble 0, col 1 -> nibble 4, col 2 -> nibble 1, col 3 -> nibble 5,
+/// col 4 -> nibble 2, col 5 -> nibble 6, col 6 -> nibble 3, col 7 -> nibble 7.
+pub const AWQ_COL_TO_NIBBLE: [u32; 8] = [0, 4, 1, 5, 2, 6, 3, 7];
+
+pub fn quant_matmul(a: &Tensor, w: &QuantizedTensor, out: &mut Tensor) -> Result<()> {
+    if a.shape.rank() != 2 || out.shape.rank() != 2 {
+        return Err(RinferError::ShapeMismatch(
+            "quant_matmul expects 2D tensors".into(),
+        ));
+    }
+    let m = a.shape.dim(0)?;
+    let k = a.shape.dim(1)?;
+    let (n, wk) = w.dims();
+    if k != wk || out.shape.dim(0)? != m || out.shape.dim(1)? != n {
+        return Err(RinferError::ShapeMismatch(format!(
+            "quant_matmul mismatch: a=[{m},{k}], w=[{n},{wk}], out={}",
+            out.shape
+        )));
+    }
+    if m == 0 || n == 0 || k == 0 {
+        return Ok(());
+    }
+
+    let a_f32 = load_a_f32(a, m, k)?;
+    let mut c_f32 = vec![0.0f32; m * n];
+
+    match w {
+        QuantizedTensor::GgufQ4_0 { data, .. } => {
+            if k % 32 != 0 {
+                return Err(RinferError::ShapeMismatch("Q4_0 requires K % 32 == 0".into()));
+            }
+            let raw = cpu_raw_buf(data)?.as_slice();
+            let nb = k / 32;
+            let row_bytes = nb * 18;
+            for mi in 0..m {
+                let a_row = &a_f32[mi * k..(mi + 1) * k];
+                let c_row = &mut c_f32[mi * n..(mi + 1) * n];
+                c_row.par_iter_mut().enumerate().for_each(|(ni, dst)| {
+                    let row_ptr = &raw[ni * row_bytes..(ni + 1) * row_bytes];
+                    let mut sum = 0.0f32;
+                    for b in 0..nb {
+                        let blk = &row_ptr[b * 18..(b + 1) * 18];
+                        let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                        let qs = &blk[2..18];
+                        let base = b * 32;
+                        let mut bsum = 0.0f32;
+                        for l in 0..16 {
+                            let byte = qs[l];
+                            let q0 = ((byte & 0x0F) as i32 - 8) as f32;
+                            let q1 = (((byte >> 4) & 0x0F) as i32 - 8) as f32;
+                            bsum += a_row[base + l] * q0 + a_row[base + 16 + l] * q1;
+                        }
+                        sum += d * bsum;
+                    }
+                    *dst = sum;
+                });
+            }
+        }
+        QuantizedTensor::GgufQ4K { data, .. } => {
+            if k % 256 != 0 {
+                return Err(RinferError::ShapeMismatch("Q4_K requires K % 256 == 0".into()));
+            }
+            let raw = cpu_raw_buf(data)?.as_slice();
+            let nb = k / 256;
+            let row_bytes = nb * 144;
+            for mi in 0..m {
+                let a_row = &a_f32[mi * k..(mi + 1) * k];
+                let c_row = &mut c_f32[mi * n..(mi + 1) * n];
+                c_row.par_iter_mut().enumerate().for_each(|(ni, dst)| {
+                    let row_ptr = &raw[ni * row_bytes..(ni + 1) * row_bytes];
+                    let mut sum = 0.0f32;
+                    for b in 0..nb {
+                        let blk = &row_ptr[b * 144..(b + 1) * 144];
+                        let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                        let dmin = f16::from_le_bytes([blk[2], blk[3]]).to_f32();
+                        let scales = &blk[4..16];
+                        let qs = &blk[16..144];
+                        let base = b * 256;
+                        for chunk in 0..4 {
+                            let is = chunk * 2;
+                            let (sc1, m1) = get_scale_min_k4(is, scales);
+                            let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+                            let d1 = d * sc1 as f32;
+                            let min1 = dmin * m1 as f32;
+                            let d2 = d * sc2 as f32;
+                            let min2 = dmin * m2 as f32;
+                            let q_chunk = &qs[chunk * 32..(chunk + 1) * 32];
+                            let a_off = base + chunk * 64;
+                            for l in 0..32 {
+                                let q = q_chunk[l];
+                                let v0 = d1 * ((q & 0x0F) as f32) - min1;
+                                let v1 = d2 * ((q >> 4) as f32) - min2;
+                                sum += a_row[a_off + l] * v0 + a_row[a_off + 32 + l] * v1;
+                            }
+                        }
+                    }
+                    *dst = sum;
+                });
+            }
+        }
+        QuantizedTensor::GgufQ8_0 { data, .. } => {
+            if k % 32 != 0 {
+                return Err(RinferError::ShapeMismatch("Q8_0 requires K % 32 == 0".into()));
+            }
+            let raw = cpu_raw_buf(data)?.as_slice();
+            let nb = k / 32;
+            let row_bytes = nb * 34;
+            for mi in 0..m {
+                let a_row = &a_f32[mi * k..(mi + 1) * k];
+                let c_row = &mut c_f32[mi * n..(mi + 1) * n];
+                c_row.par_iter_mut().enumerate().for_each(|(ni, dst)| {
+                    let row_ptr = &raw[ni * row_bytes..(ni + 1) * row_bytes];
+                    let mut sum = 0.0f32;
+                    for b in 0..nb {
+                        let blk = &row_ptr[b * 34..(b + 1) * 34];
+                        let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                        let qs = &blk[2..34];
+                        let base = b * 32;
+                        let mut bsum = 0.0f32;
+                        for l in 0..32 {
+                            let q = qs[l] as i8 as f32;
+                            bsum += a_row[base + l] * q;
+                        }
+                        sum += d * bsum;
+                    }
+                    *dst = sum;
+                });
+            }
+        }
+        QuantizedTensor::AwqInt4 {
+            qweight,
+            qzeros,
+            scales,
+            group_size,
+            ..
+        } => {
+            // qweight: [K, N/8] U32, qzeros: [K/group_size, N/8] U32, scales: [K/group_size, N]
+            let qw: &[u32] = bytemuck::cast_slice(cpu_bytes(qweight)?);
+            let qz: &[u32] = bytemuck::cast_slice(cpu_bytes(qzeros)?);
+            let sc_bytes = cpu_bytes(scales)?;
+            let sc_dtype = scales.dtype;
+            let n8 = n / 8;
+            let gs = *group_size;
+
+            for mi in 0..m {
+                let a_row = &a_f32[mi * k..(mi + 1) * k];
+                let c_row = &mut c_f32[mi * n..(mi + 1) * n];
+                c_row.par_iter_mut().enumerate().for_each(|(ni, dst)| {
+                    let pack_col = ni / 8;
+                    let sub_col = ni % 8;
+                    let shift = AWQ_COL_TO_NIBBLE[sub_col] * 4;
+                    let mut sum = 0.0f32;
+                    for ki in 0..k {
+                        let g = ki / gs;
+                        let w_val = ((qw[ki * n8 + pack_col] >> shift) & 0xF) as i32;
+                        let z_val = ((qz[g * n8 + pack_col] >> shift) & 0xF) as i32;
+                        let scale = read_f32_elem(sc_bytes, g * n + ni, sc_dtype);
+                        sum += a_row[ki] * ((w_val - z_val) as f32 * scale);
+                    }
+                    *dst = sum;
+                });
+            }
+        }
+        QuantizedTensor::GptqInt4 {
+            qweight,
+            qzeros,
+            scales,
+            g_idx,
+            group_size,
+            ..
+        } => {
+            // qweight: [K/8, N] U32, qzeros: [K/group_size, N/8] U32 (+1 convention), scales: [K/group_size, N]
+            let qw: &[u32] = bytemuck::cast_slice(cpu_bytes(qweight)?);
+            let qz: &[u32] = bytemuck::cast_slice(cpu_bytes(qzeros)?);
+            let sc_bytes = cpu_bytes(scales)?;
+            let sc_dtype = scales.dtype;
+            let g_idx_slice: Option<&[i32]> = match g_idx {
+                Some(t) => Some(bytemuck::cast_slice(cpu_bytes(t)?)),
+                None => None,
+            };
+            let n8 = n / 8;
+            let gs = *group_size;
+
+            for mi in 0..m {
+                let a_row = &a_f32[mi * k..(mi + 1) * k];
+                let c_row = &mut c_f32[mi * n..(mi + 1) * n];
+                c_row.par_iter_mut().enumerate().for_each(|(ni, dst)| {
+                    let pack_col = ni / 8;
+                    let col_shift = (ni % 8) * 4;
+                    let mut sum = 0.0f32;
+                    for ki in 0..k {
+                        let g = match g_idx_slice {
+                            Some(gi) => gi[ki] as usize,
+                            None => ki / gs,
+                        };
+                        let qw_word = qw[(ki / 8) * n + ni];
+                        let w_val = ((qw_word >> ((ki % 8) * 4)) & 0xF) as i32;
+                        let z_val = (((qz[g * n8 + pack_col] >> col_shift) & 0xF) as i32) + 1;
+                        let scale = read_f32_elem(sc_bytes, g * n + ni, sc_dtype);
+                        sum += a_row[ki] * ((w_val - z_val) as f32 * scale);
+                    }
+                    *dst = sum;
+                });
+            }
+        }
+        QuantizedTensor::Fp8E4M3 {
+            weight,
+            scale_inv,
+            block_size,
+            ..
+        } => {
+            let w_bytes = cpu_bytes(weight)?;
+            let sc_bytes = cpu_bytes(scale_inv)?;
+            let sc_dtype = scale_inv.dtype;
+            let [br, bc] = *block_size;
+            let num_sc_elems = scale_inv.numel();
+            let sc_cols = if bc > 0 { k.div_ceil(bc) } else { 1 };
+
+            for mi in 0..m {
+                let a_row = &a_f32[mi * k..(mi + 1) * k];
+                let c_row = &mut c_f32[mi * n..(mi + 1) * n];
+                c_row.par_iter_mut().enumerate().for_each(|(ni, dst)| {
+                    let w_row = &w_bytes[ni * k..(ni + 1) * k];
+                    let mut sum = 0.0f32;
+                    if br == 0 && bc == 0 {
+                        let s = if num_sc_elems == 1 {
+                            read_f32_elem(sc_bytes, 0, sc_dtype)
+                        } else {
+                            // per-output-channel scale [N]
+                            read_f32_elem(sc_bytes, ni, sc_dtype)
+                        };
+                        for ki in 0..k {
+                            sum += a_row[ki] * e4m3_to_f32(w_row[ki]);
+                        }
+                        sum *= s;
+                    } else {
+                        let r_blk = ni / br;
+                        for (c_blk, chunk) in w_row.chunks(bc).enumerate() {
+                            let s = read_f32_elem(sc_bytes, r_blk * sc_cols + c_blk, sc_dtype);
+                            let base = c_blk * bc;
+                            let mut bsum = 0.0f32;
+                            for (off, &wb) in chunk.iter().enumerate() {
+                                bsum += a_row[base + off] * e4m3_to_f32(wb);
+                            }
+                            sum += bsum * s;
+                        }
+                    }
+                    *dst = sum;
+                });
+            }
+        }
+    }
+
+    store_out_f32(out, &c_f32)
+}
+
+#[allow(dead_code)]
+fn _unused(_a: bf16, _b: DType) {}

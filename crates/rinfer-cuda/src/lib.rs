@@ -1,0 +1,1533 @@
+pub mod context;
+pub mod nccl;
+
+#[cfg(feature = "cuda")]
+mod cuda_backend {
+    use crate::context::{cuda_buf, cuda_ptr, CudaBuffer, CudaRuntime};
+    use cudarc::cublas::{result as cublas_res, sys as cublas_sys};
+    use cudarc::driver::{LaunchConfig, PushKernelArg};
+    use rinfer_core::{
+        ComputeBackend, Conv2dParams, DType, DeviceBuffer, DeviceId, QuantizedTensor, Result,
+        RinferError, RopeConfig, RopeStyle, Shape, Tensor,
+    };
+    use std::sync::Arc;
+
+    #[inline]
+    fn dtype_code(dt: DType) -> Result<i32> {
+        match dt {
+            DType::F32 => Ok(0),
+            DType::F16 => Ok(1),
+            DType::BF16 => Ok(2),
+            DType::F8E4M3 => Ok(3),
+            DType::I32 => Ok(5),
+            DType::U32 => Ok(6),
+            DType::I64 => Ok(7),
+            DType::U8 => Ok(4),
+        }
+    }
+
+    pub struct CudaBackend {
+        rt: Arc<CudaRuntime>,
+    }
+
+    impl CudaBackend {
+        pub fn new(device_index: usize) -> Result<Self> {
+            Ok(Self {
+                rt: Arc::new(CudaRuntime::new(device_index)?),
+            })
+        }
+
+        pub fn stream(&self) -> Arc<cudarc::driver::CudaStream> {
+            Arc::clone(&self.rt.stream)
+        }
+    }
+
+    impl ComputeBackend for CudaBackend {
+        fn device_id(&self) -> DeviceId {
+            self.rt.device_id
+        }
+
+        fn name(&self) -> &'static str {
+            "cuda (cublas + custom nvrtc kernels)"
+        }
+
+        fn total_memory_bytes(&self) -> usize {
+            self.rt.ctx.total_mem().unwrap_or(0)
+        }
+
+        fn free_memory_bytes(&self) -> usize {
+            self.rt.ctx.mem_get_info().map(|(f, _)| f).unwrap_or(0)
+        }
+
+        fn begin_step(&self) -> Result<()> {
+            self.rt.begin_step()
+        }
+
+        fn end_step_and_sync(&self) -> Result<()> {
+            self.rt.end_step_and_sync()
+        }
+
+        fn alloc(&self, shape: Shape, dtype: DType) -> Result<Tensor> {
+            let len_bytes = shape.numel() * dtype.size_bytes();
+            let buf = CudaBuffer::alloc(
+                Arc::clone(&self.rt.stream),
+                self.rt.device_id,
+                len_bytes.max(4),
+                Arc::clone(&self.rt.pool),
+            )?;
+            Tensor::from_buffer(DeviceBuffer::new(buf), shape, dtype)
+        }
+
+        fn alloc_zeros(&self, shape: Shape, dtype: DType) -> Result<Tensor> {
+            let mut t = self.alloc(shape, dtype)?;
+            let cb = t
+                .buffer
+                .downcast_ref::<CudaBuffer>()
+                .ok_or_else(|| RinferError::BackendError("expected CudaBuffer".into()))?;
+            let ptr = cb.device_ptr_u64(t.byte_offset);
+            let mut view = unsafe { self.rt.stream.upgrade_device_ptr::<u8>(ptr, t.size_bytes()) };
+            self.rt
+                .stream
+                .memset_zeros(&mut view)
+                .map_err(|e| RinferError::BackendError(format!("cuda memset_zeros: {e:?}")))?;
+            view.leak();
+            let _ = &mut t;
+            Ok(t)
+        }
+
+        fn from_host_bytes(&self, bytes: &[u8], shape: Shape, dtype: DType) -> Result<Tensor> {
+            let expected = shape.numel() * dtype.size_bytes();
+            if bytes.len() != expected {
+                return Err(RinferError::ShapeMismatch(
+                    "from_host_bytes length mismatch".into(),
+                ));
+            }
+            let t = self.alloc(shape, dtype)?;
+            let ptr = cuda_ptr(&t)?;
+            let mut view = unsafe { self.rt.stream.upgrade_device_ptr::<u8>(ptr, expected) };
+            self.rt
+                .stream
+                .memcpy_htod(bytes, &mut view)
+                .map_err(|e| RinferError::BackendError(format!("cuda memcpy_htod: {e:?}")))?;
+            view.leak();
+            Ok(t)
+        }
+
+        fn copy_to_host(&self, tensor: &Tensor) -> Result<Vec<u8>> {
+            let ptr = cuda_ptr(tensor)?;
+            let view = unsafe {
+                self.rt
+                    .stream
+                    .upgrade_device_ptr::<u8>(ptr, tensor.size_bytes())
+            };
+            let res = self
+                .rt
+                .stream
+                .clone_dtoh(&view)
+                .map_err(|e| RinferError::BackendError(format!("cuda clone_dtoh: {e:?}")));
+            view.leak();
+            res
+        }
+
+        fn copy_tensor(&self, src: &Tensor, dst: &mut Tensor) -> Result<()> {
+            let s_ptr = cuda_ptr(src)?;
+            let d_ptr = cuda_ptr(dst)?;
+            let len = src.size_bytes();
+            let s_view = unsafe { self.rt.stream.upgrade_device_ptr::<u8>(s_ptr, len) };
+            let mut d_view = unsafe { self.rt.stream.upgrade_device_ptr::<u8>(d_ptr, len) };
+            let res = self
+                .rt
+                .stream
+                .memcpy_dtod(&s_view, &mut d_view)
+                .map_err(|e| RinferError::BackendError(format!("cuda memcpy_dtod: {e:?}")));
+            s_view.leak();
+            d_view.leak();
+            res
+        }
+
+        fn embedding_gather(&self, table: &Tensor, token_ids: &Tensor, out: &mut Tensor) -> Result<()> {
+            let num_tokens = token_ids.numel() as u32;
+            let hidden = table.shape.dim(1)? as u32;
+            if num_tokens == 0 {
+                return Ok(());
+            }
+            let func = self.rt.func("embedding_gather_kernel")?;
+            let tbl_p = cuda_ptr(table)?;
+            let ids_p = cuda_ptr(token_ids)?;
+            let out_p = cuda_ptr(out)?;
+            let tbl_dt = dtype_code(table.dtype)?;
+            let ids_dt = dtype_code(token_ids.dtype)?;
+            let out_dt = dtype_code(out.dtype)?;
+            let cfg = LaunchConfig {
+                grid_dim: (hidden.div_ceil(16), num_tokens.div_ceil(16), 1),
+                block_dim: (16, 16, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&func)
+                    .arg(&tbl_p)
+                    .arg(&ids_p)
+                    .arg(&out_p)
+                    .arg(&num_tokens)
+                    .arg(&hidden)
+                    .arg(&tbl_dt)
+                    .arg(&ids_dt)
+                    .arg(&out_dt)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("embedding_gather: {e:?}")))?;
+            Ok(())
+        }
+
+        fn matmul(&self, a: &Tensor, b_t: &Tensor, out: &mut Tensor) -> Result<()> {
+            let m = a.shape.dim(0)?;
+            let k = a.shape.dim(1)?;
+            let n = b_t.shape.dim(0)?;
+            if m == 0 || n == 0 || k == 0 {
+                return Ok(());
+            }
+            if m <= 4 || a.dtype != b_t.dtype || a.dtype != out.dtype {
+                let func = self.rt.func("gemv_generic")?;
+                let a_p = cuda_ptr(a)?;
+                let b_p = cuda_ptr(b_t)?;
+                let c_p = cuda_ptr(out)?;
+                let (mu, nu, ku) = (m as u32, n as u32, k as u32);
+                let (adt, bdt, odt) = (
+                    dtype_code(a.dtype)?,
+                    dtype_code(b_t.dtype)?,
+                    dtype_code(out.dtype)?,
+                );
+                let cfg = LaunchConfig {
+                    grid_dim: (nu.div_ceil(4), mu, 1),
+                    block_dim: (32, 4, 1),
+                    shared_mem_bytes: 0,
+                };
+                unsafe {
+                    self.rt
+                        .stream
+                        .launch_builder(&func)
+                        .arg(&a_p)
+                        .arg(&b_p)
+                        .arg(&c_p)
+                        .arg(&mu)
+                        .arg(&nu)
+                        .arg(&ku)
+                        .arg(&adt)
+                        .arg(&bdt)
+                        .arg(&odt)
+                        .launch(cfg)
+                }
+                .map_err(|e| RinferError::BackendError(format!("gemv_generic: {e:?}")))?;
+                return Ok(());
+            }
+
+            // cuBLAS Tensor Core GemmEx for prefill (M > 4)
+            let dt = match a.dtype {
+                DType::F32 => cublas_sys::cudaDataType_t::CUDA_R_32F,
+                DType::F16 => cublas_sys::cudaDataType_t::CUDA_R_16F,
+                DType::BF16 => cublas_sys::cudaDataType_t::CUDA_R_16BF,
+                _ => unreachable!(),
+            };
+            let a_p = cuda_ptr(a)?;
+            let b_p = cuda_ptr(b_t)?;
+            let c_p = cuda_ptr(out)?;
+            let alpha: f32 = 1.0;
+            let beta: f32 = 0.0;
+            // Row-major C[m,n] = A[m,k] * B[n,k]^T  <==>  Col-major C^T[n,m] = B^T[n,k] * A^T[k,m]
+            unsafe {
+                cublas_res::gemm_ex(
+                    *self.rt.blas.handle(),
+                    cublas_sys::cublasOperation_t::CUBLAS_OP_T,
+                    cublas_sys::cublasOperation_t::CUBLAS_OP_N,
+                    n as i32,
+                    m as i32,
+                    k as i32,
+                    &alpha as *const f32 as *const _,
+                    b_p as *const _,
+                    dt,
+                    k as i32,
+                    a_p as *const _,
+                    dt,
+                    k as i32,
+                    &beta as *const f32 as *const _,
+                    c_p as *mut _,
+                    dt,
+                    n as i32,
+                    cublas_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                    cublas_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                )
+            }
+            .map_err(|e| RinferError::BackendError(format!("cublas gemm_ex: {e:?}")))?;
+            Ok(())
+        }
+
+        fn quant_matmul(&self, a: &Tensor, w: &QuantizedTensor, out: &mut Tensor) -> Result<()> {
+            let m = a.shape.dim(0)? as u32;
+            let k = a.shape.dim(1)? as u32;
+            let (n_us, _) = w.dims();
+            let n = n_us as u32;
+            let cfg = LaunchConfig {
+                grid_dim: (n.div_ceil(4), m, 1),
+                block_dim: (32, 4, 1),
+                shared_mem_bytes: 0,
+            };
+            let a_p = cuda_ptr(a)?;
+            let c_p = cuda_ptr(out)?;
+            let adt = dtype_code(a.dtype)?;
+            let odt = dtype_code(out.dtype)?;
+
+            match w {
+                QuantizedTensor::GgufQ4_0 { data, .. } => {
+                    let cb = data
+                        .downcast_ref::<CudaBuffer>()
+                        .ok_or_else(|| RinferError::BackendError("expected CudaBuffer".into()))?;
+                    let w_p = cb.device_ptr_u64(0);
+                    let f = self.rt.func("quant_matmul_q4_0")?;
+                    unsafe {
+                        self.rt
+                            .stream
+                            .launch_builder(&f)
+                            .arg(&a_p)
+                            .arg(&w_p)
+                            .arg(&c_p)
+                            .arg(&m)
+                            .arg(&n)
+                            .arg(&k)
+                            .arg(&adt)
+                            .arg(&odt)
+                            .launch(cfg)
+                    }
+                }
+                QuantizedTensor::GgufQ4K { data, .. } => {
+                    let cb = data
+                        .downcast_ref::<CudaBuffer>()
+                        .ok_or_else(|| RinferError::BackendError("expected CudaBuffer".into()))?;
+                    let w_p = cb.device_ptr_u64(0);
+                    let f = self.rt.func("quant_matmul_q4_k")?;
+                    unsafe {
+                        self.rt
+                            .stream
+                            .launch_builder(&f)
+                            .arg(&a_p)
+                            .arg(&w_p)
+                            .arg(&c_p)
+                            .arg(&m)
+                            .arg(&n)
+                            .arg(&k)
+                            .arg(&adt)
+                            .arg(&odt)
+                            .launch(cfg)
+                    }
+                }
+                QuantizedTensor::GgufQ8_0 { data, .. } => {
+                    let cb = data
+                        .downcast_ref::<CudaBuffer>()
+                        .ok_or_else(|| RinferError::BackendError("expected CudaBuffer".into()))?;
+                    let w_p = cb.device_ptr_u64(0);
+                    let f = self.rt.func("quant_matmul_q8_0")?;
+                    unsafe {
+                        self.rt
+                            .stream
+                            .launch_builder(&f)
+                            .arg(&a_p)
+                            .arg(&w_p)
+                            .arg(&c_p)
+                            .arg(&m)
+                            .arg(&n)
+                            .arg(&k)
+                            .arg(&adt)
+                            .arg(&odt)
+                            .launch(cfg)
+                    }
+                }
+                QuantizedTensor::AwqInt4 {
+                    qweight,
+                    qzeros,
+                    scales,
+                    group_size,
+                    ..
+                } => {
+                    let f = self.rt.func("quant_matmul_awq")?;
+                    let qw = cuda_ptr(qweight)?;
+                    let qz = cuda_ptr(qzeros)?;
+                    let sc = cuda_ptr(scales)?;
+                    let gs = *group_size as u32;
+                    let sdt = dtype_code(scales.dtype)?;
+                    unsafe {
+                        self.rt
+                            .stream
+                            .launch_builder(&f)
+                            .arg(&a_p)
+                            .arg(&qw)
+                            .arg(&qz)
+                            .arg(&sc)
+                            .arg(&c_p)
+                            .arg(&m)
+                            .arg(&n)
+                            .arg(&k)
+                            .arg(&gs)
+                            .arg(&adt)
+                            .arg(&sdt)
+                            .arg(&odt)
+                            .launch(cfg)
+                    }
+                }
+                QuantizedTensor::GptqInt4 {
+                    qweight,
+                    qzeros,
+                    scales,
+                    g_idx,
+                    group_size,
+                    ..
+                } => {
+                    let f = self.rt.func("quant_matmul_gptq")?;
+                    let qw = cuda_ptr(qweight)?;
+                    let qz = cuda_ptr(qzeros)?;
+                    let sc = cuda_ptr(scales)?;
+                    let gi = match g_idx {
+                        Some(t) => cuda_ptr(t)?,
+                        None => 0u64,
+                    };
+                    let has_gi = g_idx.is_some() as u32;
+                    let gs = *group_size as u32;
+                    let sdt = dtype_code(scales.dtype)?;
+                    unsafe {
+                        self.rt
+                            .stream
+                            .launch_builder(&f)
+                            .arg(&a_p)
+                            .arg(&qw)
+                            .arg(&qz)
+                            .arg(&sc)
+                            .arg(&gi)
+                            .arg(&c_p)
+                            .arg(&m)
+                            .arg(&n)
+                            .arg(&k)
+                            .arg(&gs)
+                            .arg(&has_gi)
+                            .arg(&adt)
+                            .arg(&sdt)
+                            .arg(&odt)
+                            .launch(cfg)
+                    }
+                }
+                QuantizedTensor::Fp8E4M3 {
+                    weight,
+                    scale_inv,
+                    block_size,
+                    ..
+                } => {
+                    let f = self.rt.func("quant_matmul_fp8")?;
+                    let wp = cuda_ptr(weight)?;
+                    let sp = cuda_ptr(scale_inv)?;
+                    let br = block_size[0] as u32;
+                    let bc = block_size[1] as u32;
+                    let se = scale_inv.numel() as u32;
+                    let sdt = dtype_code(scale_inv.dtype)?;
+                    unsafe {
+                        self.rt
+                            .stream
+                            .launch_builder(&f)
+                            .arg(&a_p)
+                            .arg(&wp)
+                            .arg(&sp)
+                            .arg(&c_p)
+                            .arg(&m)
+                            .arg(&n)
+                            .arg(&k)
+                            .arg(&br)
+                            .arg(&bc)
+                            .arg(&se)
+                            .arg(&adt)
+                            .arg(&sdt)
+                            .arg(&odt)
+                            .launch(cfg)
+                    }
+                }
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda quant_matmul: {e:?}")))?;
+            Ok(())
+        }
+
+        fn rmsnorm(
+            &self,
+            x: &Tensor,
+            weight: &Tensor,
+            eps: f32,
+            offset: f32,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let hidden = x.shape.dim(x.shape.rank() - 1)? as u32;
+            let rows = (x.numel() / hidden as usize) as u32;
+            let f = self.rt.func("rmsnorm_kernel")?;
+            let (xp, wp, op) = (cuda_ptr(x)?, cuda_ptr(weight)?, cuda_ptr(out)?);
+            let (xdt, wdt, odt) = (
+                dtype_code(x.dtype)?,
+                dtype_code(weight.dtype)?,
+                dtype_code(out.dtype)?,
+            );
+            let cfg = LaunchConfig {
+                grid_dim: (rows, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&xp)
+                    .arg(&wp)
+                    .arg(&op)
+                    .arg(&rows)
+                    .arg(&hidden)
+                    .arg(&eps)
+                    .arg(&offset)
+                    .arg(&xdt)
+                    .arg(&wdt)
+                    .arg(&odt)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda rmsnorm: {e:?}")))?;
+            Ok(())
+        }
+
+        fn add_rmsnorm(
+            &self,
+            x: &mut Tensor,
+            residual: &Tensor,
+            weight: &Tensor,
+            eps: f32,
+            offset: f32,
+            norm_out: &mut Tensor,
+        ) -> Result<()> {
+            let hidden = x.shape.dim(x.shape.rank() - 1)? as u32;
+            let rows = (x.numel() / hidden as usize) as u32;
+            let f = self.rt.func("add_rmsnorm_kernel")?;
+            let (xp, rp, wp, op) = (
+                cuda_ptr(x)?,
+                cuda_ptr(residual)?,
+                cuda_ptr(weight)?,
+                cuda_ptr(norm_out)?,
+            );
+            let (xdt, rdt, wdt, odt) = (
+                dtype_code(x.dtype)?,
+                dtype_code(residual.dtype)?,
+                dtype_code(weight.dtype)?,
+                dtype_code(norm_out.dtype)?,
+            );
+            let cfg = LaunchConfig {
+                grid_dim: (rows, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&xp)
+                    .arg(&rp)
+                    .arg(&wp)
+                    .arg(&op)
+                    .arg(&rows)
+                    .arg(&hidden)
+                    .arg(&eps)
+                    .arg(&offset)
+                    .arg(&xdt)
+                    .arg(&rdt)
+                    .arg(&wdt)
+                    .arg(&odt)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda add_rmsnorm: {e:?}")))?;
+            Ok(())
+        }
+
+        fn qk_norm_rope(
+            &self,
+            q: &mut Tensor,
+            k: &mut Tensor,
+            q_norm: Option<&Tensor>,
+            k_norm: Option<&Tensor>,
+            positions: &Tensor,
+            rope: &RopeConfig,
+            eps: f32,
+        ) -> Result<()> {
+            let t = q.shape.dim(0)? as u32;
+            let hq = q.shape.dim(1)? as u32;
+            let d = q.shape.dim(2)? as u32;
+            let hk = k.shape.dim(1)? as u32;
+            let rot = rope.rotary_dim as u32;
+            let style = match rope.style {
+                RopeStyle::NeoX => 0u32,
+                RopeStyle::GptJ => 1u32,
+            };
+            let f = self.rt.func("qk_norm_rope_kernel")?;
+            let pos_p = cuda_ptr(positions)?;
+            let pos_dt = dtype_code(positions.dtype)?;
+
+            for (ten, heads, norm) in [(q, hq, q_norm), (k, hk, k_norm)] {
+                let xp = cuda_ptr(ten)?;
+                let np = match norm {
+                    Some(n) => cuda_ptr(n)?,
+                    None => 0u64,
+                };
+                let has_norm = norm.is_some() as u32;
+                let xdt = dtype_code(ten.dtype)?;
+                let ndt = norm.map(|n| dtype_code(n.dtype)).transpose()?.unwrap_or(0);
+                let cfg = LaunchConfig {
+                    grid_dim: (heads, t, 1),
+                    block_dim: (32, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                unsafe {
+                    self.rt
+                        .stream
+                        .launch_builder(&f)
+                        .arg(&xp)
+                        .arg(&np)
+                        .arg(&pos_p)
+                        .arg(&t)
+                        .arg(&heads)
+                        .arg(&d)
+                        .arg(&rot)
+                        .arg(&rope.theta)
+                        .arg(&eps)
+                        .arg(&style)
+                        .arg(&has_norm)
+                        .arg(&xdt)
+                        .arg(&ndt)
+                        .arg(&pos_dt)
+                        .launch(cfg)
+                }
+                .map_err(|e| RinferError::BackendError(format!("cuda qk_norm_rope: {e:?}")))?;
+            }
+            Ok(())
+        }
+
+        fn mrope(
+            &self,
+            q: &mut Tensor,
+            k: &mut Tensor,
+            q_norm: Option<&Tensor>,
+            k_norm: Option<&Tensor>,
+            positions_3d: &Tensor,
+            rope: &RopeConfig,
+            eps: f32,
+        ) -> Result<()> {
+            let t = q.shape.dim(0)? as u32;
+            let hq = q.shape.dim(1)? as u32;
+            let d = q.shape.dim(2)? as u32;
+            let hk = k.shape.dim(1)? as u32;
+            let rot = rope.rotary_dim as u32;
+            let (sec0, sec1, inter) = match rope.scaling {
+                rinfer_core::RopeScaling::MRope {
+                    sections,
+                    interleaved,
+                } => (sections[0] as u32, sections[1] as u32, interleaved as u32),
+                _ => (16, 24, 0),
+            };
+            let f = self.rt.func("mrope_kernel")?;
+            let pos_p = cuda_ptr(positions_3d)?;
+            let pos_dt = dtype_code(positions_3d.dtype)?;
+
+            for (ten, heads, norm) in [(q, hq, q_norm), (k, hk, k_norm)] {
+                let xp = cuda_ptr(ten)?;
+                let np = norm.map(cuda_ptr).transpose()?.unwrap_or(0);
+                let has_norm = norm.is_some() as u32;
+                let xdt = dtype_code(ten.dtype)?;
+                let ndt = norm.map(|n| dtype_code(n.dtype)).transpose()?.unwrap_or(0);
+                let cfg = LaunchConfig {
+                    grid_dim: (heads, t, 1),
+                    block_dim: (32, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                unsafe {
+                    self.rt
+                        .stream
+                        .launch_builder(&f)
+                        .arg(&xp)
+                        .arg(&np)
+                        .arg(&pos_p)
+                        .arg(&t)
+                        .arg(&heads)
+                        .arg(&d)
+                        .arg(&rot)
+                        .arg(&rope.theta)
+                        .arg(&eps)
+                        .arg(&sec0)
+                        .arg(&sec1)
+                        .arg(&inter)
+                        .arg(&has_norm)
+                        .arg(&xdt)
+                        .arg(&ndt)
+                        .arg(&pos_dt)
+                        .launch(cfg)
+                }
+                .map_err(|e| RinferError::BackendError(format!("cuda mrope: {e:?}")))?;
+            }
+            Ok(())
+        }
+
+        fn silu_mul(&self, gate_up: &Tensor, out: &mut Tensor) -> Result<()> {
+            let inter = out.shape.dim(out.shape.rank() - 1)? as u32;
+            let rows = (out.numel() / inter as usize) as u32;
+            let f = self.rt.func("silu_mul_kernel")?;
+            let (ip, op) = (cuda_ptr(gate_up)?, cuda_ptr(out)?);
+            let (idt, odt) = (dtype_code(gate_up.dtype)?, dtype_code(out.dtype)?);
+            let cfg = LaunchConfig {
+                grid_dim: (inter.div_ceil(16), rows.div_ceil(16), 1),
+                block_dim: (16, 16, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&ip)
+                    .arg(&op)
+                    .arg(&rows)
+                    .arg(&inter)
+                    .arg(&idt)
+                    .arg(&odt)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda silu_mul: {e:?}")))?;
+            Ok(())
+        }
+
+        fn gelu_mul(&self, gate_up: &Tensor, out: &mut Tensor) -> Result<()> {
+            let inter = out.shape.dim(out.shape.rank() - 1)? as u32;
+            let rows = (out.numel() / inter as usize) as u32;
+            let f = self.rt.func("gelu_mul_kernel")?;
+            let (ip, op) = (cuda_ptr(gate_up)?, cuda_ptr(out)?);
+            let (idt, odt) = (dtype_code(gate_up.dtype)?, dtype_code(out.dtype)?);
+            let cfg = LaunchConfig {
+                grid_dim: (inter.div_ceil(16), rows.div_ceil(16), 1),
+                block_dim: (16, 16, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&ip)
+                    .arg(&op)
+                    .arg(&rows)
+                    .arg(&inter)
+                    .arg(&idt)
+                    .arg(&odt)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda gelu_mul: {e:?}")))?;
+            Ok(())
+        }
+
+        fn add_inplace(&self, a: &mut Tensor, b: &Tensor) -> Result<()> {
+            let n = a.numel() as u32;
+            let f = self.rt.func("add_inplace_kernel")?;
+            let (ap, bp) = (cuda_ptr(a)?, cuda_ptr(b)?);
+            let (adt, bdt) = (dtype_code(a.dtype)?, dtype_code(b.dtype)?);
+            let cfg = LaunchConfig::for_num_elems(n);
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&ap)
+                    .arg(&bp)
+                    .arg(&n)
+                    .arg(&adt)
+                    .arg(&bdt)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda add_inplace: {e:?}")))?;
+            Ok(())
+        }
+
+        fn add_bias_inplace(&self, a: &mut Tensor, bias: &Tensor) -> Result<()> {
+            let n = a.numel() as u32;
+            let cols = a.shape.dim(a.shape.rank() - 1)? as u32;
+            let f = self.rt.func("add_bias_inplace_kernel")?;
+            let (ap, bp) = (cuda_ptr(a)?, cuda_ptr(bias)?);
+            let (adt, bdt) = (dtype_code(a.dtype)?, dtype_code(bias.dtype)?);
+            let cfg = LaunchConfig::for_num_elems(n);
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&ap)
+                    .arg(&bp)
+                    .arg(&n)
+                    .arg(&cols)
+                    .arg(&adt)
+                    .arg(&bdt)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda add_bias_inplace: {e:?}")))?;
+            Ok(())
+        }
+
+        fn scale_inplace(&self, a: &mut Tensor, scale: f32) -> Result<()> {
+            let n = a.numel() as u32;
+            let f = self.rt.func("scale_inplace_kernel")?;
+            let ap = cuda_ptr(a)?;
+            let adt = dtype_code(a.dtype)?;
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&ap)
+                    .arg(&n)
+                    .arg(&scale)
+                    .arg(&adt)
+                    .launch(LaunchConfig::for_num_elems(n))
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda scale_inplace: {e:?}")))?;
+            Ok(())
+        }
+
+        fn cast_dtype(&self, src: &Tensor, dst: &mut Tensor) -> Result<()> {
+            let n = src.numel() as u32;
+            let f = self.rt.func("cast_dtype_kernel")?;
+            let (sp, dp) = (cuda_ptr(src)?, cuda_ptr(dst)?);
+            let (sdt, ddt) = (dtype_code(src.dtype)?, dtype_code(dst.dtype)?);
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&sp)
+                    .arg(&dp)
+                    .arg(&n)
+                    .arg(&sdt)
+                    .arg(&ddt)
+                    .launch(LaunchConfig::for_num_elems(n))
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda cast_dtype: {e:?}")))?;
+            Ok(())
+        }
+
+        fn reshape_and_cache(
+            &self,
+            k: &Tensor,
+            v: &Tensor,
+            k_cache: &mut Tensor,
+            v_cache: &mut Tensor,
+            slot_mapping: &Tensor,
+            kv_scale: Option<(f32, f32)>,
+        ) -> Result<()> {
+            let num_tokens = k.shape.dim(0)? as u32;
+            let num_kv_heads = k.shape.dim(1)? as u32;
+            let head_dim = k.shape.dim(2)? as u32;
+            let block_size = k_cache.shape.dim(2)? as u32;
+            let (k_inv, v_inv) = match kv_scale {
+                Some((ks, vs)) => (1.0 / ks.max(1e-8), 1.0 / vs.max(1e-8)),
+                None => (1.0, 1.0),
+            };
+            let f = self.rt.func("reshape_and_cache")?;
+            let (kp, vp, kcp, vcp, sp) = (
+                cuda_ptr(k)?,
+                cuda_ptr(v)?,
+                cuda_ptr(k_cache)?,
+                cuda_ptr(v_cache)?,
+                cuda_ptr(slot_mapping)?,
+            );
+            let (src_dt, cache_dt) = (dtype_code(k.dtype)?, dtype_code(k_cache.dtype)?);
+            let cfg = LaunchConfig {
+                grid_dim: (head_dim.div_ceil(16), num_kv_heads, num_tokens),
+                block_dim: (16, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&kp)
+                    .arg(&vp)
+                    .arg(&kcp)
+                    .arg(&vcp)
+                    .arg(&sp)
+                    .arg(&num_tokens)
+                    .arg(&num_kv_heads)
+                    .arg(&head_dim)
+                    .arg(&block_size)
+                    .arg(&src_dt)
+                    .arg(&cache_dt)
+                    .arg(&k_inv)
+                    .arg(&v_inv)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda reshape_and_cache: {e:?}")))?;
+            Ok(())
+        }
+
+        fn paged_attention_decode(
+            &self,
+            q: &Tensor,
+            k_cache: &Tensor,
+            v_cache: &Tensor,
+            block_tables: &Tensor,
+            context_lens: &Tensor,
+            scale: f32,
+            sliding_window: Option<usize>,
+            logit_softcap: Option<f32>,
+            kv_scale: Option<(f32, f32)>,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let num_seqs = q.shape.dim(0)? as u32;
+            let num_q_heads = q.shape.dim(1)? as u32;
+            let head_dim = q.shape.dim(2)? as u32;
+            let num_kv_heads = k_cache.shape.dim(1)? as u32;
+            let block_size = k_cache.shape.dim(2)? as u32;
+            let max_num_blocks = block_tables.shape.dim(1)? as u32;
+            let sw = sliding_window.unwrap_or(0) as u32;
+            let cap = logit_softcap.unwrap_or(0.0);
+            let (ks, vs) = kv_scale.unwrap_or((1.0, 1.0));
+            let ctx_b = self.copy_to_host(context_lens)?;
+            let ctx_slice: &[i32] = bytemuck::cast_slice(&ctx_b);
+            let max_ctx = ctx_slice.iter().copied().max().unwrap_or(0).max(0) as usize;
+            let partition_size = 512usize;
+
+            let (qp, kcp, vcp, btp, clp, op) = (
+                cuda_ptr(q)?,
+                cuda_ptr(k_cache)?,
+                cuda_ptr(v_cache)?,
+                cuda_ptr(block_tables)?,
+                cuda_ptr(context_lens)?,
+                cuda_ptr(out)?,
+            );
+            let (qdt, kvdt, odt) = (
+                dtype_code(q.dtype)?,
+                dtype_code(k_cache.dtype)?,
+                dtype_code(out.dtype)?,
+            );
+
+            if max_ctx <= partition_size {
+                let f = self.rt.func("paged_attention_v1")?;
+                let cfg = LaunchConfig {
+                    grid_dim: (num_q_heads, num_seqs, 1),
+                    block_dim: (32, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                unsafe {
+                    self.rt
+                        .stream
+                        .launch_builder(&f)
+                        .arg(&qp)
+                        .arg(&kcp)
+                        .arg(&vcp)
+                        .arg(&btp)
+                        .arg(&clp)
+                        .arg(&op)
+                        .arg(&num_seqs)
+                        .arg(&num_q_heads)
+                        .arg(&num_kv_heads)
+                        .arg(&head_dim)
+                        .arg(&block_size)
+                        .arg(&max_num_blocks)
+                        .arg(&sw)
+                        .arg(&scale)
+                        .arg(&cap)
+                        .arg(&ks)
+                        .arg(&vs)
+                        .arg(&qdt)
+                        .arg(&kvdt)
+                        .arg(&odt)
+                        .launch(cfg)
+                }
+                .map_err(|e| RinferError::BackendError(format!("cuda paged_attention_v1: {e:?}")))?;
+            } else {
+                let max_parts = max_ctx.div_ceil(partition_size);
+                let tmp_out = self.alloc(
+                    Shape::from_dims(&[num_seqs as usize, num_q_heads as usize, max_parts, head_dim as usize]),
+                    DType::F32,
+                )?;
+                let tmp_max = self.alloc(
+                    Shape::from_dims(&[num_seqs as usize, num_q_heads as usize, max_parts]),
+                    DType::F32,
+                )?;
+                let tmp_sum = self.alloc(
+                    Shape::from_dims(&[num_seqs as usize, num_q_heads as usize, max_parts]),
+                    DType::F32,
+                )?;
+                let (top, tmp, tsp) = (cuda_ptr(&tmp_out)?, cuda_ptr(&tmp_max)?, cuda_ptr(&tmp_sum)?);
+                let part_u = partition_size as u32;
+                let max_p_u = max_parts as u32;
+                let f2 = self.rt.func("paged_attention_v2")?;
+                let cfg2 = LaunchConfig {
+                    grid_dim: (num_q_heads, num_seqs, max_p_u),
+                    block_dim: (32, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                unsafe {
+                    self.rt
+                        .stream
+                        .launch_builder(&f2)
+                        .arg(&qp)
+                        .arg(&kcp)
+                        .arg(&vcp)
+                        .arg(&btp)
+                        .arg(&clp)
+                        .arg(&top)
+                        .arg(&tmp)
+                        .arg(&tsp)
+                        .arg(&num_seqs)
+                        .arg(&num_q_heads)
+                        .arg(&num_kv_heads)
+                        .arg(&head_dim)
+                        .arg(&block_size)
+                        .arg(&max_num_blocks)
+                        .arg(&sw)
+                        .arg(&scale)
+                        .arg(&cap)
+                        .arg(&ks)
+                        .arg(&vs)
+                        .arg(&qdt)
+                        .arg(&kvdt)
+                        .arg(&part_u)
+                        .arg(&max_p_u)
+                        .launch(cfg2)
+                }
+                .map_err(|e| RinferError::BackendError(format!("cuda paged_attention_v2: {e:?}")))?;
+
+                let f_red = self.rt.func("paged_attention_v2_reduce")?;
+                let cfg_r = LaunchConfig {
+                    grid_dim: (num_q_heads, num_seqs, 1),
+                    block_dim: (32, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                unsafe {
+                    self.rt
+                        .stream
+                        .launch_builder(&f_red)
+                        .arg(&top)
+                        .arg(&tmp)
+                        .arg(&tsp)
+                        .arg(&clp)
+                        .arg(&op)
+                        .arg(&num_seqs)
+                        .arg(&num_q_heads)
+                        .arg(&head_dim)
+                        .arg(&odt)
+                        .arg(&part_u)
+                        .arg(&max_p_u)
+                        .launch(cfg_r)
+                }
+                .map_err(|e| RinferError::BackendError(format!("cuda paged_attention_v2_reduce: {e:?}")))?;
+            }
+            Ok(())
+        }
+
+        fn paged_attention_prefill(
+            &self,
+            q: &Tensor,
+            k_cache: &Tensor,
+            v_cache: &Tensor,
+            block_tables: &Tensor,
+            query_start_loc: &Tensor,
+            seq_lens: &Tensor,
+            scale: f32,
+            sliding_window: Option<usize>,
+            logit_softcap: Option<f32>,
+            kv_scale: Option<(f32, f32)>,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let total_q = q.shape.dim(0)?;
+            let num_q_heads = q.shape.dim(1)? as u32;
+            let head_dim = q.shape.dim(2)? as u32;
+            let num_kv_heads = k_cache.shape.dim(1)? as u32;
+            let block_size = k_cache.shape.dim(2)? as u32;
+            let max_num_blocks = block_tables.shape.dim(1)? as u32;
+
+            let qs_b = self.copy_to_host(query_start_loc)?;
+            let sl_b = self.copy_to_host(seq_lens)?;
+            let q_starts: &[i32] = bytemuck::cast_slice(&qs_b);
+            let s_lens: &[i32] = bytemuck::cast_slice(&sl_b);
+            let mut tok_seq_pos = vec![0u32; total_q * 2];
+            for (seq, &total_ctx) in s_lens.iter().enumerate() {
+                let q0 = q_starts[seq] as usize;
+                let q1 = q_starts[seq + 1] as usize;
+                let q_len = q1 - q0;
+                let prefix_len = (total_ctx as usize).saturating_sub(q_len);
+                for off in 0..q_len {
+                    let t = q0 + off;
+                    tok_seq_pos[t * 2] = seq as u32;
+                    tok_seq_pos[t * 2 + 1] = (prefix_len + off) as u32;
+                }
+            }
+            let meta = self.from_host_bytes(
+                bytemuck::cast_slice(&tok_seq_pos),
+                Shape::from_dims(&[total_q, 2]),
+                DType::U32,
+            )?;
+
+            let f = self.rt.func("paged_attention_prefill")?;
+            let (qp, kcp, vcp, btp, mp, op) = (
+                cuda_ptr(q)?,
+                cuda_ptr(k_cache)?,
+                cuda_ptr(v_cache)?,
+                cuda_ptr(block_tables)?,
+                cuda_ptr(&meta)?,
+                cuda_ptr(out)?,
+            );
+            let total_qu = total_q as u32;
+            let sw = sliding_window.unwrap_or(0) as u32;
+            let cap = logit_softcap.unwrap_or(0.0);
+            let (ks, vs) = kv_scale.unwrap_or((1.0, 1.0));
+            let (qdt, kvdt, odt) = (
+                dtype_code(q.dtype)?,
+                dtype_code(k_cache.dtype)?,
+                dtype_code(out.dtype)?,
+            );
+            let cfg = LaunchConfig {
+                grid_dim: (num_q_heads, total_qu, 1),
+                block_dim: (32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&qp)
+                    .arg(&kcp)
+                    .arg(&vcp)
+                    .arg(&btp)
+                    .arg(&mp)
+                    .arg(&op)
+                    .arg(&total_qu)
+                    .arg(&num_q_heads)
+                    .arg(&num_kv_heads)
+                    .arg(&head_dim)
+                    .arg(&block_size)
+                    .arg(&max_num_blocks)
+                    .arg(&sw)
+                    .arg(&scale)
+                    .arg(&cap)
+                    .arg(&ks)
+                    .arg(&vs)
+                    .arg(&qdt)
+                    .arg(&kvdt)
+                    .arg(&odt)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda paged_attention_prefill: {e:?}")))?;
+            Ok(())
+        }
+
+        fn copy_blocks(
+            &self,
+            k_caches: &mut [Tensor],
+            v_caches: &mut [Tensor],
+            block_pairs: &[(u32, u32)],
+        ) -> Result<()> {
+            if block_pairs.is_empty() {
+                return Ok(());
+            }
+            let mut flat = Vec::with_capacity(block_pairs.len() * 2);
+            for &(s, d) in block_pairs {
+                flat.push(s);
+                flat.push(d);
+            }
+            let pairs_t = self.from_host_bytes(
+                bytemuck::cast_slice(&flat),
+                Shape::from_dims(&[block_pairs.len(), 2]),
+                DType::U32,
+            )?;
+            let pp = cuda_ptr(&pairs_t)?;
+            let np = block_pairs.len() as u32;
+            let f = self.rt.func("copy_blocks")?;
+            for (kc, vc) in k_caches.iter_mut().zip(v_caches.iter_mut()) {
+                for ten in [kc, vc] {
+                    let nb = ten.shape.dim(0)?;
+                    let bb = ((ten.numel() / nb) * ten.dtype.size_bytes()) as u32;
+                    let bp = cuda_ptr(ten)?;
+                    let cfg = LaunchConfig {
+                        grid_dim: (bb.div_ceil(256), np, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    unsafe {
+                        self.rt
+                            .stream
+                            .launch_builder(&f)
+                            .arg(&bp)
+                            .arg(&pp)
+                            .arg(&np)
+                            .arg(&bb)
+                            .launch(cfg)
+                    }
+                    .map_err(|e| RinferError::BackendError(format!("cuda copy_blocks: {e:?}")))?;
+                }
+            }
+            Ok(())
+        }
+
+        fn layer_norm(
+            &self,
+            x: &Tensor,
+            weight: Option<&Tensor>,
+            bias: Option<&Tensor>,
+            eps: f32,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let hidden = x.shape.dim(x.shape.rank() - 1)? as u32;
+            let rows = (x.numel() / hidden as usize) as u32;
+            let f = self.rt.func("layer_norm_kernel")?;
+            let (xp, op) = (cuda_ptr(x)?, cuda_ptr(out)?);
+            let wp = weight.map(cuda_ptr).transpose()?.unwrap_or(0);
+            let bp = bias.map(cuda_ptr).transpose()?.unwrap_or(0);
+            let hw = weight.is_some() as u32;
+            let hb = bias.is_some() as u32;
+            let (xdt, wdt, bdt, odt) = (
+                dtype_code(x.dtype)?,
+                weight.map(|t| dtype_code(t.dtype)).transpose()?.unwrap_or(0),
+                bias.map(|t| dtype_code(t.dtype)).transpose()?.unwrap_or(0),
+                dtype_code(out.dtype)?,
+            );
+            let cfg = LaunchConfig {
+                grid_dim: (rows, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&xp)
+                    .arg(&wp)
+                    .arg(&bp)
+                    .arg(&op)
+                    .arg(&rows)
+                    .arg(&hidden)
+                    .arg(&eps)
+                    .arg(&hw)
+                    .arg(&hb)
+                    .arg(&xdt)
+                    .arg(&wdt)
+                    .arg(&bdt)
+                    .arg(&odt)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda layer_norm: {e:?}")))?;
+            Ok(())
+        }
+
+        fn group_norm(
+            &self,
+            x: &Tensor,
+            num_groups: usize,
+            weight: Option<&Tensor>,
+            bias: Option<&Tensor>,
+            eps: f32,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let b = x.shape.dim(0)? as u32;
+            let c = x.shape.dim(1)? as u32;
+            let hw = (x.shape.dim(2)? * x.shape.dim(3)?) as u32;
+            let ng = num_groups as u32;
+            let f = self.rt.func("group_norm_kernel")?;
+            let (xp, op) = (cuda_ptr(x)?, cuda_ptr(out)?);
+            let wp = weight.map(cuda_ptr).transpose()?.unwrap_or(0);
+            let bp = bias.map(cuda_ptr).transpose()?.unwrap_or(0);
+            let hw_flag = weight.is_some() as u32;
+            let hb_flag = bias.is_some() as u32;
+            let (xdt, wdt, bdt, odt) = (
+                dtype_code(x.dtype)?,
+                weight.map(|t| dtype_code(t.dtype)).transpose()?.unwrap_or(0),
+                bias.map(|t| dtype_code(t.dtype)).transpose()?.unwrap_or(0),
+                dtype_code(out.dtype)?,
+            );
+            let cfg = LaunchConfig {
+                grid_dim: (b * ng, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&xp)
+                    .arg(&wp)
+                    .arg(&bp)
+                    .arg(&op)
+                    .arg(&b)
+                    .arg(&c)
+                    .arg(&ng)
+                    .arg(&hw)
+                    .arg(&eps)
+                    .arg(&hw_flag)
+                    .arg(&hb_flag)
+                    .arg(&xdt)
+                    .arg(&wdt)
+                    .arg(&bdt)
+                    .arg(&odt)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda group_norm: {e:?}")))?;
+            Ok(())
+        }
+
+        fn gelu_inplace(&self, x: &mut Tensor, approx_tanh: bool) -> Result<()> {
+            let n = x.numel() as u32;
+            let xp = cuda_ptr(x)?;
+            let ap = approx_tanh as u32;
+            let dt = dtype_code(x.dtype)?;
+            let f = self.rt.func("gelu_inplace_kernel")?;
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&xp)
+                    .arg(&n)
+                    .arg(&ap)
+                    .arg(&dt)
+                    .launch(LaunchConfig::for_num_elems(n))
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda gelu_inplace: {e:?}")))?;
+            Ok(())
+        }
+
+        fn silu_inplace(&self, x: &mut Tensor) -> Result<()> {
+            let n = x.numel() as u32;
+            let xp = cuda_ptr(x)?;
+            let dt = dtype_code(x.dtype)?;
+            let f = self.rt.func("silu_inplace_kernel")?;
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&xp)
+                    .arg(&n)
+                    .arg(&dt)
+                    .launch(LaunchConfig::for_num_elems(n))
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda silu_inplace: {e:?}")))?;
+            Ok(())
+        }
+
+        fn conv2d(
+            &self,
+            input: &Tensor,
+            weight: &Tensor,
+            bias: Option<&Tensor>,
+            params: Conv2dParams,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let b = input.shape.dim(0)? as u32;
+            let cin = input.shape.dim(1)? as u32;
+            let h = input.shape.dim(2)? as u32;
+            let w = input.shape.dim(3)? as u32;
+            let cout = weight.shape.dim(0)? as u32;
+            let kh = weight.shape.dim(2)? as u32;
+            let kw = weight.shape.dim(3)? as u32;
+            let oh = out.shape.dim(2)? as u32;
+            let ow = out.shape.dim(3)? as u32;
+            let f = self.rt.func("conv2d_kernel")?;
+            let (ip, wp, op) = (cuda_ptr(input)?, cuda_ptr(weight)?, cuda_ptr(out)?);
+            let bp = bias.map(cuda_ptr).transpose()?.unwrap_or(0);
+            let hb = bias.is_some() as u32;
+            let (sh, sw) = (params.stride[0] as u32, params.stride[1] as u32);
+            let (ph, pw) = (params.padding[0] as u32, params.padding[1] as u32);
+            let (dh, dw) = (params.dilation[0] as u32, params.dilation[1] as u32);
+            let grp = params.groups.max(1) as u32;
+            let (idt, wdt, bdt, odt) = (
+                dtype_code(input.dtype)?,
+                dtype_code(weight.dtype)?,
+                bias.map(|t| dtype_code(t.dtype)).transpose()?.unwrap_or(0),
+                dtype_code(out.dtype)?,
+            );
+            let cfg = LaunchConfig {
+                grid_dim: (ow.div_ceil(16), oh.div_ceil(16), b * cout),
+                block_dim: (16, 16, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&ip)
+                    .arg(&wp)
+                    .arg(&bp)
+                    .arg(&op)
+                    .arg(&b)
+                    .arg(&cin)
+                    .arg(&h)
+                    .arg(&w)
+                    .arg(&cout)
+                    .arg(&kh)
+                    .arg(&kw)
+                    .arg(&oh)
+                    .arg(&ow)
+                    .arg(&sh)
+                    .arg(&sw)
+                    .arg(&ph)
+                    .arg(&pw)
+                    .arg(&dh)
+                    .arg(&dw)
+                    .arg(&grp)
+                    .arg(&hb)
+                    .arg(&idt)
+                    .arg(&wdt)
+                    .arg(&bdt)
+                    .arg(&odt)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda conv2d: {e:?}")))?;
+            Ok(())
+        }
+
+        fn upsample_nearest_2x(&self, input: &Tensor, out: &mut Tensor) -> Result<()> {
+            let bc = (input.shape.dim(0)? * input.shape.dim(1)?) as u32;
+            let h = input.shape.dim(2)? as u32;
+            let w = input.shape.dim(3)? as u32;
+            let oh = out.shape.dim(2)? as u32;
+            let ow = out.shape.dim(3)? as u32;
+            let f = self.rt.func("upsample_nearest_2x_kernel")?;
+            let (ip, op) = (cuda_ptr(input)?, cuda_ptr(out)?);
+            let (idt, odt) = (dtype_code(input.dtype)?, dtype_code(out.dtype)?);
+            let cfg = LaunchConfig {
+                grid_dim: (ow.div_ceil(16), oh.div_ceil(16), bc),
+                block_dim: (16, 16, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&ip)
+                    .arg(&op)
+                    .arg(&bc)
+                    .arg(&h)
+                    .arg(&w)
+                    .arg(&oh)
+                    .arg(&ow)
+                    .arg(&idt)
+                    .arg(&odt)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda upsample: {e:?}")))?;
+            Ok(())
+        }
+
+        fn full_attention(
+            &self,
+            q: &Tensor,
+            k: &Tensor,
+            v: &Tensor,
+            scale: f32,
+            is_causal: bool,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let b = q.shape.dim(0)? as u32;
+            let sq = q.shape.dim(1)? as u32;
+            let hq = q.shape.dim(2)? as u32;
+            let d = q.shape.dim(3)? as u32;
+            let skv = k.shape.dim(1)? as u32;
+            let hkv = k.shape.dim(2)? as u32;
+            let causal = is_causal as u32;
+            let f = self.rt.func("full_attention")?;
+            let (qp, kp, vp, op) = (cuda_ptr(q)?, cuda_ptr(k)?, cuda_ptr(v)?, cuda_ptr(out)?);
+            let (qdt, kdt, vdt, odt) = (
+                dtype_code(q.dtype)?,
+                dtype_code(k.dtype)?,
+                dtype_code(v.dtype)?,
+                dtype_code(out.dtype)?,
+            );
+            let cfg = LaunchConfig {
+                grid_dim: (hq, sq, b),
+                block_dim: (32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&qp)
+                    .arg(&kp)
+                    .arg(&vp)
+                    .arg(&op)
+                    .arg(&b)
+                    .arg(&sq)
+                    .arg(&skv)
+                    .arg(&hq)
+                    .arg(&hkv)
+                    .arg(&d)
+                    .arg(&scale)
+                    .arg(&causal)
+                    .arg(&qdt)
+                    .arg(&kdt)
+                    .arg(&vdt)
+                    .arg(&odt)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda full_attention: {e:?}")))?;
+            Ok(())
+        }
+
+        fn ada_ln_zero(
+            &self,
+            x: &Tensor,
+            shift: &Tensor,
+            scale: &Tensor,
+            eps: f32,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let hidden = x.shape.dim(x.shape.rank() - 1)? as u32;
+            let rows = (x.numel() / hidden as usize) as u32;
+            let f = self.rt.func("ada_ln_zero_kernel")?;
+            let (xp, shp, scp, op) = (
+                cuda_ptr(x)?,
+                cuda_ptr(shift)?,
+                cuda_ptr(scale)?,
+                cuda_ptr(out)?,
+            );
+            let (xdt, shdt, scdt, odt) = (
+                dtype_code(x.dtype)?,
+                dtype_code(shift.dtype)?,
+                dtype_code(scale.dtype)?,
+                dtype_code(out.dtype)?,
+            );
+            let cfg = LaunchConfig {
+                grid_dim: (rows, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&xp)
+                    .arg(&shp)
+                    .arg(&scp)
+                    .arg(&op)
+                    .arg(&rows)
+                    .arg(&hidden)
+                    .arg(&eps)
+                    .arg(&xdt)
+                    .arg(&shdt)
+                    .arg(&scdt)
+                    .arg(&odt)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda ada_ln_zero: {e:?}")))?;
+            let _ = cuda_buf;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+pub use cuda_backend::CudaBackend;
+
+#[cfg(not(feature = "cuda"))]
+pub struct CudaBackend;
+
+#[cfg(not(feature = "cuda"))]
+impl CudaBackend {
+    pub fn new(_device_index: usize) -> rinfer_core::Result<Self> {
+        Err(rinfer_core::RinferError::Unsupported(
+            "rinfer compiled without `cuda` feature".into(),
+        ))
+    }
+}

@@ -1,0 +1,16 @@
+[package]
+name = "rinfer-cpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["accelerate"]
+accelerate = []
+
+[dependencies]
+bytemuck.workspace = true
+half.workspace = true
+parking_lot.workspace = true
+rayon.workspace = true
+rinfer-core.workspace = true

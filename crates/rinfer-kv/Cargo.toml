@@ -1,0 +1,12 @@
+[package]
+name = "rinfer-kv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rinfer-core.workspace = true
+
+[dev-dependencies]
+bytemuck.workspace = true
+rinfer-cpu.workspace = true

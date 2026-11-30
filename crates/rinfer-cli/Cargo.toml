@@ -1,0 +1,31 @@
+[package]
+name = "rinfer-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rinfer"
+path = "src/main.rs"
+
+[features]
+default = []
+cuda = ["rinfer-cuda/cuda", "rinfer-engine/cuda"]
+nccl = ["cuda", "rinfer-cuda/nccl", "rinfer-engine/nccl"]
+
+[dependencies]
+clap.workspace = true
+rinfer-core.workspace = true
+rinfer-cpu.workspace = true
+rinfer-cuda.workspace = true
+rinfer-diffusion.workspace = true
+rinfer-engine.workspace = true
+rinfer-formats.workspace = true
+rinfer-kv.workspace = true
+rinfer-metal.workspace = true
+rinfer-models.workspace = true
+rinfer-server.workspace = true
+rinfer-vision.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

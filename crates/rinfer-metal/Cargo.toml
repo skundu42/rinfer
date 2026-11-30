@@ -1,0 +1,17 @@
+[package]
+name = "rinfer-metal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+half.workspace = true
+parking_lot.workspace = true
+rinfer-core.workspace = true
+rinfer-cpu.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-metal.workspace = true
