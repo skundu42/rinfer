@@ -1,0 +1,267 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-15
+            cargo_args: ''
+            strip_bin: false
+            docker_variant: ''
+          - target: x86_64-unknown-linux-gnu-cpu
+            os: ubuntu-22.04
+            cargo_args: ''
+            strip_bin: true
+            docker_variant: cpu
+          - target: x86_64-unknown-linux-gnu-cuda
+            os: ubuntu-22.04
+            cargo_args: '--features cuda,nccl'
+            strip_bin: true
+            docker_variant: cuda
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Resolve release tag
+        id: vars
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Build release binary
+        shell: bash
+        run: cargo build --release -p rinfer-cli ${{ matrix.cargo_args }}
+
+      - name: Package tarball and SHA-256 checksum
+        shell: bash
+        run: |
+          TAG="${{ steps.vars.outputs.tag }}"
+          TARGET="${{ matrix.target }}"
+          ARCHIVE="rinfer-${TAG}-${TARGET}.tar.gz"
+
+          if [ "${{ matrix.strip_bin }}" = "true" ]; then
+            strip target/release/rinfer
+          fi
+
+          mkdir -p dist-pkg dist-out dist-bin
+          cp target/release/rinfer dist-pkg/rinfer
+          cp README.md dist-pkg/README.md
+          tar -czf "dist-out/${ARCHIVE}" -C dist-pkg rinfer README.md
+
+          (
+            cd dist-out
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
+            else
+              shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256"
+            fi
+          )
+
+          if [ -n "${{ matrix.docker_variant }}" ]; then
+            cp target/release/rinfer "dist-bin/rinfer-${{ matrix.docker_variant }}"
+          fi
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist-out/*
+
+      - name: Upload Linux binary for container image
+        if: matrix.docker_variant != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.docker_variant }}
+          path: dist-bin/*
+
+  release:
+    name: Publish GitHub Release & Update Homebrew Formula
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Download build archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Assemble checksums and update Formula/rinfer.rb
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          cd release-artifacts
+          cat *.sha256 > checksums.txt
+          MACOS_SHA="$(grep 'aarch64-apple-darwin\.tar\.gz$' checksums.txt | awk '{print $1}' | head -n 1)"
+          LINUX_CPU_SHA="$(grep 'x86_64-unknown-linux-gnu-cpu\.tar\.gz$' checksums.txt | awk '{print $1}' | head -n 1)"
+          if [ -z "$MACOS_SHA" ] || [ -z "$LINUX_CPU_SHA" ]; then
+            echo "Missing expected checksums in checksums.txt" >&2
+            cat checksums.txt >&2
+            exit 1
+          fi
+          cd ..
+
+          cat > Formula/rinfer.rb <<EOF
+          class Rinfer < Formula
+            desc "High-throughput unified AI inference engine for LLMs, VLMs, Audio, Embeddings, and Diffusion"
+            homepage "https://github.com/${{ github.repository }}"
+            version "${VERSION}"
+            license "Apache-2.0"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/${{ github.repository }}/releases/download/${TAG}/rinfer-${TAG}-aarch64-apple-darwin.tar.gz"
+                sha256 "${MACOS_SHA}"
+              end
+            end
+
+            on_linux do
+              on_intel do
+                url "https://github.com/${{ github.repository }}/releases/download/${TAG}/rinfer-${TAG}-x86_64-unknown-linux-gnu-cpu.tar.gz"
+                sha256 "${LINUX_CPU_SHA}"
+              end
+            end
+
+            def install
+              bin.install "rinfer"
+            end
+
+            test do
+              assert_match "rinfer", shell_output("#{bin}/rinfer --version")
+            end
+          end
+          EOF
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            release-artifacts/*.tar.gz
+            release-artifacts/checksums.txt
+            install.sh
+            Formula/rinfer.rb
+
+      - name: Commit updated Homebrew formula to main
+        shell: bash
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/rinfer.rb
+          if git diff --cached --quiet; then
+            echo "Formula/rinfer.rb unchanged, skipping commit."
+          else
+            git commit -m "chore(release): update Formula/rinfer.rb for ${TAG} [skip ci]"
+            git push origin HEAD:main
+          fi
+
+  docker:
+    name: Publish GHCR Container Images
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Download Linux CUDA binary
+        uses: actions/download-artifact@v4
+        with:
+          name: bin-cuda
+          path: dist
+
+      - name: Download Linux CPU binary
+        uses: actions/download-artifact@v4
+        with:
+          name: bin-cpu
+          path: dist
+
+      - name: Prepare binary permissions and image tags
+        id: tags
+        shell: bash
+        run: |
+          chmod +x dist/rinfer-cuda dist/rinfer-cpu
+          TAG="${{ inputs.tag || github.ref_name }}"
+          MAJOR_MINOR="$(printf '%s' "$TAG" | sed -nE 's/^(v[0-9]+\.[0-9]+)\.[0-9]+$/\1/p')"
+          CUDA_TAGS="ghcr.io/${{ github.repository }}:${TAG},ghcr.io/${{ github.repository }}:latest"
+          if [ -n "$MAJOR_MINOR" ]; then
+            CUDA_TAGS="${CUDA_TAGS},ghcr.io/${{ github.repository }}:${MAJOR_MINOR}"
+          fi
+          CPU_TAGS="ghcr.io/${{ github.repository }}:${TAG}-cpu,ghcr.io/${{ github.repository }}:latest-cpu"
+          echo "cuda_tags=${CUDA_TAGS}" >> "$GITHUB_OUTPUT"
+          echo "cpu_tags=${CPU_TAGS}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push CUDA + NCCL container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.release
+          target: cuda
+          push: true
+          tags: ${{ steps.tags.outputs.cuda_tags }}
+          build-args: |
+            BIN_PATH=dist/rinfer-cuda
+
+      - name: Build and push CPU container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.release
+          target: cpu
+          push: true
+          tags: ${{ steps.tags.outputs.cpu_tags }}
+          build-args: |
+            BIN_PATH=dist/rinfer-cpu

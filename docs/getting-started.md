@@ -1,6 +1,58 @@
 # Getting Started
 
-This guide covers prerequisites, Cargo build options, model discovery, and running your first text, embedding, vision, audio, and image workloads with `rinfer`.
+This guide covers prebuilt binary installation, Homebrew, Docker images, Cargo source builds, model discovery, and running your first text, embedding, vision, audio, and image workloads with `rinfer`.
+
+---
+
+## Prebuilt Binaries, Homebrew & Docker
+
+### 1. One-Line Shell Installer (macOS Apple Silicon & Linux)
+
+Auto-detects your platform (`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu-cuda`, or `x86_64-unknown-linux-gnu-cpu`), verifies SHA-256 checksums, and installs `rinfer`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/skundu42/rinfer/main/install.sh | sh
+```
+
+Optional environment overrides:
+
+| Variable | Values | Default |
+|---|---|---|
+| `RINFER_VERSION` | `latest` or release tag (`v0.1.0`) | `latest` |
+| `RINFER_VARIANT` | `auto`, `cuda`, `cpu` (Linux only) | `auto` |
+| `RINFER_INSTALL_DIR` | Target binary directory | `/usr/local/bin` or `~/.local/bin` |
+
+### 2. Homebrew (`macOS` & `Linux`)
+
+```bash
+brew tap skundu42/rinfer https://github.com/skundu42/rinfer.git
+brew install rinfer
+```
+
+### 3. Docker Container Images (`ghcr.io/skundu42/rinfer`)
+
+```bash
+# NVIDIA CUDA + NCCL runtime image
+docker run --gpus all -p 8000:8000 \
+  -v ~/.cache/huggingface:/root/.cache/huggingface \
+  ghcr.io/skundu42/rinfer:latest \
+  serve Qwen/Qwen3-0.6B --download --host 0.0.0.0 --port 8000
+
+# CPU-only image
+docker run -p 8000:8000 \
+  -v ~/.cache/huggingface:/root/.cache/huggingface \
+  ghcr.io/skundu42/rinfer:latest-cpu \
+  serve Qwen/Qwen3-0.6B --download --host 0.0.0.0 --port 8000
+```
+
+### 4. Cutting a New Automated Release (Maintainers)
+
+Pushing a version tag (`v*`) automatically triggers `.github/workflows/release.yml` to build all three release tarballs, publish a GitHub Release with `checksums.txt`, update `Formula/rinfer.rb`, and push `:vX.Y.Z`, `:latest`, and `:-cpu` images to `ghcr.io/skundu42/rinfer`:
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
 
 ---
 

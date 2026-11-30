@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - 'assets/**'
+      - '*.md'
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - 'assets/**'
+      - '*.md'
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-linux:
+    name: Linux Test & CUDA/NCCL Check
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run workspace test suite (CPU)
+        run: cargo test --workspace
+      - name: Verify CUDA + NCCL compilation
+        run: |
+          cargo check -p rinfer-cuda --features cuda,nccl
+          cargo check -p rinfer-cli --features cuda,nccl
+
+  test-macos:
+    name: macOS Apple Silicon (Metal) Test
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run workspace test suite (Metal + CPU)
+        run: cargo test --workspace

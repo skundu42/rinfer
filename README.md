@@ -35,14 +35,29 @@
 - **Distributed Serving**: Tensor (`--tp`), Expert (`--ep`), Pipeline (`--pp`), and Data Parallelism (`--dp`), NCCL, full-mesh TCP multi-node collectives, and disaggregated Prefill/Decode.
 - **Hardware Kernels**: AOT Apple Metal (vectorized `64x64`/`32x64` prefill GEMM, high-occupancy `M=1` GEMV, 4-simdgroup decode attention, cross-layer `add_rmsnorm` fusion), CUDA Graphs with dynamic W8A8 FP8 cuBLAS/NVRTC kernels, and Apple Accelerate AMX CPU fallbacks.
 
+## Install
+
+```bash
+# macOS Apple Silicon & Linux (auto-detects CUDA or CPU)
+curl -fsSL https://raw.githubusercontent.com/skundu42/rinfer/main/install.sh | sh
+
+# Homebrew (macOS arm64 & Linux x86_64)
+brew tap skundu42/rinfer https://github.com/skundu42/rinfer.git
+brew install rinfer
+
+# Container image (NVIDIA CUDA + NCCL; use :latest-cpu for CPU-only)
+docker run --gpus all -p 8000:8000 -v ~/.cache/huggingface:/root/.cache/huggingface \
+  ghcr.io/skundu42/rinfer:latest serve Qwen/Qwen3-0.6B --download
+
+# Or install from source with Cargo (add --features cuda,nccl on NVIDIA)
+cargo install --git https://github.com/skundu42/rinfer.git rinfer-cli
+```
+
 ## Quickstart
 
 ```bash
-# Build (macOS Metal+CPU, or pass --features cuda / --features cuda,nccl on NVIDIA)
-cargo build --release --bin rinfer
-
 # Chat & multimodal generation
-rinfer run Qwen/Qwen3-0.6B --prompt "Explain PagedAttention in two sentences."
+rinfer run Qwen/Qwen3-0.6B --download --prompt "Explain PagedAttention in two sentences."
 rinfer run Qwen/Qwen2.5-VL-3B-Instruct --image photo.png --prompt "Describe this image."
 
 # OpenAI-compatible HTTP/SSE server
