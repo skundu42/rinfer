@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" role="img" aria-label="rinfer system architecture diagram">
+  <defs>
+    <linearGradient id="headerBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#E85D2A" />
+      <stop offset="100%" stop-color="#22D3EE" />
+    </linearGradient>
+    <style>
+      .title { font-family: 'Inter', 'SF Pro Display', 'Segoe UI', system-ui, sans-serif; font-size: 14px; font-weight: 700; fill: #F8FAFC; }
+      .sub { font-family: 'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace; font-size: 11px; fill: #94A3B8; }
+      .tag { font-family: 'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace; font-size: 10px; font-weight: 700; fill: #FF8A3D; }
+      .tagCyan { font-family: 'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace; font-size: 10px; font-weight: 700; fill: #22D3EE; }
+    </style>
+  </defs>
+
+  <!-- Outer card -->
+  <rect x="4" y="4" width="952" height="432" rx="16" fill="#0D1117" stroke="#21262D" stroke-width="2" />
+  <rect x="24" y="18" width="912" height="3" rx="1.5" fill="url(#headerBar)" />
+
+  <!-- Layer 1: Interfaces -->
+  <text x="28" y="42" class="tag">01 INTERFACES</text>
+  <rect x="28" y="50" width="444" height="54" rx="8" fill="#161B22" stroke="#30363D" />
+  <text x="44" y="72" class="title">rinfer CLI Binary (rinfer-cli)</text>
+  <text x="44" y="91" class="sub">run (/image REPL) | serve | bench | image | inspect | models</text>
+
+  <rect x="488" y="50" width="444" height="54" rx="8" fill="#161B22" stroke="#30363D" />
+  <text x="504" y="72" class="title">OpenAI HTTP / SSE Server (rinfer-server)</text>
+  <text x="504" y="91" class="sub">/v1/chat/completions | /v1/completions | /v1/images/generations | /metrics</text>
+
+  <!-- Down arrows 1 -> 2 -->
+  <path d="M250 104 L250 124 M710 104 L710 124" stroke="#475569" stroke-width="2" />
+  <polygon points="245,120 255,120 250,127" fill="#64748B" />
+  <polygon points="705,120 715,120 710,127" fill="#64748B" />
+
+  <!-- Layer 2: Scheduler & KV -->
+  <text x="28" y="138" class="tagCyan">02 RUNTIME, SCHEDULING &amp; MEMORY</text>
+  <rect x="28" y="146" width="444" height="58" rx="8" fill="#161B22" stroke="#1E3A5F" />
+  <text x="44" y="169" class="title">Continuous Scheduler &amp; Engine (rinfer-engine)</text>
+  <text x="44" y="188" class="sub">Chunked prefill | Mixed prefill+decode | GPU argmax | Tokenizer</text>
+
+  <rect x="488" y="146" width="444" height="58" rx="8" fill="#161B22" stroke="#1E3A5F" />
+  <text x="504" y="169" class="title">Paged KV &amp; Hybrid State Pool (rinfer-kv)</text>
+  <text x="504" y="188" class="sub">BF16/F16/FP8 KV | APC (mm_hashes) | CoW | Swap | Conv1D/SSM</text>
+
+  <!-- Down arrows 2 -> 3 -->
+  <path d="M180 204 L180 226 M480 204 L480 226 M780 204 L780 226" stroke="#475569" stroke-width="2" />
+  <polygon points="175,222 185,222 180,229" fill="#64748B" />
+  <polygon points="475,222 485,222 480,229" fill="#64748B" />
+  <polygon points="775,222 785,222 780,229" fill="#64748B" />
+
+  <!-- Layer 3: Model Engines -->
+  <text x="28" y="240" class="tag">03 MODEL PIPELINES</text>
+  <rect x="28" y="248" width="294" height="60" rx="8" fill="#161B22" stroke="#30363D" />
+  <text x="44" y="271" class="title">Text LLMs (rinfer-models)</text>
+  <text x="44" y="290" class="sub">21 Families: GQA, MLA, DeltaNet,</text>
+  <text x="44" y="302" class="sub">Mamba-2, Lightning Attn, SparseMoE</text>
+
+  <rect x="333" y="248" width="294" height="60" rx="8" fill="#161B22" stroke="#30363D" />
+  <text x="349" y="271" class="title">Vision Encoders (rinfer-vision)</text>
+  <text x="349" y="290" class="sub">QwenVL 2D RoPE + Window Attn</text>
+  <text x="349" y="302" class="sub">SigLIP + Gemma Avg-Pool RMSNorm</text>
+
+  <rect x="638" y="248" width="294" height="60" rx="8" fill="#161B22" stroke="#30363D" />
+  <text x="654" y="271" class="title">Diffusion (rinfer-diffusion)</text>
+  <text x="654" y="290" class="sub">FLUX.1 MMDiT | SDXL / SD1.5 UNet</text>
+  <text x="654" y="302" class="sub">CLIP / T5 | VAE | Stage Offloading</text>
+
+  <!-- Down arrows 3 -> 4 -->
+  <path d="M250 308 L250 326 M710 308 L710 326" stroke="#475569" stroke-width="2" />
+
+  <!-- Layer 4: Distributed & Formats -->
+  <rect x="28" y="326" width="444" height="40" rx="8" fill="#131922" stroke="#30363D" />
+  <text x="44" y="351" class="title">2D Parallelism (TP x PP): <tspan class="sub">NCCL &amp; LocalChannelComm</tspan></text>
+
+  <rect x="488" y="326" width="444" height="40" rx="8" fill="#131922" stroke="#30363D" />
+  <text x="504" y="351" class="title">Formats (rinfer-formats): <tspan class="sub">mmap Safetensors &amp; GGUF v2/v3</tspan></text>
+
+  <!-- Layer 5: Compute Backends -->
+  <rect x="28" y="376" width="294" height="44" rx="8" fill="#1A120E" stroke="#E85D2A" />
+  <text x="44" y="396" class="title">Apple Metal (rinfer-metal)</text>
+  <text x="44" y="411" class="sub">objc2-metal + AOT .metallib</text>
+
+  <rect x="333" y="376" width="294" height="44" rx="8" fill="#0F1B22" stroke="#22D3EE" />
+  <text x="349" y="396" class="title">NVIDIA CUDA (rinfer-cuda)</text>
+  <text x="349" y="411" class="sub">cudarc + cuBLAS + NVRTC + NCCL</text>
+
+  <rect x="638" y="376" width="294" height="44" rx="8" fill="#161B22" stroke="#64748B" />
+  <text x="654" y="396" class="title">CPU Backend (rinfer-cpu)</text>
+  <text x="654" y="411" class="sub">Accelerate AMX / NEON / Rayon</text>
+</svg>

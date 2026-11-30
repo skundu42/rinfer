@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 160" width="640" height="160" role="img" aria-label="rinfer - Rust Inference Engine">
+  <defs>
+    <linearGradient id="emberDark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FF8A3D" />
+      <stop offset="55%" stop-color="#E85D2A" />
+      <stop offset="100%" stop-color="#B83B14" />
+    </linearGradient>
+    <linearGradient id="cyanDark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#67E8F9" />
+      <stop offset="100%" stop-color="#06B6D4" />
+    </linearGradient>
+    <linearGradient id="ruleDark" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FF8A3D" />
+      <stop offset="45%" stop-color="#22D3EE" />
+      <stop offset="100%" stop-color="#22D3EE" stop-opacity="0" />
+    </linearGradient>
+  </defs>
+
+  <!-- Emblem -->
+  <g transform="translate(16,16) scale(0.5)">
+    <rect x="8" y="8" width="240" height="240" rx="52" fill="#0D1117" stroke="#273244" stroke-width="5" />
+    <polygon points="128,32 208,78 208,178 128,224 48,178 48,78" fill="none" stroke="#1E293B" stroke-width="3" stroke-linejoin="round" />
+    <rect x="74" y="66" width="24" height="32" rx="4" fill="#FF8A3D" />
+    <rect x="74" y="106" width="24" height="34" rx="4" fill="#E85D2A" />
+    <rect x="74" y="148" width="24" height="42" rx="4" fill="#C2410C" />
+    <path d="M106 66 L154 66 C174 66 186 78 186 98 L186 102 C186 121 174 134 154 134 L106 134 L106 112 L150 112 C158 112 162 108 162 101 L162 99 C162 92 158 88 150 88 L106 88 Z" fill="url(#emberDark)" />
+    <polygon points="116,134 146,134 186,190 154,190" fill="url(#emberDark)" />
+    <line x1="168" y1="74" x2="196" y2="58" stroke="url(#cyanDark)" stroke-width="4" stroke-linecap="round" />
+    <circle cx="198" cy="57" r="8" fill="#22D3EE" />
+    <rect x="114" y="178" width="22" height="12" rx="3" fill="#22D3EE" fill-opacity="0.9" />
+  </g>
+
+  <!-- Wordmark -->
+  <text x="170" y="90" font-family="'Inter', 'SF Pro Display', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="68" font-weight="800" letter-spacing="-2" fill="#F8FAFC">rinfer</text>
+  <circle cx="354" cy="82" r="6" fill="#FF8A3D" />
+
+  <!-- Accent hairline -->
+  <rect x="172" y="104" width="380" height="2.5" rx="1.25" fill="url(#ruleDark)" />
+
+  <!-- Subtitle -->
+  <text x="172" y="128" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="14" font-weight="600" letter-spacing="1.6" fill="#94A3B8">RUST INFERENCE ENGINE  |  METAL / CUDA / CPU</text>
+</svg>

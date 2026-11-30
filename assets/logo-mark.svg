@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="rinfer logo mark">
+  <defs>
+    <linearGradient id="emberGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FF8A3D" />
+      <stop offset="55%" stop-color="#E85D2A" />
+      <stop offset="100%" stop-color="#B83B14" />
+    </linearGradient>
+    <linearGradient id="cyanGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#67E8F9" />
+      <stop offset="100%" stop-color="#06B6D4" />
+    </linearGradient>
+    <linearGradient id="frameGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#273244" />
+      <stop offset="100%" stop-color="#141A23" />
+    </linearGradient>
+    <radialGradient id="glowBg" cx="65%" cy="30%" r="70%">
+      <stop offset="0%" stop-color="#E85D2A" stop-opacity="0.18" />
+      <stop offset="55%" stop-color="#22D3EE" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#0D1117" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+
+  <!-- Base container -->
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="#0D1117" stroke="url(#frameGrad)" stroke-width="4" />
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#glowBg)" />
+
+  <!-- Subtle precision hex ring -->
+  <polygon points="128,32 208,78 208,178 128,224 48,178 48,78" fill="none" stroke="#1E293B" stroke-width="2.5" stroke-linejoin="round" />
+
+  <!-- Stacked Paged-KV R Spine (left vertical bars) -->
+  <rect x="74" y="66" width="24" height="32" rx="4" fill="#FF8A3D" />
+  <rect x="74" y="106" width="24" height="34" rx="4" fill="#E85D2A" />
+  <rect x="74" y="148" width="24" height="42" rx="4" fill="#C2410C" />
+
+  <!-- Top bowl & forward vector chevron of R -->
+  <path d="M106 66 L154 66 C174 66 186 78 186 98 L186 102 C186 121 174 134 154 134 L106 134 L106 112 L150 112 C158 112 162 108 162 101 L162 99 C162 92 158 88 150 88 L106 88 Z" fill="url(#emberGrad)" />
+
+  <!-- Diagonal speed leg -->
+  <polygon points="116,134 146,134 186,190 154,190" fill="url(#emberGrad)" />
+
+  <!-- Silicon Cyan compute node & tensor trace -->
+  <line x1="168" y1="74" x2="196" y2="58" stroke="url(#cyanGrad)" stroke-width="3.5" stroke-linecap="round" />
+  <circle cx="198" cy="57" r="8" fill="#22D3EE" />
+  <circle cx="198" cy="57" r="14" fill="none" stroke="#22D3EE" stroke-opacity="0.35" stroke-width="2.5" />
+
+  <!-- Bottom micro-block accents -->
+  <rect x="114" y="178" width="22" height="12" rx="3" fill="#22D3EE" fill-opacity="0.85" />
+</svg>
