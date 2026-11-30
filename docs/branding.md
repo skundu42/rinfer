@@ -1,6 +1,6 @@
 # Branding & Visual Identity
 
-The **rinfer** visual identity reflects bare-metal Rust execution, paged memory geometry, and high-throughput GPU compute streams.
+The **rinfer** visual identity reflects bare-metal GPU throughput, paged memory geometry, unified multimodal serving, and single-binary operational simplicity.
 
 ---
 
@@ -23,7 +23,7 @@ GitHub and CommonMark renderers that support `<picture>` media queries automatic
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg">
-  <img alt="rinfer - Rust Inference Engine" src="assets/logo-dark.svg" width="520">
+  <img alt="rinfer - Unified AI Inference Engine" src="assets/logo-dark.svg" width="520">
 </picture>
 ```
 
@@ -34,7 +34,7 @@ GitHub and CommonMark renderers that support `<picture>` media queries automatic
 | Token | Hex | Role |
 |---|---|---|
 | **Ember Light** | `#FF8A3D` | Primary monogram highlight, top KV slice, gradient start |
-| **Ember Core** | `#E85D2A` | Primary Rust copper identity, active Metal accent |
+| **Ember Core** | `#E85D2A` | Primary Ember copper identity, active Metal accent |
 | **Ember Deep** | `#B83B14` | Shadow gradient stop, bottom spine block |
 | **Silicon Cyan** | `#22D3EE` | Tensor spark node, runtime layer highlights, CUDA accent |
 | **Obsidian Slate** | `#0D1117` | Mark container background, architecture card surface |

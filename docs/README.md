@@ -1,6 +1,6 @@
 # Documentation
 
-Welcome to the `rinfer-engine` documentation. `rinfer` is a standalone, zero-ML-framework Rust inference engine compiled into a single binary with native Apple Metal, NVIDIA CUDA/NCCL, and Apple Accelerate / NEON / AVX2 CPU execution paths.
+Welcome to the `rinfer-engine` documentation. `rinfer` is a high-throughput unified AI inference engine with native Apple Metal, NVIDIA CUDA/NCCL, and Apple Accelerate / NEON / AVX2 CPU kernels, deployed as a single zero-runtime binary.
 
 ---
 

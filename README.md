@@ -7,14 +7,15 @@
 </picture>
 
 <p>
-  <strong>Single-binary pure-Rust inference engine for LLMs, VLMs, Audio, Embeddings, and Diffusion.</strong>
+  <strong>High-throughput, low-latency AI inference engine for LLMs, VLMs, Audio, Embeddings, and Diffusion.</strong>
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/Rust-2021-E85D2A?style=flat-square&logo=rust&logoColor=white" alt="Rust">
   <img src="https://img.shields.io/badge/Backends-Metal%20%7C%20CUDA%20%7C%20CPU-0F172A?style=flat-square" alt="Backends">
-  <img src="https://img.shields.io/badge/ML%20Frameworks-Zero-16A34A?style=flat-square" alt="Zero Dependencies">
-  <img src="https://img.shields.io/badge/License-Apache--2.0-22D3EE?style=flat-square" alt="Apache-2.0">
+  <img src="https://img.shields.io/badge/Models-27%20Families-E85D2A?style=flat-square" alt="Models">
+  <img src="https://img.shields.io/badge/API-OpenAI%20Compatible-22D3EE?style=flat-square" alt="OpenAI Compatible">
+  <img src="https://img.shields.io/badge/Deployment-Single%20Native%20Binary-16A34A?style=flat-square" alt="Single Binary">
+  <img src="https://img.shields.io/badge/License-Apache--2.0-475569?style=flat-square" alt="Apache-2.0">
 </p>
 
 [Docs](docs/README.md) &middot; [Quickstart](#quickstart) &middot; [API Reference](docs/openai-api.md) &middot; [Supported Models](docs/models-and-quantization.md)
@@ -23,7 +24,7 @@
 
 ---
 
-`rinfer` (`rinfer-engine`) builds a single self-contained binary with custom Metal, CUDA, and CPU kernels and zero external ML framework dependencies (`candle`, `burn`, `tch`, `ort`, or `llama.cpp`).
+`rinfer` (`rinfer-engine`) is a production-grade, vLLM-class inference and serving engine built for maximum GPU throughput, low time-to-first-token latency, and predictable memory efficiency. Built in pure Rust with custom Metal, CUDA, and CPU kernels and zero external ML framework dependencies, it ships the full multimodal serving stack in a single self-contained native binary.
 
 ## Highlights
 
@@ -32,7 +33,7 @@
 - **Multi-LoRA & Sleep/Reload**: Hot-load PEFT adapters via HTTP with batched SGMV execution and isolated APC namespaces, plus `/sleep`, `/wake_up`, and zero-downtime weight reloads.
 - **Full OpenAI & Multimodal API**: Chat, Responses, Batches, Embeddings (Matryoshka/float/base64), Rerank/Score/Pooling, Whisper Audio (`input_audio`, `/v1/audio/*`), multi-frame Video 3D M-RoPE, and FLUX/SDXL Diffusion.
 - **Distributed Serving**: Tensor (`--tp`), Expert (`--ep`), Pipeline (`--pp`), and Data Parallelism (`--dp`), NCCL, full-mesh TCP multi-node collectives, and disaggregated Prefill/Decode.
-- **Hardware Kernels**: AOT Apple Metal (FlashPagedAttention prefill, 4-row SIMD GEMV), CUDA Graphs with dynamic W8A8 FP8 cuBLAS/NVRTC kernels, and Apple Accelerate AMX CPU fallbacks.
+- **Hardware Kernels**: AOT Apple Metal (vectorized `64x64`/`32x64` prefill GEMM, high-occupancy `M=1` GEMV, 4-simdgroup decode attention, cross-layer `add_rmsnorm` fusion), CUDA Graphs with dynamic W8A8 FP8 cuBLAS/NVRTC kernels, and Apple Accelerate AMX CPU fallbacks.
 
 ## Quickstart
 
@@ -48,21 +49,11 @@ rinfer run Qwen/Qwen2.5-VL-3B-Instruct --image photo.png --prompt "Describe this
 rinfer serve Qwen/Qwen3-0.6B --host 0.0.0.0 --port 8000 --kv-dtype fp8
 
 # Embeddings, audio transcription, image generation, and benchmarking
-rinfer embed BAAI/bge-base-en-v1.5 --input "Rust GPU inference" --dimensions 256
+rinfer embed BAAI/bge-base-en-v1.5 --input "Low-latency paged KV inference" --dimensions 256
 rinfer transcribe Qwen/Qwen2-Audio --audio clip.wav
 rinfer image /path/to/flux --prompt "misty mountain valley at dawn" --steps 20 -o out.png
 rinfer bench Qwen/Qwen3-0.6B --prompt-len 128 --gen-len 64 --concurrency 1,4,8
 ```
-
-## Benchmarks
-
-Apple **M3 Pro** (`Qwen/Qwen3-0.6B`, `--release`, Metal):
-
-| Workload | Result | Notes |
-|---|---|---|
-| Single-stream decode (`rinfer run`) | `70.6 tok/s` (peak `79.4 tok/s`) | BF16 KV, `temp=0`, 64 tokens |
-| FP8 KV decode (`--kv-dtype fp8`) | `60.3 tok/s` (`107.1ms` TTFT) | Dynamic per-layer E4M3 KV scaling |
-| Concurrent `c=4` / `c=8` (`128+64`) | `167.7` / `247.5 tok/s` (peak `284.0`) | Aggregate throughput across requests |
 
 ## Architecture
 

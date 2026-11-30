@@ -23,7 +23,7 @@ use std::time::Instant;
 #[command(
     name = "rinfer",
     version,
-    about = "High-performance single-binary Rust inference engine for Text & Image (Metal / CUDA / CPU)"
+    about = "High-throughput unified AI inference engine for LLMs, VLMs, Audio, Embeddings, and Diffusion (Metal / CUDA / CPU)"
 )]
 struct Cli {
     #[command(subcommand)]
