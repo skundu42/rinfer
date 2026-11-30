@@ -1,8 +1,10 @@
 pub mod gguf;
+pub mod lora;
 pub mod resolver;
 pub mod safetensors;
 
 pub use gguf::{gguf_to_hf_name, EitherWeight, GgmlType, GgufArchive, GgufTensorInfo, GgufValue};
+pub use lora::{load_lora_weights, LoraAdapterConfig, LoraTarget, LoraWeights, RawLoraTensor};
 pub use resolver::{resolve_model_path, resolve_model_path_with_download, ResolvedModel};
 pub use safetensors::{QuantizationConfig, SafetensorInfo, SafetensorsArchive};
 

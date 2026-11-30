@@ -168,6 +168,15 @@ enum EngineCmd {
         model: Option<String>,
         reply: crossbeam_channel::Sender<Result<()>>,
     },
+    LoadLora {
+        name: String,
+        path: std::path::PathBuf,
+        reply: crossbeam_channel::Sender<Result<u32>>,
+    },
+    UnloadLora {
+        name: String,
+        reply: crossbeam_channel::Sender<Result<bool>>,
+    },
     Shutdown,
 }
 
@@ -208,6 +217,7 @@ pub struct EngineHandle {
     pub diffusion_model_name: Option<String>,
     pub metrics: Arc<EngineMetrics>,
     sleeping: Arc<AtomicBool>,
+    lora_names: Arc<RwLock<Vec<String>>>,
     cmd_tx: Option<mpsc::UnboundedSender<EngineCmd>>,
     next_seq_id: Arc<AtomicU64>,
 }
@@ -428,6 +438,7 @@ impl EngineHandle {
             sampler,
             stop_matcher,
             guided,
+            lora_id: None,
             tx: delta_tx,
             admitted_at: std::time::Instant::now(),
             first_token_at: None,
@@ -480,6 +491,43 @@ impl EngineHandle {
             .map_err(|_| RinferError::BackendError("engine worker loop stopped".into()))?;
         rx.recv()
             .map_err(|_| RinferError::BackendError("reload reply channel closed".into()))?
+    }
+
+    pub fn load_lora_adapter(&self, name: String, path: &std::path::Path) -> Result<u32> {
+        let tx_cmd = self
+            .cmd_tx
+            .as_ref()
+            .ok_or_else(|| RinferError::Unsupported("text engine not running".into()))?;
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        tx_cmd
+            .send(EngineCmd::LoadLora {
+                name,
+                path: path.to_path_buf(),
+                reply: tx,
+            })
+            .map_err(|_| RinferError::BackendError("engine worker loop stopped".into()))?;
+        rx.recv()
+            .map_err(|_| RinferError::BackendError("load_lora reply channel closed".into()))?
+    }
+
+    pub fn unload_lora_adapter(&self, name: &str) -> Result<bool> {
+        let tx_cmd = self
+            .cmd_tx
+            .as_ref()
+            .ok_or_else(|| RinferError::Unsupported("text engine not running".into()))?;
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        tx_cmd
+            .send(EngineCmd::UnloadLora {
+                name: name.to_string(),
+                reply: tx,
+            })
+            .map_err(|_| RinferError::BackendError("engine worker loop stopped".into()))?;
+        rx.recv()
+            .map_err(|_| RinferError::BackendError("unload_lora reply channel closed".into()))?
+    }
+
+    pub fn list_lora_adapters(&self) -> Vec<String> {
+        self.lora_names.read().clone()
     }
 
     pub fn shutdown(&self) {
@@ -629,6 +677,8 @@ impl InferenceEngine {
         let cmd_tx_out = cmd_tx.clone();
         let sleeping = Arc::new(AtomicBool::new(false));
         let sleeping_bg = Arc::clone(&sleeping);
+        let lora_names = Arc::new(RwLock::new(Vec::<String>::new()));
+        let lora_names_bg = Arc::clone(&lora_names);
 
         let output_thread = std::thread::Builder::new()
             .name("rinfer-output-loop".into())
@@ -877,6 +927,23 @@ impl InferenceEngine {
                                 let _ = reply.send(res);
                                 continue;
                             }
+                            Some(EngineCmd::LoadLora { name, path, reply }) => {
+                                let res = executor.load_lora_adapter(name, &path);
+                                if res.is_ok() {
+                                    *lora_names_bg.write() = executor.list_lora_adapters();
+                                }
+                                let _ = reply.send(res);
+                                continue;
+                            }
+                            Some(EngineCmd::UnloadLora { name, reply }) => {
+                                let res = executor.unload_lora_adapter(&name);
+                                if let Ok(true) = res {
+                                    scheduler.kv_mgr.clear_prefix_cache();
+                                    *lora_names_bg.write() = executor.list_lora_adapters();
+                                }
+                                let _ = reply.send(res);
+                                continue;
+                            }
                             Some(EngineCmd::Shutdown) | None => {
                                 let _ = out_tx.send(OutputMsg::Shutdown);
                                 break;
@@ -963,6 +1030,21 @@ impl InferenceEngine {
                                     };
                                     let _ = reply.send(res);
                                 }
+                            }
+                            EngineCmd::LoadLora { name, path, reply } => {
+                                let res = executor.load_lora_adapter(name, &path);
+                                if res.is_ok() {
+                                    *lora_names_bg.write() = executor.list_lora_adapters();
+                                }
+                                let _ = reply.send(res);
+                            }
+                            EngineCmd::UnloadLora { name, reply } => {
+                                let res = executor.unload_lora_adapter(&name);
+                                if let Ok(true) = res {
+                                    scheduler.kv_mgr.clear_prefix_cache();
+                                    *lora_names_bg.write() = executor.list_lora_adapters();
+                                }
+                                let _ = reply.send(res);
                             }
                             EngineCmd::Shutdown => {
                                 let _ = out_tx.send(OutputMsg::Shutdown);
@@ -1155,6 +1237,7 @@ impl InferenceEngine {
                 diffusion_model_name: None,
                 metrics,
                 sleeping,
+                lora_names,
                 cmd_tx: Some(cmd_tx),
                 next_seq_id: Arc::new(AtomicU64::new(1)),
             },
@@ -1176,6 +1259,7 @@ impl InferenceEngine {
                 diffusion_model_name: Some(model_name),
                 metrics: Arc::new(EngineMetrics::default()),
                 sleeping: Arc::new(AtomicBool::new(false)),
+                lora_names: Arc::new(RwLock::new(Vec::new())),
                 cmd_tx: None,
                 next_seq_id: Arc::new(AtomicU64::new(1)),
             },

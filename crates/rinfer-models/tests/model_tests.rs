@@ -145,3 +145,161 @@ fn test_synthetic_qwen3_cpu_vs_metal_parity() {
     let max_dd = dc.iter().zip(&dm).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     assert!(max_dd < 5e-3, "decode logit diff {max_dd}");
 }
+
+fn write_test_peft_dir(dir: &std::path::Path, r: usize, alpha: f32, val_scale: f32, cfg: &ModelConfig) {
+    std::fs::create_dir_all(dir).unwrap();
+    let acfg = serde_json::json!({
+        "r": r,
+        "lora_alpha": alpha,
+        "target_modules": ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+        "bias": "none"
+    });
+    std::fs::write(dir.join("adapter_config.json"), acfg.to_string()).unwrap();
+
+    let h = cfg.hidden_size;
+    let q_dim = cfg.num_attention_heads * cfg.head_dim;
+    let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    let inter = cfg.intermediate_size;
+    let mut header = serde_json::Map::new();
+    let mut raw = Vec::<u8>::new();
+    let mut push = |name: String, shape: Vec<usize>, salt: usize| {
+        let numel: usize = shape.iter().product();
+        let start = raw.len();
+        for i in 0..numel {
+            let v = (((i + salt) % 13) as f32 - 6.0) * 0.05 * val_scale;
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        let end = raw.len();
+        header.insert(
+            name,
+            serde_json::json!({
+                "dtype": "F32",
+                "shape": shape,
+                "data_offsets": [start, end]
+            }),
+        );
+    };
+    for l in 0..cfg.num_hidden_layers {
+        push(format!("base_model.model.model.layers.{l}.self_attn.q_proj.lora_A.weight"), vec![r, h], 1 + l);
+        push(format!("base_model.model.model.layers.{l}.self_attn.q_proj.lora_B.weight"), vec![q_dim, r], 2 + l);
+        push(format!("base_model.model.model.layers.{l}.self_attn.k_proj.lora_A.weight"), vec![r, h], 3 + l);
+        push(format!("base_model.model.model.layers.{l}.self_attn.k_proj.lora_B.weight"), vec![kv_dim, r], 4 + l);
+        push(format!("base_model.model.model.layers.{l}.self_attn.v_proj.lora_A.weight"), vec![r, h], 5 + l);
+        push(format!("base_model.model.model.layers.{l}.self_attn.v_proj.lora_B.weight"), vec![kv_dim, r], 6 + l);
+        push(format!("base_model.model.model.layers.{l}.self_attn.o_proj.lora_A.weight"), vec![r, q_dim], 7 + l);
+        push(format!("base_model.model.model.layers.{l}.self_attn.o_proj.lora_B.weight"), vec![h, r], 8 + l);
+        push(format!("base_model.model.model.layers.{l}.mlp.gate_proj.lora_A.weight"), vec![r, h], 9 + l);
+        push(format!("base_model.model.model.layers.{l}.mlp.gate_proj.lora_B.weight"), vec![inter, r], 10 + l);
+        push(format!("base_model.model.model.layers.{l}.mlp.up_proj.lora_A.weight"), vec![r, h], 11 + l);
+        push(format!("base_model.model.model.layers.{l}.mlp.up_proj.lora_B.weight"), vec![inter, r], 12 + l);
+        push(format!("base_model.model.model.layers.{l}.mlp.down_proj.lora_A.weight"), vec![r, inter], 13 + l);
+        push(format!("base_model.model.model.layers.{l}.mlp.down_proj.lora_B.weight"), vec![h, r], 14 + l);
+    }
+    let mut hb = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+    while hb.len() % 8 != 0 {
+        hb.push(b' ');
+    }
+    let mut st = Vec::with_capacity(8 + hb.len() + raw.len());
+    st.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+    st.extend_from_slice(&hb);
+    st.extend_from_slice(&raw);
+    std::fs::write(dir.join("adapter_model.safetensors"), st).unwrap();
+}
+
+#[test]
+fn test_multi_lora_batched_sgmv_cpu_and_metal() {
+    let mut cfg = tiny_qwen3_config();
+    cfg.compute_dtype = DType::F32;
+
+    let tmp = std::env::temp_dir().join(format!("rinfer_multilora_{}", std::process::id()));
+    let dir_a = tmp.join("lora_a");
+    let dir_b = tmp.join("lora_b");
+    let _ = std::fs::remove_dir_all(&tmp);
+    write_test_peft_dir(&dir_a, 4, 8.0, 1.0, &cfg);
+    write_test_peft_dir(&dir_b, 4, 16.0, -1.5, &cfg);
+
+    let cpu: Arc<dyn ComputeBackend> = Arc::new(CpuBackend::new());
+    let mtl: Arc<dyn ComputeBackend> = gpu_backend();
+    let comm = Arc::new(SingleDeviceComm);
+
+    let m_cpu = DecoderTransformer::from_synthetic(cfg.clone(), Arc::clone(&cpu), Arc::clone(&comm) as _, Arc::clone(&comm) as _, 77).unwrap();
+    let m_mtl = DecoderTransformer::from_synthetic(cfg.clone(), Arc::clone(&mtl), Arc::clone(&comm) as _, Arc::clone(&comm) as _, 77).unwrap();
+
+    let id_a = m_cpu.load_lora_adapter("lora-a".into(), &dir_a).unwrap();
+    let id_b = m_cpu.load_lora_adapter("lora-b".into(), &dir_b).unwrap();
+    let mtl_a = m_mtl.load_lora_adapter("lora-a".into(), &dir_a).unwrap();
+    let mtl_b = m_mtl.load_lora_adapter("lora-b".into(), &dir_b).unwrap();
+    assert_eq!(m_cpu.list_lora_adapters(), vec!["lora-a".to_string(), "lora-b".to_string()]);
+
+    let v = cfg.vocab_size;
+    let mut kv_cpu = KvBlockPool::allocate(&*cpu, 2, 8, 2, 16, 16, DType::F32).unwrap();
+    let mut kv_mtl = KvBlockPool::allocate(&*mtl, 2, 8, 2, 16, 16, DType::F32).unwrap();
+
+    // Base-only reference for sequence [1, 5, 9]
+    let base_batch = ForwardBatch {
+        total_tokens: 3,
+        input_ids: vec![1, 5, 9],
+        positions: vec![0, 1, 2],
+        slot_mapping: vec![0, 1, 2],
+        num_prefill_tokens: 3,
+        prefill_query_start_loc: vec![0, 3],
+        prefill_seq_lens: vec![3],
+        prefill_block_tables: vec![0],
+        prefill_max_blocks: 1,
+        last_token_indices: vec![2],
+        ..Default::default()
+    };
+    let base_out = m_cpu.forward(&base_batch, &mut kv_cpu).unwrap();
+    let base_logits: Vec<f32> = bytemuck::cast_slice(&cpu.copy_to_host(&base_out).unwrap()).to_vec();
+
+    // Heterogeneous batch: seq0=base, seq1=lora-a, seq2=lora-b (all identical input [1, 5, 9])
+    let hetero_cpu = ForwardBatch {
+        total_tokens: 9,
+        input_ids: vec![1, 5, 9, 1, 5, 9, 1, 5, 9],
+        positions: vec![0, 1, 2, 0, 1, 2, 0, 1, 2],
+        slot_mapping: vec![16, 17, 18, 32, 33, 34, 48, 49, 50],
+        num_prefill_tokens: 9,
+        prefill_query_start_loc: vec![0, 3, 6, 9],
+        prefill_seq_lens: vec![3, 3, 3],
+        prefill_block_tables: vec![1, 2, 3],
+        prefill_max_blocks: 1,
+        last_token_indices: vec![2, 5, 8],
+        lora_ids: Some(vec![
+            None, None, None,
+            Some(id_a), Some(id_a), Some(id_a),
+            Some(id_b), Some(id_b), Some(id_b),
+        ]),
+        ..Default::default()
+    };
+    let hetero_mtl = ForwardBatch {
+        lora_ids: Some(vec![
+            None, None, None,
+            Some(mtl_a), Some(mtl_a), Some(mtl_a),
+            Some(mtl_b), Some(mtl_b), Some(mtl_b),
+        ]),
+        ..hetero_cpu.clone()
+    };
+
+    let hc_t = m_cpu.forward(&hetero_cpu, &mut kv_cpu).unwrap();
+    let hm_t = m_mtl.forward(&hetero_mtl, &mut kv_mtl).unwrap();
+    let hc: Vec<f32> = bytemuck::cast_slice(&cpu.copy_to_host(&hc_t).unwrap()).to_vec();
+    let hm: Vec<f32> = bytemuck::cast_slice(&mtl.copy_to_host(&hm_t).unwrap()).to_vec();
+
+    // 1. Seq 0 in heterogeneous batch matches base-only identically
+    let d_base = base_logits.iter().zip(&hc[0..v]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(d_base < 1e-5, "base row in hetero batch must match base-only, diff={d_base}");
+
+    // 2. LoRA-A and LoRA-B differ from base and each other
+    let d_a_base = base_logits.iter().zip(&hc[v..2 * v]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let d_b_base = base_logits.iter().zip(&hc[2 * v..3 * v]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let d_a_b = hc[v..2 * v].iter().zip(&hc[2 * v..3 * v]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(d_a_base > 1e-4 && d_b_base > 1e-4 && d_a_b > 1e-4);
+
+    // 3. CPU vs Metal parity across all 3 sequences
+    let cpu_vs_mtl = hc.iter().zip(&hm).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(cpu_vs_mtl < 5e-3, "multi-lora CPU vs Metal mismatch: {cpu_vs_mtl}");
+
+    assert!(m_cpu.unload_lora_adapter("lora-a").unwrap());
+    assert_eq!(m_cpu.list_lora_adapters(), vec!["lora-b".to_string()]);
+    let _ = std::fs::remove_dir_all(&tmp);
+}

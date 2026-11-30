@@ -96,6 +96,20 @@ pub trait ModelExecutor: Send {
     fn swap_in_seq(&mut self, seq_id: u64, blocks: &[u32]) -> Result<()>;
     fn free_seq_state(&mut self, seq_id: u64);
     fn release_scratchpad(&mut self) {}
+    fn load_lora_adapter(&mut self, _name: String, _path: &std::path::Path) -> Result<u32> {
+        Err(RinferError::Unsupported(
+            "LoRA not supported by this executor".into(),
+        ))
+    }
+    fn unload_lora_adapter(&mut self, _name: &str) -> Result<bool> {
+        Ok(false)
+    }
+    fn list_lora_adapters(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn resolve_lora_id(&self, _name: &str) -> Option<u32> {
+        None
+    }
 }
 
 pub struct SingleDeviceExecutor {
@@ -199,11 +213,24 @@ impl ModelExecutor for SingleDeviceExecutor {
     fn release_scratchpad(&mut self) {
         self.model.release_scratchpad();
     }
+    fn load_lora_adapter(&mut self, name: String, path: &std::path::Path) -> Result<u32> {
+        self.model.load_lora_adapter(name, path)
+    }
+    fn unload_lora_adapter(&mut self, name: &str) -> Result<bool> {
+        self.model.unload_lora_adapter(name)
+    }
+    fn list_lora_adapters(&self) -> Vec<String> {
+        self.model.list_lora_adapters()
+    }
+    fn resolve_lora_id(&self, name: &str) -> Option<u32> {
+        self.model.resolve_lora_id(name)
+    }
 }
 
 enum WorkerResp {
     Logits(Option<Vec<f32>>),
     Greedy(Option<Vec<u32>>),
+    LoraId(u32),
     Ack,
 }
 
@@ -215,6 +242,12 @@ enum WorkerCmd {
     SwapIn { seq_id: u64, blocks: Vec<u32> },
     FreeSeqState(u64),
     QueryHybridStateCount(Sender<usize>),
+    ReleaseScratchpad,
+    LoadLora {
+        name: String,
+        path: std::path::PathBuf,
+    },
+    UnloadLora(String),
     Shutdown,
 }
 
@@ -270,6 +303,7 @@ pub fn split_batch_into_microbatches(
         let mut pos_3d_t = Vec::new();
         let mut pos_3d_h = Vec::new();
         let mut pos_3d_w = Vec::new();
+        let mut mb_lora_ids = batch.lora_ids.as_ref().map(|_| Vec::new());
 
         let mut prefill_seq_ids = Vec::new();
         let mut prefill_query_start_loc = vec![0i32];
@@ -291,6 +325,9 @@ pub fn split_batch_into_microbatches(
                 input_ids.push(batch.input_ids[ti]);
                 positions.push(batch.positions[ti]);
                 slot_mapping.push(batch.slot_mapping[ti]);
+                if let (Some(ref mut dst), Some(src)) = (&mut mb_lora_ids, &batch.lora_ids) {
+                    dst.push(src[ti]);
+                }
                 if let (Some(ref mut dst), Some(src), Some(st)) =
                     (&mut embeds_f32, &batch.input_embeds_f32, emb_stride)
                 {
@@ -341,6 +378,9 @@ pub fn split_batch_into_microbatches(
             input_ids.push(batch.input_ids[ti]);
             positions.push(batch.positions[ti]);
             slot_mapping.push(batch.slot_mapping[ti]);
+            if let (Some(ref mut dst), Some(src)) = (&mut mb_lora_ids, &batch.lora_ids) {
+                dst.push(src[ti]);
+            }
             if let (Some(ref mut dst), Some(src), Some(st)) =
                 (&mut embeds_f32, &batch.input_embeds_f32, emb_stride)
             {
@@ -408,6 +448,7 @@ pub fn split_batch_into_microbatches(
             } else {
                 Vec::new()
             },
+            lora_ids: mb_lora_ids,
         });
         out_maps.push(out_map);
     }
@@ -423,6 +464,7 @@ pub struct MultiDeviceExecutor {
     /// Mirror KV pool reference metadata on coordinator (rank 0 uses primary_backend).
     dummy_kv_pool: KvBlockPool,
     pp_size: usize,
+    lora_map: HashMap<String, u32>,
     cmd_txs: Vec<Sender<WorkerCmd>>,
     res_rxs: Vec<Receiver<Result<WorkerResp>>>,
     handles: Vec<JoinHandle<()>>,
@@ -519,6 +561,17 @@ impl MultiDeviceExecutor {
                             WorkerCmd::QueryHybridStateCount(reply) => {
                                 let _ = reply.send(kv_pool.hybrid_states.len());
                             }
+                            WorkerCmd::ReleaseScratchpad => {
+                                model.release_scratchpad();
+                            }
+                            WorkerCmd::LoadLora { name, path } => {
+                                let res = model.load_lora_adapter(name, &path).map(WorkerResp::LoraId);
+                                let _ = res_tx.send(res);
+                            }
+                            WorkerCmd::UnloadLora(name) => {
+                                let res = model.unload_lora_adapter(&name).map(|_| WorkerResp::Ack);
+                                let _ = res_tx.send(res);
+                            }
                             WorkerCmd::Shutdown => break,
                         }
                     }
@@ -534,6 +587,7 @@ impl MultiDeviceExecutor {
             primary_backend,
             dummy_kv_pool,
             pp_size,
+            lora_map: HashMap::new(),
             cmd_txs,
             res_rxs,
             handles,
@@ -749,6 +803,52 @@ impl ModelExecutor for MultiDeviceExecutor {
         for tx in &self.cmd_txs {
             let _ = tx.send(WorkerCmd::FreeSeqState(seq_id));
         }
+    }
+
+    fn release_scratchpad(&mut self) {
+        for tx in &self.cmd_txs {
+            let _ = tx.send(WorkerCmd::ReleaseScratchpad);
+        }
+    }
+
+    fn load_lora_adapter(&mut self, name: String, path: &std::path::Path) -> Result<u32> {
+        for tx in &self.cmd_txs {
+            tx.send(WorkerCmd::LoadLora {
+                name: name.clone(),
+                path: path.to_path_buf(),
+            })
+            .map_err(|e| RinferError::CommError(e.to_string()))?;
+        }
+        let mut id = 0u32;
+        for rx in &self.res_rxs {
+            let r = rx.recv().map_err(|e| RinferError::CommError(e.to_string()))??;
+            if let WorkerResp::LoraId(v) = r {
+                id = v;
+            }
+        }
+        self.lora_map.insert(name, id);
+        Ok(id)
+    }
+
+    fn unload_lora_adapter(&mut self, name: &str) -> Result<bool> {
+        for tx in &self.cmd_txs {
+            tx.send(WorkerCmd::UnloadLora(name.to_string()))
+                .map_err(|e| RinferError::CommError(e.to_string()))?;
+        }
+        for rx in &self.res_rxs {
+            let _ = rx.recv().map_err(|e| RinferError::CommError(e.to_string()))??;
+        }
+        Ok(self.lora_map.remove(name).is_some())
+    }
+
+    fn list_lora_adapters(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.lora_map.keys().cloned().collect();
+        v.sort();
+        v
+    }
+
+    fn resolve_lora_id(&self, name: &str) -> Option<u32> {
+        self.lora_map.get(name).copied()
     }
 }
 

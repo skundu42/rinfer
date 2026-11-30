@@ -823,3 +823,113 @@ async fn test_m2_sleep_wake_reload_and_async_stop_cancel() {
         .unwrap();
     assert_eq!(r_reload.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn test_m3_lora_http_load_infer_unload() {
+    let engine = build_test_engine();
+    let app = build_router(engine.handle.clone());
+
+    let tmp = std::env::temp_dir().join(format!("rinfer_http_lora_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(
+        tmp.join("adapter_config.json"),
+        serde_json::json!({
+            "r": 2,
+            "lora_alpha": 4.0,
+            "target_modules": ["q_proj", "o_proj"],
+            "bias": "none"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Matches build_test_engine: hidden_size=16, num_heads=2, head_dim=8 => q_dim=16
+    write_test_safetensors_f32(
+        &tmp.join("adapter_model.safetensors"),
+        &[
+            ("base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight".into(), vec![2, 16], vec![0.1; 32]),
+            ("base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight".into(), vec![16, 2], vec![0.2; 32]),
+            ("base_model.model.model.layers.0.self_attn.o_proj.lora_A.weight".into(), vec![2, 16], vec![0.1; 32]),
+            ("base_model.model.model.layers.0.self_attn.o_proj.lora_B.weight".into(), vec![16, 2], vec![0.2; 32]),
+        ],
+    );
+
+    // 1. Load adapter via HTTP
+    let r_load = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/load_lora_adapter")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "lora_name": "my-lora",
+                        "lora_path": tmp.to_string_lossy()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_load.status(), StatusCode::OK);
+
+    // 2. Check /v1/models lists my-lora
+    let r_models = app
+        .clone()
+        .oneshot(Request::builder().uri("/v1/models").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(r_models.status(), StatusCode::OK);
+    let mv: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(r_models.into_body(), 1 << 20).await.unwrap(),
+    )
+    .unwrap();
+    let has_lora = mv["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["id"] == "my-lora");
+    assert!(has_lora, "/v1/models should expose loaded my-lora adapter");
+
+    // 3. Generate targeting "model": "my-lora"
+    let r_chat = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "my-lora",
+                        "messages": [{"role": "user", "content": "hello world"}],
+                        "max_tokens": 3,
+                        "temperature": 0.0
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_chat.status(), StatusCode::OK);
+
+    // 4. Unload adapter
+    let r_unload = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/unload_lora_adapter")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"lora_name":"my-lora"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_unload.status(), StatusCode::OK);
+    assert!(engine.handle.list_lora_adapters().is_empty());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

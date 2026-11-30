@@ -91,6 +91,8 @@ pub fn build_router_with_auth(engine: EngineHandle, api_key: Option<String>) -> 
         .route("/sleep", post(sleep_endpoint))
         .route("/wake_up", post(wake_up_endpoint))
         .route("/v1/weights/reload", post(reload_weights_endpoint))
+        .route("/v1/load_lora_adapter", post(load_lora_endpoint))
+        .route("/v1/unload_lora_adapter", post(unload_lora_endpoint))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
@@ -153,6 +155,14 @@ async fn list_models(State(st): State<AppState>) -> impl IntoResponse {
                 owned_by: "rinfer-diffusion",
             });
         }
+    }
+    for lora_id in st.engine.list_lora_adapters() {
+        data.push(ModelCard {
+            id: lora_id,
+            object: "model",
+            created: ts,
+            owned_by: "rinfer-lora",
+        });
     }
     Json(ModelsResponse {
         object: "list",
@@ -247,6 +257,13 @@ async fn chat_completions(
     let req_id = format!("chatcmpl-{}", Uuid::new_v4());
     let created = unix_ts();
     let model = req.model.unwrap_or_else(|| st.engine.model_name.clone());
+    let lora_name = if st.engine.list_lora_adapters().iter().any(|n| n == &model) {
+        Some(model.clone())
+    } else {
+        None
+    };
+    let mut base_sampling = base_sampling;
+    base_sampling.lora_name = lora_name;
 
     if !req.stream {
         let mut rxs = Vec::with_capacity(n_choices);
@@ -569,6 +586,13 @@ async fn completions(
     let req_id = format!("cmpl-{}", Uuid::new_v4());
     let created = unix_ts();
     let model = req.model.unwrap_or_else(|| st.engine.model_name.clone());
+    let lora_name = if st.engine.list_lora_adapters().iter().any(|n| n == &model) {
+        Some(model.clone())
+    } else {
+        None
+    };
+    let mut base_sampling = base_sampling;
+    base_sampling.lora_name = lora_name;
 
     if !req.stream {
         let mut rxs = Vec::with_capacity(n_choices);
@@ -853,6 +877,12 @@ async fn responses_api(
         }),
     }
 
+    let model = req.model.unwrap_or_else(|| st.engine.model_name.clone());
+    let lora_name = if st.engine.list_lora_adapters().iter().any(|n| n == &model) {
+        Some(model.clone())
+    } else {
+        None
+    };
     let guided_json = req.text.and_then(|t| extract_guided_json(None, t.get("format").cloned()));
     let cfg = st.engine.model_config.as_ref();
     let sampling = SamplingParams {
@@ -866,6 +896,7 @@ async fn responses_api(
         max_tokens: req.max_output_tokens.unwrap_or(512),
         seed: req.seed,
         guided_json,
+        lora_name,
         ..Default::default()
     };
 
@@ -887,7 +918,6 @@ async fn responses_api(
 
     let resp_id = format!("resp_{}", Uuid::new_v4());
     let msg_id = format!("msg_{}", Uuid::new_v4());
-    let model = req.model.unwrap_or_else(|| st.engine.model_name.clone());
     let created = unix_ts();
 
     if !req.stream {
@@ -1134,6 +1164,49 @@ async fn reload_weights_endpoint(
     let model = body.and_then(|b| b.0.model);
     match st.engine.reload_weights(model) {
         Ok(()) => Json(serde_json::json!({ "status": "reloaded" })).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct LoadLoraRequest {
+    lora_name: String,
+    lora_path: String,
+}
+
+#[derive(serde::Deserialize)]
+struct UnloadLoraRequest {
+    lora_name: String,
+}
+
+async fn load_lora_endpoint(
+    State(st): State<AppState>,
+    Json(req): Json<LoadLoraRequest>,
+) -> Response {
+    match st
+        .engine
+        .load_lora_adapter(req.lora_name.clone(), std::path::Path::new(&req.lora_path))
+    {
+        Ok(id) => Json(serde_json::json!({
+            "status": "loaded",
+            "lora_name": req.lora_name,
+            "adapter_id": id
+        }))
+        .into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn unload_lora_endpoint(
+    State(st): State<AppState>,
+    Json(req): Json<UnloadLoraRequest>,
+) -> Response {
+    match st.engine.unload_lora_adapter(&req.lora_name) {
+        Ok(removed) => Json(serde_json::json!({
+            "status": if removed { "unloaded" } else { "not_found" },
+            "lora_name": req.lora_name
+        }))
+        .into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }

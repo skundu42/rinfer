@@ -40,6 +40,7 @@ pub struct ActiveSequence {
     pub sampler: SamplerState,
     pub stop_matcher: StopStringMatcher,
     pub guided: Option<GuidedState>,
+    pub lora_id: Option<u32>,
     pub tx: mpsc::UnboundedSender<StreamDelta>,
     pub admitted_at: std::time::Instant,
     pub first_token_at: Option<std::time::Instant>,
@@ -150,10 +151,38 @@ impl ContinuousScheduler {
                 break;
             }
             let mut seq = self.waiting.remove(best_idx).unwrap();
-            let mm_h = seq
-                .multimodal
-                .as_ref()
-                .map(|m| m.block_mm_hashes.as_slice());
+            if seq.lora_id.is_none() {
+                if let Some(ref lname) = seq.params.lora_name {
+                    seq.lora_id = executor.resolve_lora_id(lname);
+                }
+            }
+            let lora_salted_hashes: Option<Vec<Option<u128>>> = if let Some(ref lname) = seq.params.lora_name {
+                // FNV-1a 128-bit salt so each LoRA adapter gets an isolated APC namespace
+                let mut h: u128 = 0x6c62272e07bb0142_62b821756295c58d;
+                for &b in lname.as_bytes() {
+                    h ^= b as u128;
+                    h = h.wrapping_mul(0x0000000001000000_000000000000013b);
+                }
+                let nblks = seq.prompt_tokens.len().div_ceil(self.kv_mgr.block_size).max(1);
+                let mut v = vec![Some(h); nblks];
+                if let Some(mm) = &seq.multimodal {
+                    for (i, &mh) in mm.block_mm_hashes.iter().enumerate() {
+                        if i < v.len() {
+                            v[i] = Some(mh.map_or(h, |x| x ^ h.rotate_left(13)));
+                        }
+                    }
+                }
+                Some(v)
+            } else {
+                None
+            };
+            let mm_h = if let Some(ref v) = lora_salted_hashes {
+                Some(v.as_slice())
+            } else {
+                seq.multimodal
+                    .as_ref()
+                    .map(|m| m.block_mm_hashes.as_slice())
+            };
             let cached_prefix =
                 self.kv_mgr
                     .allocate_sequence(seq.seq_id, &seq.prompt_tokens, mm_h)?;
@@ -251,7 +280,11 @@ impl ContinuousScheduler {
         let mut slot_mapping = Vec::new();
         let mut any_embeds = false;
         let mut any_3d_pos = false;
+        let mut any_lora = false;
         for &(idx, _, _) in &scheduled_prefills {
+            if self.running[idx].lora_id.is_some() {
+                any_lora = true;
+            }
             if let Some(mm) = &self.running[idx].multimodal {
                 any_embeds = true;
                 if mm.positions_3d.is_some() {
@@ -259,6 +292,12 @@ impl ContinuousScheduler {
                 }
             }
         }
+        for &(idx, _) in &scheduled_decodes {
+            if self.running[idx].lora_id.is_some() {
+                any_lora = true;
+            }
+        }
+        let mut lora_ids_vec: Option<Vec<Option<u32>>> = if any_lora { Some(Vec::new()) } else { None };
         let mut embeds_f32 = if any_embeds { Some(Vec::new()) } else { None };
         let mut pos_3d_t = Vec::new();
         let mut pos_3d_h = Vec::new();
@@ -283,6 +322,9 @@ impl ContinuousScheduler {
                 input_ids.push(tid);
                 positions.push(p as i32);
                 slot_mapping.push(self.kv_mgr.physical_slot(seq.seq_id, p)?);
+                if let Some(ref mut lv) = lora_ids_vec {
+                    lv.push(seq.lora_id);
+                }
                 if let Some(ref mut emb_vec) = embeds_f32 {
                     if let Some(mm) = &seq.multimodal {
                         let h = mm.prompt_embeds_f32.len() / seq.prompt_tokens.len();
@@ -341,6 +383,9 @@ impl ContinuousScheduler {
             input_ids.push(last_tok);
             positions.push(pos as i32);
             slot_mapping.push(slot);
+            if let Some(ref mut lv) = lora_ids_vec {
+                lv.push(seq.lora_id);
+            }
 
             if any_3d_pos {
                 let p = pos as i32;
@@ -397,6 +442,7 @@ impl ContinuousScheduler {
                 decode_max_blocks,
                 last_token_indices,
                 cow_copies,
+                lora_ids: lora_ids_vec,
             },
             output_seq_ids,
             prefill_progress,

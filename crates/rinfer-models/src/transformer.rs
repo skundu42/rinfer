@@ -1,6 +1,7 @@
 use crate::config::{HiddenAct, LayerKind, ModelConfig};
 use crate::linear::{load_linear, try_fuse_linears, Linear, ParallelMode};
 use crate::linear_attn::{GatedDeltaNetLayer, LightningLinearAttnLayer};
+use crate::lora::{apply_lora_sgmv, LoraRegistry};
 use crate::mamba2::Mamba2SsmLayer;
 use crate::mla::MultiHeadLatentAttn;
 use crate::moe::SparseMoE;
@@ -9,9 +10,9 @@ use rinfer_core::{
     read_f32_elem, write_f32_elem, Communicator, ComputeBackend, DType, Result, RinferError,
     RopeConfig, Shape, Tensor,
 };
-use rinfer_formats::WeightSource;
+use rinfer_formats::{LoraTarget, WeightSource};
 use rinfer_kv::{KvBlockPool, KvLayerSpec};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 struct StepScratchpad {
     cap_t: usize,
@@ -200,6 +201,7 @@ pub struct DecoderTransformer {
     final_norm: Option<Tensor>,
     lm_head: Option<Linear>,
     scratch: Mutex<Option<StepScratchpad>>,
+    pub lora_registry: RwLock<LoraRegistry>,
 }
 
 fn make_synth_tensor(
@@ -687,6 +689,7 @@ impl DecoderTransformer {
             final_norm,
             lm_head,
             scratch: Mutex::new(None),
+            lora_registry: RwLock::new(LoraRegistry::new()),
         })
     }
 
@@ -1013,6 +1016,7 @@ impl DecoderTransformer {
             final_norm,
             lm_head,
             scratch: Mutex::new(None),
+            lora_registry: RwLock::new(LoraRegistry::new()),
         })
     }
 }
@@ -1027,6 +1031,7 @@ impl StandardGqaLayer {
         pos_t: &Tensor,
         slot_t: &Tensor,
         batch: &ForwardBatch,
+        global_l: usize,
         local_l: usize,
         rms_eps: f32,
         prefill_meta: Option<&(Tensor, Tensor, Tensor)>,
@@ -1038,6 +1043,7 @@ impl StandardGqaLayer {
         v_scratch: &mut Tensor,
         attn_scratch: &mut Tensor,
         proj_out: &mut Tensor,
+        lora_reg: &LoraRegistry,
     ) -> Result<()> {
         let t = norm_buf.shape.dim(0)?;
         let dt = norm_buf.dtype;
@@ -1073,6 +1079,48 @@ impl StandardGqaLayer {
             }
             QkvProj::QOnlySharedKv(q) => {
                 q.forward(b, tp_comm, norm_buf, &mut q_buf)?;
+            }
+        }
+
+        if let Some(lids) = batch.lora_ids.as_deref() {
+            if !lora_reg.is_empty() {
+                apply_lora_sgmv(
+                    b,
+                    tp_comm,
+                    Some(lids),
+                    lora_reg,
+                    global_l,
+                    LoraTarget::QProj,
+                    norm_buf,
+                    &mut q_buf,
+                    false,
+                )?;
+                if !matches!(self.qkv, QkvProj::QOnlySharedKv(_)) {
+                    apply_lora_sgmv(
+                        b,
+                        tp_comm,
+                        Some(lids),
+                        lora_reg,
+                        global_l,
+                        LoraTarget::KProj,
+                        norm_buf,
+                        &mut k_buf,
+                        false,
+                    )?;
+                    if matches!(self.qkv, QkvProj::Fused(_) | QkvProj::Unfused { .. }) {
+                        apply_lora_sgmv(
+                            b,
+                            tp_comm,
+                            Some(lids),
+                            lora_reg,
+                            global_l,
+                            LoraTarget::VProj,
+                            norm_buf,
+                            &mut v_buf,
+                            false,
+                        )?;
+                    }
+                }
             }
         }
 
@@ -1197,7 +1245,21 @@ impl StandardGqaLayer {
             attn_out
         };
 
-        self.o_proj.forward(b, tp_comm, &o_in, proj_out)
+        self.o_proj.forward(b, tp_comm, &o_in, proj_out)?;
+        if let Some(lids) = batch.lora_ids.as_deref() {
+            apply_lora_sgmv(
+                b,
+                tp_comm,
+                Some(lids),
+                lora_reg,
+                global_l,
+                LoraTarget::OProj,
+                &o_in,
+                proj_out,
+                true,
+            )?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1291,6 +1353,7 @@ impl StandardGqaLayer {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_dense_mlp(
     mlp: &DenseMlpLayer,
     b: &dyn ComputeBackend,
@@ -1302,6 +1365,9 @@ fn run_dense_mlp(
     up_scratch: &mut Tensor,
     act_scratch: &mut Tensor,
     proj_out: &mut Tensor,
+    lora_ids: Option<&[Option<u32>]>,
+    lora_reg: &LoraRegistry,
+    global_l: usize,
 ) -> Result<()> {
     let t = norm_buf.shape.dim(0)?;
     let il = mlp.inter_local;
@@ -1322,13 +1388,65 @@ fn run_dense_mlp(
         .slice_outer(0, t * il)?
         .view_reshape(&[t, il])?;
 
+    let has_lora = lora_ids.is_some() && !lora_reg.is_empty();
     match &mlp.gate_up {
         MlpProj::Fused(lin) => {
             lin.forward(b, tp_comm, norm_buf, &mut gate_up_buf)?;
+            if has_lora {
+                let mut empty_v = b.alloc(Shape::new(&[t, 0])?, norm_buf.dtype)?;
+                b.split_qkv(&gate_up_buf, il, il, 0, &mut gate_tmp, &mut up_tmp, &mut empty_v)?;
+                apply_lora_sgmv(
+                    b,
+                    tp_comm,
+                    lora_ids,
+                    lora_reg,
+                    global_l,
+                    LoraTarget::GateProj,
+                    norm_buf,
+                    &mut gate_tmp,
+                    false,
+                )?;
+                apply_lora_sgmv(
+                    b,
+                    tp_comm,
+                    lora_ids,
+                    lora_reg,
+                    global_l,
+                    LoraTarget::UpProj,
+                    norm_buf,
+                    &mut up_tmp,
+                    false,
+                )?;
+                b.concat_last_dim(&gate_tmp, &up_tmp, &mut gate_up_buf)?;
+            }
         }
         MlpProj::Unfused { gate, up } => {
             gate.forward(b, tp_comm, norm_buf, &mut gate_tmp)?;
             up.forward(b, tp_comm, norm_buf, &mut up_tmp)?;
+            if has_lora {
+                apply_lora_sgmv(
+                    b,
+                    tp_comm,
+                    lora_ids,
+                    lora_reg,
+                    global_l,
+                    LoraTarget::GateProj,
+                    norm_buf,
+                    &mut gate_tmp,
+                    false,
+                )?;
+                apply_lora_sgmv(
+                    b,
+                    tp_comm,
+                    lora_ids,
+                    lora_reg,
+                    global_l,
+                    LoraTarget::UpProj,
+                    norm_buf,
+                    &mut up_tmp,
+                    false,
+                )?;
+            }
             b.concat_last_dim(&gate_tmp, &up_tmp, &mut gate_up_buf)?;
         }
     }
@@ -1336,7 +1454,21 @@ fn run_dense_mlp(
         HiddenAct::Silu => b.silu_mul(&gate_up_buf, &mut mlp_act)?,
         HiddenAct::GeluTanh => b.gelu_mul(&gate_up_buf, &mut mlp_act)?,
     }
-    mlp.down_proj.forward(b, tp_comm, &mlp_act, proj_out)
+    mlp.down_proj.forward(b, tp_comm, &mlp_act, proj_out)?;
+    if has_lora {
+        apply_lora_sgmv(
+            b,
+            tp_comm,
+            lora_ids,
+            lora_reg,
+            global_l,
+            LoraTarget::DownProj,
+            &mlp_act,
+            proj_out,
+            true,
+        )?;
+    }
+    Ok(())
 }
 
 impl DecoderTransformer {
@@ -1348,6 +1480,7 @@ impl DecoderTransformer {
             && batch.cow_copies.is_empty()
             && batch.positions_3d.is_none()
             && batch.input_embeds_f32.is_none()
+            && batch.lora_ids.is_none()
             && batch.last_token_indices.len() == batch.total_tokens
             && batch.last_token_indices.iter().enumerate().all(|(i, &x)| i == x)
             && self.config.logit_softcap.is_none_or(|c| c <= 0.0)
@@ -1518,6 +1651,10 @@ impl DecoderTransformer {
             self.pp_comm.recv(b, &mut hidden, self.pp_comm.rank() - 1)?;
         }
 
+        let lora_reg = self
+            .lora_registry
+            .read()
+            .map_err(|_| RinferError::BackendError("lora registry poisoned".into()))?;
         let mut norm_buf = sp.norm_buf.slice_outer(0, t)?;
         let mut qkv_buf = sp.qkv_buf.slice_outer(0, t)?;
         let mut q_buf = sp.q_buf.slice_outer(0, t)?;
@@ -1531,6 +1668,7 @@ impl DecoderTransformer {
         let mut mlp_act = sp.mlp_act.slice_outer(0, t)?;
 
         for (local_l, layer) in self.layers.iter().enumerate() {
+            let global_l = self.start_layer + local_l;
             b.rmsnorm(
                 &hidden,
                 &layer.input_layernorm,
@@ -1547,6 +1685,7 @@ impl DecoderTransformer {
                     &pos_t,
                     &slot_t,
                     batch,
+                    global_l,
                     local_l,
                     self.config.rms_norm_eps,
                     prefill_meta.as_ref(),
@@ -1558,6 +1697,7 @@ impl DecoderTransformer {
                     &mut v_buf,
                     &mut attn_out,
                     &mut proj_out,
+                    &lora_reg,
                 )?,
                 TokenMixer::Mla(mla) => mla.forward(
                     b,
@@ -1634,6 +1774,9 @@ impl DecoderTransformer {
                         &mut up_tmp,
                         &mut mlp_act,
                         &mut proj_out,
+                        batch.lora_ids.as_deref(),
+                        &lora_reg,
+                        global_l,
                     )?;
                 }
                 ChannelMixer::SparseMoE(moe) => {
@@ -1659,6 +1802,9 @@ impl DecoderTransformer {
                         &mut up_tmp,
                         &mut mlp_act,
                         &mut dense_out,
+                        batch.lora_ids.as_deref(),
+                        &lora_reg,
+                        global_l,
                     )?;
                     if let Some(pn) = post_ffn_norm_1 {
                         let tmp = dense_out.clone();
@@ -1841,5 +1987,44 @@ impl TextModel for DecoderTransformer {
 
     fn release_scratchpad(&self) {
         self.release_scratchpad_buffers();
+    }
+
+    fn load_lora_adapter(&self, name: String, path: &std::path::Path) -> Result<u32> {
+        let mut reg = self
+            .lora_registry
+            .write()
+            .map_err(|_| RinferError::BackendError("lora registry poisoned".into()))?;
+        reg.load_from_dir(
+            name,
+            path,
+            self.backend.as_ref(),
+            self.config.compute_dtype,
+            self.start_layer,
+            self.end_layer,
+            self.tp_comm.rank(),
+            self.tp_comm.world_size(),
+        )
+    }
+
+    fn unload_lora_adapter(&self, name: &str) -> Result<bool> {
+        let mut reg = self
+            .lora_registry
+            .write()
+            .map_err(|_| RinferError::BackendError("lora registry poisoned".into()))?;
+        Ok(reg.unload(name))
+    }
+
+    fn list_lora_adapters(&self) -> Vec<String> {
+        self.lora_registry
+            .read()
+            .map(|r| r.list())
+            .unwrap_or_default()
+    }
+
+    fn resolve_lora_id(&self, name: &str) -> Option<u32> {
+        self.lora_registry
+            .read()
+            .ok()
+            .and_then(|r| r.resolve_id(name))
     }
 }

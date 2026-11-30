@@ -33,6 +33,8 @@ pub struct ForwardBatch {
     pub last_token_indices: Vec<usize>,
     /// Copy-on-Write block copies `(src_blk, dst_blk)` to run before attention.
     pub cow_copies: Vec<(u32, u32)>,
+    /// Optional per-token LoRA adapter ID (`None` = base model). Length = `total_tokens`.
+    pub lora_ids: Option<Vec<Option<u32>>>,
 }
 
 /// Core text LLM interface.
@@ -54,6 +56,24 @@ pub trait TextModel: Send + Sync {
 
     /// Releases transient step scratchpad buffers (used during engine sleep level 2).
     fn release_scratchpad(&self) {}
+
+    fn load_lora_adapter(&self, _name: String, _path: &std::path::Path) -> Result<u32> {
+        Err(rinfer_core::RinferError::Unsupported(
+            "load_lora_adapter not implemented".into(),
+        ))
+    }
+
+    fn unload_lora_adapter(&self, _name: &str) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn list_lora_adapters(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn resolve_lora_id(&self, _name: &str) -> Option<u32> {
+        None
+    }
 }
 
 /// Output of encoding images for a Vision-Language Model.

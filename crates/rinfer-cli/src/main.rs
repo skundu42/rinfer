@@ -72,6 +72,8 @@ enum Command {
         num_speculative_tokens: usize,
         #[arg(long, default_value_t = false)]
         download: bool,
+        #[arg(long = "lora", value_name = "NAME=PATH")]
+        lora: Vec<String>,
     },
     /// Start an OpenAI-compatible HTTP / SSE server
     Serve {
@@ -113,6 +115,8 @@ enum Command {
         num_speculative_tokens: usize,
         #[arg(long, default_value_t = false)]
         download: bool,
+        #[arg(long = "lora", value_name = "NAME=PATH")]
+        lora: Vec<String>,
     },
     /// Benchmark TTFT, prefill/decode tok/s, and concurrency scaling
     Bench {
@@ -316,6 +320,7 @@ async fn real_main() -> Result<()> {
             speculative_model,
             num_speculative_tokens,
             download,
+            lora,
         } => {
             let dev = parse_device(&device)?;
             let kv_dt = parse_kv_dtype(&kv_dtype)?;
@@ -336,6 +341,20 @@ async fn real_main() -> Result<()> {
             };
             let t0 = Instant::now();
             let engine = InferenceEngine::load(eng_cfg)?;
+            let mut active_lora_name = None;
+            for spec_str in &lora {
+                let (name, path) = spec_str.split_once('=').ok_or_else(|| {
+                    RinferError::InvalidArgument(format!(
+                        "invalid --lora '{spec_str}', expected NAME=PATH"
+                    ))
+                })?;
+                engine
+                    .handle
+                    .load_lora_adapter(name.to_string(), std::path::Path::new(path))?;
+                if active_lora_name.is_none() {
+                    active_lora_name = Some(name.to_string());
+                }
+            }
             eprintln!(
                 "Loaded '{}' on {} (tp={}, pp={}, kv={}) in {:.2}s",
                 model,
@@ -358,6 +377,7 @@ async fn real_main() -> Result<()> {
                 top_k: top_k.unwrap_or(mcfg.default_top_k),
                 max_tokens,
                 seed,
+                lora_name: active_lora_name,
                 ..Default::default()
             };
 
@@ -487,6 +507,7 @@ async fn real_main() -> Result<()> {
             speculative_model,
             num_speculative_tokens,
             download,
+            lora,
         } => {
             let dev = parse_device(&device)?;
             let kv_dt = parse_kv_dtype(&kv_dtype)?;
@@ -495,7 +516,7 @@ async fn real_main() -> Result<()> {
                 speculative_model,
                 num_speculative_tokens,
             )?;
-            let mut engine = if let Some(m) = model {
+            let engine = if let Some(m) = model {
                 let eng_cfg = EngineConfig {
                     model: m,
                     device: dev,
@@ -537,7 +558,16 @@ async fn real_main() -> Result<()> {
                 )?);
                 InferenceEngine::diffusion_only(d_spec, diff)
             };
-            let _ = &mut engine;
+            for spec_str in &lora {
+                let (name, path) = spec_str.split_once('=').ok_or_else(|| {
+                    RinferError::InvalidArgument(format!(
+                        "invalid --lora '{spec_str}', expected NAME=PATH"
+                    ))
+                })?;
+                engine
+                    .handle
+                    .load_lora_adapter(name.to_string(), std::path::Path::new(path))?;
+            }
             let addr: SocketAddr = format!("{host}:{port}")
                 .parse()
                 .map_err(|e| RinferError::InvalidArgument(format!("bad addr: {e}")))?;
