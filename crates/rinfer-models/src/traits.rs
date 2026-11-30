@@ -74,6 +74,18 @@ pub trait TextModel: Send + Sync {
     fn resolve_lora_id(&self, _name: &str) -> Option<u32> {
         None
     }
+
+    /// Executes layers + final norm over `batch` and returns `[total_tokens * hidden_size]` as F32.
+    fn forward_hidden_states(&self, _batch: &ForwardBatch, _kv_pool: &mut KvBlockPool) -> Result<Vec<f32>> {
+        Err(rinfer_core::RinferError::Unsupported(
+            "forward_hidden_states not implemented".into(),
+        ))
+    }
+
+    /// Optional sequence-classification / reward score head logits over the final token.
+    fn forward_score(&self, _batch: &ForwardBatch, _kv_pool: &mut KvBlockPool) -> Result<Option<Vec<f32>>> {
+        Ok(None)
+    }
 }
 
 /// Output of encoding images for a Vision-Language Model.

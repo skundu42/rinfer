@@ -25,6 +25,12 @@ pub enum ArchitectureFamily {
     Cohere2,
     Jamba,
     Phi4,
+    Bert,
+    Roberta,
+    ModernBert,
+    XlmRoberta,
+    Qwen3Embedding,
+    BgeReranker,
 }
 
 impl ArchitectureFamily {
@@ -51,6 +57,12 @@ impl ArchitectureFamily {
             ArchitectureFamily::Cohere2 => "Cohere Command-A / 2",
             ArchitectureFamily::Jamba => "AI21 Jamba",
             ArchitectureFamily::Phi4 => "Phi-3 / Phi-4",
+            ArchitectureFamily::Bert => "BERT / BGE Embedding",
+            ArchitectureFamily::Roberta => "RoBERTa",
+            ArchitectureFamily::ModernBert => "ModernBERT",
+            ArchitectureFamily::XlmRoberta => "XLM-RoBERTa / BGE-M3",
+            ArchitectureFamily::Qwen3Embedding => "Qwen3-Embedding",
+            ArchitectureFamily::BgeReranker => "BGE-Reranker",
         }
     }
 }
@@ -228,6 +240,48 @@ pub const SUPPORTED_FAMILIES: &[ModelFamilyInfo] = &[
         channel_mixers: "Fused SwiGLU Dense",
         key_features: "Phi-4 reasoning & multimodal",
     },
+    ModelFamilyInfo {
+        family: ArchitectureFamily::Bert,
+        model_types: &["bert", "nomic_bert", "mpnet"],
+        token_mixers: "Bidirectional MHA",
+        channel_mixers: "GELU Dense MLP",
+        key_features: "CLS/Mean pooling, Matryoshka embeddings, sequence classification",
+    },
+    ModelFamilyInfo {
+        family: ArchitectureFamily::Roberta,
+        model_types: &["roberta", "camembert"],
+        token_mixers: "Bidirectional MHA",
+        channel_mixers: "GELU Dense MLP",
+        key_features: "Dynamic byte-level BPE encoder, embeddings & classification",
+    },
+    ModelFamilyInfo {
+        family: ArchitectureFamily::ModernBert,
+        model_types: &["modernbert"],
+        token_mixers: "Alternating Global + SWA RoPE MHA",
+        channel_mixers: "GeGLU / GELU Dense",
+        key_features: "8k context encoder, RoPE, Mean/CLS pooling",
+    },
+    ModelFamilyInfo {
+        family: ArchitectureFamily::XlmRoberta,
+        model_types: &["xlm-roberta", "xlm_roberta"],
+        token_mixers: "Bidirectional MHA",
+        channel_mixers: "GELU Dense MLP",
+        key_features: "Multilingual embeddings & BGE-M3 dense/reranking",
+    },
+    ModelFamilyInfo {
+        family: ArchitectureFamily::Qwen3Embedding,
+        model_types: &["qwen3_embedding"],
+        token_mixers: "GQA (QK-RMSNorm)",
+        channel_mixers: "SwiGLU Dense",
+        key_features: "Decoder Last-Token Pooling + Matryoshka + L2 norm",
+    },
+    ModelFamilyInfo {
+        family: ArchitectureFamily::BgeReranker,
+        model_types: &["bge_reranker", "bge-reranker"],
+        token_mixers: "Bidirectional Cross-Encoder MHA",
+        channel_mixers: "GELU Dense + Score Head",
+        key_features: "Pairwise relevance scoring & document reranking",
+    },
 ];
 
 pub fn supported_families() -> &'static [ModelFamilyInfo] {
@@ -242,7 +296,22 @@ pub fn classify_model(model_type: &str, architectures: &[String]) -> Architectur
         }
     }
     let arch_joined = architectures.join(" ").to_ascii_lowercase();
-    if mt.contains("gemma4") || arch_joined.contains("gemma4") {
+    if mt.contains("modernbert") || arch_joined.contains("modernbert") {
+        ArchitectureFamily::ModernBert
+    } else if mt.contains("xlm-roberta")
+        || mt.contains("xlm_roberta")
+        || arch_joined.contains("xlmroberta")
+    {
+        if arch_joined.contains("forsequenceclassification") && mt.contains("bge") {
+            ArchitectureFamily::BgeReranker
+        } else {
+            ArchitectureFamily::XlmRoberta
+        }
+    } else if mt.contains("roberta") || arch_joined.contains("roberta") {
+        ArchitectureFamily::Roberta
+    } else if mt.contains("bert") || arch_joined.contains("bert") {
+        ArchitectureFamily::Bert
+    } else if mt.contains("gemma4") || arch_joined.contains("gemma4") {
         ArchitectureFamily::Gemma4
     } else if mt.contains("gemma3") || arch_joined.contains("gemma3") {
         ArchitectureFamily::Gemma3
@@ -257,6 +326,8 @@ pub fn classify_model(model_type: &str, architectures: &[String]) -> Architectur
         || arch_joined.contains("qwen4")
     {
         ArchitectureFamily::Qwen3Next
+    } else if mt.contains("qwen3") && arch_joined.contains("embedding") {
+        ArchitectureFamily::Qwen3Embedding
     } else if mt.contains("qwen3") || arch_joined.contains("qwen3") {
         ArchitectureFamily::Qwen3
     } else if mt.contains("qwen2") || arch_joined.contains("qwen2") {

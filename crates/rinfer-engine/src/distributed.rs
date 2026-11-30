@@ -8,7 +8,9 @@ use rinfer_formats::WeightSource;
 use rinfer_kv::{KvBlockPool, DEFAULT_BLOCK_SIZE};
 #[cfg(target_os = "macos")]
 use rinfer_metal::MetalBackend;
-use rinfer_models::{DecoderTransformer, ForwardBatch, ModelConfig, TextModel};
+use rinfer_models::{
+    BertEncoderModel, DecoderTransformer, ForwardBatch, ModelConfig, PoolingType, TextModel,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -109,6 +111,129 @@ pub trait ModelExecutor: Send {
     }
     fn resolve_lora_id(&self, _name: &str) -> Option<u32> {
         None
+    }
+    fn forward_hidden_states(&mut self, _token_ids: &[u32]) -> Result<Vec<f32>> {
+        Err(RinferError::Unsupported(
+            "forward_hidden_states not supported by this executor".into(),
+        ))
+    }
+    fn forward_classify(&mut self, _token_ids: &[u32], _token_type_ids: Option<&[u32]>) -> Result<Vec<f32>> {
+        Err(RinferError::Unsupported(
+            "forward_classify not supported by this executor".into(),
+        ))
+    }
+    fn has_classifier(&self) -> bool {
+        false
+    }
+    fn default_pooling(&self) -> PoolingType {
+        PoolingType::Last
+    }
+    fn is_encoder_only(&self) -> bool {
+        false
+    }
+}
+
+pub fn build_prefill_eval_batch(token_ids: &[u32], block_size: usize) -> ForwardBatch {
+    let n = token_ids.len();
+    let bs = block_size.max(1);
+    let num_blocks = n.div_ceil(bs).max(1);
+    ForwardBatch {
+        total_tokens: n,
+        input_ids: token_ids.to_vec(),
+        input_embeds_f32: None,
+        positions: (0..n as i32).collect(),
+        positions_3d: None,
+        slot_mapping: (0..n as i32).collect(),
+        num_prefill_tokens: n,
+        prefill_seq_ids: vec![0xFFFF_FFFF_FFFF_0001u64],
+        prefill_query_start_loc: vec![0, n as i32],
+        prefill_seq_lens: vec![n as i32],
+        prefill_block_tables: (0..num_blocks as i32).collect(),
+        prefill_max_blocks: num_blocks,
+        num_decode_seqs: 0,
+        decode_seq_ids: Vec::new(),
+        decode_context_lens: Vec::new(),
+        decode_block_tables: Vec::new(),
+        decode_max_blocks: 0,
+        last_token_indices: if n == 0 { vec![] } else { vec![n - 1] },
+        cow_copies: Vec::new(),
+        lora_ids: None,
+    }
+}
+
+pub struct EncoderExecutor {
+    pub encoder: BertEncoderModel,
+    pub backend: Arc<dyn ComputeBackend>,
+    empty_kv: KvBlockPool,
+}
+
+impl EncoderExecutor {
+    pub fn from_model(encoder: BertEncoderModel) -> Self {
+        let backend = Arc::clone(&encoder.backend);
+        let empty_kv = KvBlockPool::empty(DEFAULT_BLOCK_SIZE, encoder.config.compute_dtype);
+        Self {
+            encoder,
+            backend,
+            empty_kv,
+        }
+    }
+
+    pub fn load(
+        dir: &std::path::Path,
+        source: &WeightSource,
+        device: DeviceId,
+        dtype: DType,
+    ) -> Result<Self> {
+        let backend = make_backend(device)?;
+        let encoder = BertEncoderModel::load(dir, source, Arc::clone(&backend), dtype)?;
+        Ok(Self::from_model(encoder))
+    }
+}
+
+impl ModelExecutor for EncoderExecutor {
+    fn config(&self) -> &ModelConfig {
+        &self.encoder.model_config
+    }
+    fn primary_backend(&self) -> &Arc<dyn ComputeBackend> {
+        &self.backend
+    }
+    fn kv_pool(&self) -> &KvBlockPool {
+        &self.empty_kv
+    }
+    fn kv_pool_mut(&mut self) -> &mut KvBlockPool {
+        &mut self.empty_kv
+    }
+    fn forward_batch(&mut self, _batch: &ForwardBatch) -> Result<Vec<f32>> {
+        Err(RinferError::Unsupported(
+            "encoder-only model does not support autoregressive generation".into(),
+        ))
+    }
+    fn embed_tokens_f32(&self, _token_ids: &[u32]) -> Result<Vec<f32>> {
+        Err(RinferError::Unsupported(
+            "embed_tokens_f32 not used for encoder-only model".into(),
+        ))
+    }
+    fn swap_out_seq(&mut self, _seq_id: u64, _blocks: &[u32]) -> Result<()> {
+        Ok(())
+    }
+    fn swap_in_seq(&mut self, _seq_id: u64, _blocks: &[u32]) -> Result<()> {
+        Ok(())
+    }
+    fn free_seq_state(&mut self, _seq_id: u64) {}
+    fn forward_hidden_states(&mut self, token_ids: &[u32]) -> Result<Vec<f32>> {
+        self.encoder.forward_hidden_states(token_ids, None)
+    }
+    fn forward_classify(&mut self, token_ids: &[u32], token_type_ids: Option<&[u32]>) -> Result<Vec<f32>> {
+        self.encoder.forward_classify(token_ids, token_type_ids)
+    }
+    fn has_classifier(&self) -> bool {
+        self.encoder.has_classifier()
+    }
+    fn default_pooling(&self) -> PoolingType {
+        self.encoder.config.default_pooling
+    }
+    fn is_encoder_only(&self) -> bool {
+        true
     }
 }
 
@@ -225,10 +350,54 @@ impl ModelExecutor for SingleDeviceExecutor {
     fn resolve_lora_id(&self, name: &str) -> Option<u32> {
         self.model.resolve_lora_id(name)
     }
+    fn forward_hidden_states(&mut self, token_ids: &[u32]) -> Result<Vec<f32>> {
+        if token_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let specs = self.model.kv_layer_specs();
+        let need_blocks = token_ids.len().div_ceil(DEFAULT_BLOCK_SIZE).max(1);
+        let mut tmp_kv = KvBlockPool::allocate_per_layer(
+            self.backend.as_ref(),
+            &specs,
+            need_blocks,
+            DEFAULT_BLOCK_SIZE,
+            self.kv_pool.dtype,
+        )?;
+        let batch = build_prefill_eval_batch(token_ids, DEFAULT_BLOCK_SIZE);
+        self.model.forward_hidden_states(&batch, &mut tmp_kv)
+    }
+    fn forward_classify(&mut self, token_ids: &[u32], _token_type_ids: Option<&[u32]>) -> Result<Vec<f32>> {
+        if !self.model.has_score_head() {
+            return Err(RinferError::Unsupported(
+                "decoder model has no score/classifier head".into(),
+            ));
+        }
+        if token_ids.is_empty() {
+            return Err(RinferError::InvalidArgument("empty token_ids for score".into()));
+        }
+        let specs = self.model.kv_layer_specs();
+        let need_blocks = token_ids.len().div_ceil(DEFAULT_BLOCK_SIZE).max(1);
+        let mut tmp_kv = KvBlockPool::allocate_per_layer(
+            self.backend.as_ref(),
+            &specs,
+            need_blocks,
+            DEFAULT_BLOCK_SIZE,
+            self.kv_pool.dtype,
+        )?;
+        let batch = build_prefill_eval_batch(token_ids, DEFAULT_BLOCK_SIZE);
+        self.model
+            .forward_score(&batch, &mut tmp_kv)?
+            .ok_or_else(|| RinferError::Unsupported("decoder model returned no score logits".into()))
+    }
+    fn has_classifier(&self) -> bool {
+        self.model.has_score_head()
+    }
 }
 
 enum WorkerResp {
     Logits(Option<Vec<f32>>),
+    HiddenStates(Option<Vec<f32>>),
+    Score(Option<Vec<f32>>),
     Greedy(Option<Vec<u32>>),
     LoraId(u32),
     Ack,
@@ -236,6 +405,8 @@ enum WorkerResp {
 
 enum WorkerCmd {
     Forward(ForwardBatch),
+    ForwardHiddenStates(Vec<u32>),
+    ForwardScore(Vec<u32>),
     ForwardGreedy(ForwardBatch),
     EmbedTokens(Vec<u32>, Sender<Result<Vec<f32>>>),
     SwapOut { seq_id: u64, blocks: Vec<u32> },
@@ -531,6 +702,48 @@ impl MultiDeviceExecutor {
                                         WorkerResp::Greedy(None)
                                     }
                                 });
+                                let _ = res_tx.send(res);
+                            }
+                            WorkerCmd::ForwardHiddenStates(token_ids) => {
+                                let res = (|| -> Result<WorkerResp> {
+                                    let specs = model.kv_layer_specs();
+                                    let need_blocks = token_ids.len().div_ceil(DEFAULT_BLOCK_SIZE).max(1);
+                                    let mut tmp_kv = KvBlockPool::allocate_per_layer(
+                                        backend.as_ref(),
+                                        &specs,
+                                        need_blocks,
+                                        DEFAULT_BLOCK_SIZE,
+                                        kv_pool.dtype,
+                                    )?;
+                                    let batch = build_prefill_eval_batch(&token_ids, DEFAULT_BLOCK_SIZE);
+                                    let hidden = model.forward_hidden_states(&batch, &mut tmp_kv)?;
+                                    if is_last_stage_tp0 {
+                                        Ok(WorkerResp::HiddenStates(Some(hidden)))
+                                    } else {
+                                        Ok(WorkerResp::HiddenStates(None))
+                                    }
+                                })();
+                                let _ = res_tx.send(res);
+                            }
+                            WorkerCmd::ForwardScore(token_ids) => {
+                                let res = (|| -> Result<WorkerResp> {
+                                    let specs = model.kv_layer_specs();
+                                    let need_blocks = token_ids.len().div_ceil(DEFAULT_BLOCK_SIZE).max(1);
+                                    let mut tmp_kv = KvBlockPool::allocate_per_layer(
+                                        backend.as_ref(),
+                                        &specs,
+                                        need_blocks,
+                                        DEFAULT_BLOCK_SIZE,
+                                        kv_pool.dtype,
+                                    )?;
+                                    let batch = build_prefill_eval_batch(&token_ids, DEFAULT_BLOCK_SIZE);
+                                    let sc = model.forward_score(&batch, &mut tmp_kv)?;
+                                    if is_last_stage_tp0 {
+                                        Ok(WorkerResp::Score(sc))
+                                    } else {
+                                        Ok(WorkerResp::Score(None))
+                                    }
+                                })();
                                 let _ = res_tx.send(res);
                             }
                             WorkerCmd::EmbedTokens(ids, reply) => {
@@ -849,6 +1062,36 @@ impl ModelExecutor for MultiDeviceExecutor {
 
     fn resolve_lora_id(&self, name: &str) -> Option<u32> {
         self.lora_map.get(name).copied()
+    }
+    fn forward_hidden_states(&mut self, token_ids: &[u32]) -> Result<Vec<f32>> {
+        for tx in &self.cmd_txs {
+            tx.send(WorkerCmd::ForwardHiddenStates(token_ids.to_vec()))
+                .map_err(|e| RinferError::CommError(e.to_string()))?;
+        }
+        let mut out = None;
+        for rx in &self.res_rxs {
+            if let WorkerResp::HiddenStates(Some(h)) =
+                rx.recv().map_err(|e| RinferError::CommError(e.to_string()))??
+            {
+                out = Some(h);
+            }
+        }
+        out.ok_or_else(|| RinferError::CommError("no rank returned hidden states".into()))
+    }
+    fn forward_classify(&mut self, token_ids: &[u32], _token_type_ids: Option<&[u32]>) -> Result<Vec<f32>> {
+        for tx in &self.cmd_txs {
+            tx.send(WorkerCmd::ForwardScore(token_ids.to_vec()))
+                .map_err(|e| RinferError::CommError(e.to_string()))?;
+        }
+        let mut out = None;
+        for rx in &self.res_rxs {
+            if let WorkerResp::Score(Some(s)) =
+                rx.recv().map_err(|e| RinferError::CommError(e.to_string()))??
+            {
+                out = Some(s);
+            }
+        }
+        out.ok_or_else(|| RinferError::Unsupported("decoder model has no score/classifier head".into()))
     }
 }
 

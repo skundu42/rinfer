@@ -14,7 +14,7 @@ use parking_lot::RwLock;
 use rinfer_engine::{
     ChatMessage, EngineHandle, GenerateRequest, PromptInput, SamplingParams, TokenLogprob,
 };
-use rinfer_models::{classify_model, ArchitectureFamily, ImageGenRequest, ModelConfig};
+use rinfer_models::{classify_model, ArchitectureFamily, ImageGenRequest, ModelConfig, PoolingType};
 use rinfer_vision::decode_image_source;
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -93,6 +93,13 @@ pub fn build_router_with_auth(engine: EngineHandle, api_key: Option<String>) -> 
         .route("/v1/weights/reload", post(reload_weights_endpoint))
         .route("/v1/load_lora_adapter", post(load_lora_endpoint))
         .route("/v1/unload_lora_adapter", post(unload_lora_endpoint))
+        .route("/v1/embeddings", post(embeddings_endpoint))
+        .route("/v1/rerank", post(rerank_endpoint))
+        .route("/rerank", post(rerank_endpoint))
+        .route("/v1/score", post(score_endpoint))
+        .route("/score", post(score_endpoint))
+        .route("/pooling", post(pooling_endpoint))
+        .route("/v1/pooling", post(pooling_endpoint))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
@@ -1209,4 +1216,224 @@ async fn unload_lora_endpoint(
         .into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
     }
+}
+
+fn encode_embedding_value(vec: Vec<f32>, encoding_format: Option<&str>) -> ResponseOrVal {
+    match encoding_format.unwrap_or("float").to_ascii_lowercase().as_str() {
+        "base64" => {
+            let bytes: Vec<u8> = vec.iter().flat_map(|f| f.to_le_bytes()).collect();
+            ResponseOrVal::Ok(EmbeddingVectorValue::Base64(BASE64.encode(bytes)))
+        }
+        "float" => ResponseOrVal::Ok(EmbeddingVectorValue::Float(vec)),
+        other => ResponseOrVal::Err(format!(
+            "unsupported encoding_format '{other}' (expected float|base64)"
+        )),
+    }
+}
+
+enum ResponseOrVal {
+    Ok(EmbeddingVectorValue),
+    Err(String),
+}
+
+fn run_embedding_inputs(
+    engine: &EngineHandle,
+    input: EmbeddingInput,
+    pooling_str: Option<&str>,
+    normalize: bool,
+    dimensions: Option<usize>,
+    encoding_format: Option<&str>,
+) -> Result<(Vec<EmbeddingData>, usize), (StatusCode, String)> {
+    let pooling = match pooling_str {
+        Some(s) => Some(PoolingType::parse(s).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?),
+        None => None,
+    };
+    let mut data = Vec::new();
+    let mut total_tokens = 0usize;
+
+    let mut push_vec = |idx: usize, vec: Vec<f32>, toks: usize| -> Result<(), (StatusCode, String)> {
+        total_tokens += toks;
+        match encode_embedding_value(vec, encoding_format) {
+            ResponseOrVal::Ok(val) => {
+                data.push(EmbeddingData {
+                    object: "embedding",
+                    embedding: val,
+                    index: idx,
+                });
+                Ok(())
+            }
+            ResponseOrVal::Err(m) => Err((StatusCode::BAD_REQUEST, m)),
+        }
+    };
+
+    match input {
+        EmbeddingInput::Single(s) => {
+            let (v, n) = engine
+                .embed_text(&s, pooling, normalize, dimensions)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            push_vec(0, v, n)?;
+        }
+        EmbeddingInput::Many(items) => {
+            for (i, s) in items.iter().enumerate() {
+                let (v, n) = engine
+                    .embed_text(s, pooling, normalize, dimensions)
+                    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+                push_vec(i, v, n)?;
+            }
+        }
+        EmbeddingInput::Tokens(ids) => {
+            let n = ids.len();
+            let v = engine
+                .embed_tokens_raw(&ids, pooling, normalize, dimensions)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            push_vec(0, v, n)?;
+        }
+        EmbeddingInput::TokenBatches(batches) => {
+            for (i, ids) in batches.iter().enumerate() {
+                let n = ids.len();
+                let v = engine
+                    .embed_tokens_raw(ids, pooling, normalize, dimensions)
+                    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+                push_vec(i, v, n)?;
+            }
+        }
+    }
+    Ok((data, total_tokens))
+}
+
+async fn embeddings_endpoint(
+    State(st): State<AppState>,
+    Json(req): Json<EmbeddingsRequest>,
+) -> Response {
+    let model = req.model.unwrap_or_else(|| st.engine.model_name.clone());
+    let normalize = req.normalize.unwrap_or(true);
+    match run_embedding_inputs(
+        &st.engine,
+        req.input,
+        req.pooling_type.as_deref(),
+        normalize,
+        req.dimensions,
+        req.encoding_format.as_deref(),
+    ) {
+        Ok((data, prompt_tokens)) => Json(EmbeddingsResponse {
+            object: "list",
+            data,
+            model,
+            usage: EmbeddingUsage {
+                prompt_tokens,
+                total_tokens: prompt_tokens,
+            },
+        })
+        .into_response(),
+        Err((code, msg)) => err_resp(code, msg),
+    }
+}
+
+async fn pooling_endpoint(State(st): State<AppState>, Json(req): Json<PoolingRequest>) -> Response {
+    let model = req.model.unwrap_or_else(|| st.engine.model_name.clone());
+    let normalize = req.normalize.unwrap_or(false);
+    match run_embedding_inputs(
+        &st.engine,
+        req.input,
+        req.pooling_type.as_deref(),
+        normalize,
+        req.dimensions,
+        req.encoding_format.as_deref(),
+    ) {
+        Ok((data, prompt_tokens)) => Json(EmbeddingsResponse {
+            object: "list",
+            data,
+            model,
+            usage: EmbeddingUsage {
+                prompt_tokens,
+                total_tokens: prompt_tokens,
+            },
+        })
+        .into_response(),
+        Err((code, msg)) => err_resp(code, msg),
+    }
+}
+
+async fn rerank_endpoint(State(st): State<AppState>, Json(req): Json<RerankRequest>) -> Response {
+    let model = req.model.unwrap_or_else(|| st.engine.model_name.clone());
+    let docs_text: Vec<String> = req.documents.iter().map(|d| d.as_text().to_string()).collect();
+    let return_docs = req.return_documents.unwrap_or(true);
+    match st.engine.rerank_documents(&req.query, &docs_text, req.top_n) {
+        Ok((ranked, total_toks)) => {
+            let results = ranked
+                .into_iter()
+                .map(|(index, relevance_score)| RerankResult {
+                    index,
+                    relevance_score,
+                    document: if return_docs {
+                        Some(RerankDocumentText {
+                            text: docs_text[index].clone(),
+                        })
+                    } else {
+                        None
+                    },
+                })
+                .collect();
+            Json(RerankResponse {
+                id: format!("rerank-{}", Uuid::new_v4().simple()),
+                model,
+                results,
+                usage: EmbeddingUsage {
+                    prompt_tokens: total_toks,
+                    total_tokens: total_toks,
+                },
+            })
+            .into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn score_endpoint(State(st): State<AppState>, Json(req): Json<ScoreRequest>) -> Response {
+    let model = req.model.unwrap_or_else(|| st.engine.model_name.clone());
+    let t1 = req.text_1.into_vec();
+    let t2 = req.text_2.into_vec();
+    if t1.is_empty() || t2.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "text_1 and text_2 must be non-empty");
+    }
+    let pairs: Vec<(&str, &str)> = if t1.len() == 1 && t2.len() >= 1 {
+        t2.iter().map(|b| (t1[0].as_str(), b.as_str())).collect()
+    } else if t2.len() == 1 && t1.len() >= 1 {
+        t1.iter().map(|a| (a.as_str(), t2[0].as_str())).collect()
+    } else if t1.len() == t2.len() {
+        t1.iter().zip(t2.iter()).map(|(a, b)| (a.as_str(), b.as_str())).collect()
+    } else {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "text_1 and text_2 lengths must match or one side must have length 1",
+        );
+    };
+
+    let mut data = Vec::with_capacity(pairs.len());
+    let mut total_toks = 0usize;
+    for (idx, (a, b)) in pairs.into_iter().enumerate() {
+        match st.engine.score_pair(a, b) {
+            Ok((score, toks)) => {
+                total_toks += toks;
+                data.push(ScoreItem {
+                    object: "score",
+                    index: idx,
+                    score,
+                });
+            }
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+        }
+    }
+
+    Json(ScoreResponse {
+        id: format!("score-{}", Uuid::new_v4().simple()),
+        object: "list",
+        model,
+        data,
+        usage: EmbeddingUsage {
+            prompt_tokens: total_toks,
+            total_tokens: total_toks,
+        },
+    })
+    .into_response()
 }

@@ -933,3 +933,193 @@ async fn test_m3_lora_http_load_infer_unload() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_m4_embeddings_rerank_score_pooling_endpoints() {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+    use rinfer_engine::EncoderExecutor;
+    use rinfer_models::{BertEncoderConfig, BertEncoderModel, PoolingType};
+
+    let tok_json = serde_json::json!({
+        "version": "1.0",
+        "model": {
+            "type": "WordLevel",
+            "vocab": {
+                "[UNK]": 0, "[CLS]": 1, "[SEP]": 2, "hello": 3, "world": 4, "rinfer": 5, "fast": 6
+            },
+            "unk_token": "[UNK]"
+        },
+        "pre_tokenizer": { "type": "Whitespace" }
+    });
+    let tok = Tokenizer::from_bytes(tok_json.to_string().as_bytes()).unwrap();
+    let rtok = Arc::new(RinferTokenizer::from_hf_tokenizer(tok, None));
+
+    let bcfg = BertEncoderConfig {
+        model_type: "bert".into(),
+        architectures: vec!["BertForSequenceClassification".into()],
+        vocab_size: 32,
+        hidden_size: 64,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        intermediate_size: 128,
+        max_position_embeddings: 64,
+        type_vocab_size: 2,
+        layer_norm_eps: 1e-12,
+        num_labels: 2,
+        pad_token_id: 0,
+        position_id_offset: 0,
+        default_pooling: PoolingType::Cls,
+        compute_dtype: DType::F32,
+    };
+    let backend: Arc<dyn ComputeBackend> = Arc::new(CpuBackend::new());
+    let bert = BertEncoderModel::from_synthetic(bcfg, backend).unwrap();
+    let exec = Box::new(EncoderExecutor::from_model(bert));
+    let eng = InferenceEngine::start_with_executor(
+        "tiny-bge-reranker".into(),
+        exec,
+        rtok,
+        EngineConfig::default(),
+        None,
+        None,
+    )
+    .unwrap();
+    let app = build_router(eng.handle.clone());
+
+    // 1. /v1/embeddings (batch + Matryoshka dimensions=32 + float)
+    let r_emb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/embeddings")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"input":["hello world","rinfer fast"],"dimensions":32}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_emb.status(), StatusCode::OK);
+    let eb: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(r_emb.into_body(), 1 << 20).await.unwrap(),
+    )
+    .unwrap();
+    let vec0 = eb["data"][0]["embedding"].as_array().unwrap();
+    assert_eq!(vec0.len(), 32);
+    let l2: f32 = vec0
+        .iter()
+        .map(|v| {
+            let x = v.as_f64().unwrap() as f32;
+            x * x
+        })
+        .sum::<f32>()
+        .sqrt();
+    assert!((l2 - 1.0).abs() < 1e-4);
+
+    // 2. /v1/embeddings base64
+    let r_b64 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/embeddings")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"input":"hello","encoding_format":"base64"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_b64.status(), StatusCode::OK);
+    let b64v: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(r_b64.into_body(), 1 << 20).await.unwrap(),
+    )
+    .unwrap();
+    let decoded = BASE64.decode(b64v["data"][0]["embedding"].as_str().unwrap()).unwrap();
+    assert_eq!(decoded.len(), 64 * 4);
+
+    // 3. /v1/rerank
+    let r_rerank = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/rerank")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"query":"rinfer","documents":["hello world","rinfer fast","fast world"],"top_n":2}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_rerank.status(), StatusCode::OK);
+    let rrv: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(r_rerank.into_body(), 1 << 20).await.unwrap(),
+    )
+    .unwrap();
+    let results = rrv["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert!(
+        results[0]["relevance_score"].as_f64().unwrap()
+            >= results[1]["relevance_score"].as_f64().unwrap()
+    );
+
+    // 4. /v1/score
+    let r_score = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/score")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"text_1":"rinfer","text_2":["hello world","rinfer fast"]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_score.status(), StatusCode::OK);
+    let scv: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(r_score.into_body(), 1 << 20).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(scv["data"].as_array().unwrap().len(), 2);
+
+    // 5. /pooling with pooling_type=none
+    let r_pool = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/pooling")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"input":[1,3,4],"pooling_type":"none"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_pool.status(), StatusCode::OK);
+    let pv: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(r_pool.into_body(), 1 << 20).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pv["data"][0]["embedding"].as_array().unwrap().len(), 3 * 64);
+
+    // 6. Decoder-only model /v1/embeddings & bi-encoder /v1/rerank
+    let dec_eng = build_test_engine();
+    let dec_app = build_router(dec_eng.handle.clone());
+    let r_dec = dec_app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/rerank")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"query":"rinfer fast","documents":["hello","rinfer fast"]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_dec.status(), StatusCode::OK);
+}

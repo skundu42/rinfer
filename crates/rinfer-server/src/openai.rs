@@ -686,3 +686,145 @@ pub fn apply_tool_choice(
     }
     tools
 }
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum EmbeddingInput {
+    Single(String),
+    Many(Vec<String>),
+    Tokens(Vec<u32>),
+    TokenBatches(Vec<Vec<u32>>),
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EmbeddingsRequest {
+    pub model: Option<String>,
+    pub input: EmbeddingInput,
+    pub encoding_format: Option<String>,
+    pub dimensions: Option<usize>,
+    pub pooling_type: Option<String>,
+    pub normalize: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum EmbeddingVectorValue {
+    Float(Vec<f32>),
+    Base64(String),
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EmbeddingData {
+    pub object: &'static str,
+    pub embedding: EmbeddingVectorValue,
+    pub index: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EmbeddingUsage {
+    pub prompt_tokens: usize,
+    pub total_tokens: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EmbeddingsResponse {
+    pub object: &'static str,
+    pub data: Vec<EmbeddingData>,
+    pub model: String,
+    pub usage: EmbeddingUsage,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum RerankDocumentInput {
+    Text(String),
+    Object { text: String },
+}
+
+impl RerankDocumentInput {
+    pub fn as_text(&self) -> &str {
+        match self {
+            Self::Text(s) => s.as_str(),
+            Self::Object { text } => text.as_str(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RerankRequest {
+    pub model: Option<String>,
+    pub query: String,
+    pub documents: Vec<RerankDocumentInput>,
+    pub top_n: Option<usize>,
+    pub return_documents: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RerankDocumentText {
+    pub text: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RerankResult {
+    pub index: usize,
+    pub relevance_score: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document: Option<RerankDocumentText>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RerankResponse {
+    pub id: String,
+    pub model: String,
+    pub results: Vec<RerankResult>,
+    pub usage: EmbeddingUsage,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum ScoreInput {
+    Single(String),
+    Many(Vec<String>),
+}
+
+impl ScoreInput {
+    pub fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::Single(s) => vec![s],
+            Self::Many(v) => v,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ScoreRequest {
+    pub model: Option<String>,
+    pub text_1: ScoreInput,
+    pub text_2: ScoreInput,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ScoreItem {
+    pub object: &'static str,
+    pub index: usize,
+    pub score: f32,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ScoreResponse {
+    pub id: String,
+    pub object: &'static str,
+    pub model: String,
+    pub data: Vec<ScoreItem>,
+    pub usage: EmbeddingUsage,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PoolingRequest {
+    pub model: Option<String>,
+    pub input: EmbeddingInput,
+    pub pooling_type: Option<String>,
+    pub normalize: Option<bool>,
+    pub dimensions: Option<usize>,
+    pub encoding_format: Option<String>,
+}

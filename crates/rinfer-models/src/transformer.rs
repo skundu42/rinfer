@@ -200,6 +200,7 @@ pub struct DecoderTransformer {
     layers: Vec<TransformerLayer>,
     final_norm: Option<Tensor>,
     lm_head: Option<Linear>,
+    score_head: Option<Linear>,
     scratch: Mutex<Option<StepScratchpad>>,
     pub lora_registry: RwLock<LoraRegistry>,
 }
@@ -640,15 +641,38 @@ impl DecoderTransformer {
             });
         }
 
-        let (final_norm, lm_head) = if pp_rank == pp_size - 1 {
+        let (final_norm, lm_head, score_head) = if pp_rank == pp_size - 1 {
             let norm_key = if source.contains(&format!("{prefix_root}.norm.weight")) {
                 format!("{prefix_root}.norm.weight")
             } else {
                 "model.norm.weight".into()
             };
             let norm = source.load_tensor(&norm_key, backend.as_ref())?;
+            let score = if source.contains("score.weight") {
+                Some(load_linear(
+                    source,
+                    "score",
+                    false,
+                    ParallelMode::Replicated,
+                    tp_rank,
+                    tp_size,
+                    backend.as_ref(),
+                )?)
+            } else if source.contains("classifier.weight") {
+                Some(load_linear(
+                    source,
+                    "classifier",
+                    false,
+                    ParallelMode::Replicated,
+                    tp_rank,
+                    tp_size,
+                    backend.as_ref(),
+                )?)
+            } else {
+                None
+            };
             let head = if source.contains("lm_head.weight") {
-                load_linear(
+                Some(load_linear(
                     source,
                     "lm_head",
                     false,
@@ -656,21 +680,23 @@ impl DecoderTransformer {
                     tp_rank,
                     tp_size,
                     backend.as_ref(),
-                )?
+                )?)
             } else if config.tie_word_embeddings {
                 let emb = match &embed_tokens {
                     Some(t) => t.clone(),
                     None => source.load_tensor(&format!("{prefix_root}.embed_tokens.weight"), backend.as_ref())?,
                 };
-                Linear::from_dense(emb, None, ParallelMode::Replicated)?
+                Some(Linear::from_dense(emb, None, ParallelMode::Replicated)?)
+            } else if score.is_some() {
+                None
             } else {
                 return Err(RinferError::FormatError(
                     "missing lm_head.weight and tie_word_embeddings is false".into(),
                 ));
             };
-            (Some(norm), Some(head))
+            (Some(norm), head, score)
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         Ok(Self {
@@ -688,6 +714,7 @@ impl DecoderTransformer {
             layers,
             final_norm,
             lm_head,
+            score_head,
             scratch: Mutex::new(None),
             lora_registry: RwLock::new(LoraRegistry::new()),
         })
@@ -1015,9 +1042,26 @@ impl DecoderTransformer {
             layers,
             final_norm,
             lm_head,
+            score_head: None,
             scratch: Mutex::new(None),
             lora_registry: RwLock::new(LoraRegistry::new()),
         })
+    }
+
+    pub fn with_synthetic_score_head(mut self, num_labels: usize) -> Result<Self> {
+        let w = make_synth_tensor(
+            self.backend.as_ref(),
+            num_labels.max(1),
+            self.config.hidden_size,
+            9991,
+            self.config.compute_dtype,
+        )?;
+        self.score_head = Some(Linear::from_dense(w, None, ParallelMode::Replicated)?);
+        Ok(self)
+    }
+
+    pub fn has_score_head(&self) -> bool {
+        self.score_head.is_some()
     }
 }
 
@@ -1471,10 +1515,18 @@ fn run_dense_mlp(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForwardOutMode {
+    Logits,
+    AllHiddenF32,
+    ScoreF32,
+}
+
 impl DecoderTransformer {
     fn is_cuda_graph_eligible(&self, batch: &ForwardBatch) -> bool {
         self.backend.supports_cuda_graphs()
             && self.pp_comm.world_size() == 1
+            && self.lm_head.is_some()
             && batch.num_prefill_tokens == 0
             && batch.num_decode_seqs > 0
             && batch.cow_copies.is_empty()
@@ -1500,13 +1552,23 @@ impl DecoderTransformer {
         batch: &ForwardBatch,
         kv_pool: &mut KvBlockPool,
     ) -> Result<Option<Tensor>> {
+        let (logits_opt, _) = self.forward_core_dt(batch, kv_pool, ForwardOutMode::Logits)?;
+        Ok(logits_opt)
+    }
+
+    fn forward_core_dt(
+        &self,
+        batch: &ForwardBatch,
+        kv_pool: &mut KvBlockPool,
+        mode: ForwardOutMode,
+    ) -> Result<(Option<Tensor>, Option<Vec<f32>>)> {
         let t = batch.total_tokens;
         let h = self.config.hidden_size;
         let dt = self.config.compute_dtype;
         let b = self.backend.as_ref();
 
         if t == 0 {
-            return Ok(None);
+            return Ok((None, None));
         }
 
         let p_toks = batch.num_prefill_tokens;
@@ -1608,7 +1670,7 @@ impl DecoderTransformer {
             None
         };
 
-        let use_graph = self.is_cuda_graph_eligible(batch);
+        let use_graph = mode == ForwardOutMode::Logits && self.is_cuda_graph_eligible(batch);
         let graph_key = if use_graph {
             let mut k = (d_seqs as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
             k ^= (d_max_blocks as u64).wrapping_shl(16);
@@ -1623,7 +1685,7 @@ impl DecoderTransformer {
             if b.has_captured_graph(gk) {
                 b.replay_graph(gk)?;
                 let logits_out = sp.logits_buf.slice_outer(0, d_seqs)?;
-                return Ok(Some(logits_out));
+                return Ok((Some(logits_out), None));
             }
             b.begin_graph_capture()?;
         }
@@ -1845,15 +1907,35 @@ impl DecoderTransformer {
         if self.pp_comm.rank() + 1 < self.pp_comm.world_size() {
             self.pp_comm.send(b, &hidden, self.pp_comm.rank() + 1)?;
             b.end_step_and_sync()?;
-            return Ok(None);
+            return Ok((None, None));
         }
 
         let norm = self.final_norm.as_ref().unwrap();
-        let lm_head = self.lm_head.as_ref().unwrap();
+        if mode == ForwardOutMode::AllHiddenF32 {
+            let mut normed_all = b.alloc(Shape::new(&[t, h])?, dt)?;
+            b.rmsnorm(
+                &hidden,
+                norm,
+                self.config.rms_norm_eps,
+                self.config.rms_norm_offset,
+                &mut normed_all,
+            )?;
+            let out_f32 = if dt == DType::F32 {
+                normed_all
+            } else {
+                let mut f = b.alloc(Shape::new(&[t, h])?, DType::F32)?;
+                b.cast_dtype(&normed_all, &mut f)?;
+                f
+            };
+            b.end_step_and_sync()?;
+            let bytes = b.copy_to_host(&out_f32)?;
+            return Ok((None, Some(bytemuck::cast_slice(&bytes).to_vec())));
+        }
+
         let num_out = batch.last_token_indices.len();
         if num_out == 0 {
             b.end_step_and_sync()?;
-            return Ok(None);
+            return Ok((None, None));
         }
 
         let selected_hidden =
@@ -1880,6 +1962,30 @@ impl DecoderTransformer {
             &mut normed_last,
         )?;
 
+        if mode == ForwardOutMode::ScoreF32 {
+            let Some(score_head) = &self.score_head else {
+                b.end_step_and_sync()?;
+                return Ok((None, None));
+            };
+            let out_dim = score_head.out_features;
+            let mut score_dt = b.alloc(Shape::new(&[num_out, out_dim])?, dt)?;
+            score_head.forward(b, self.tp_comm.as_ref(), &normed_last, &mut score_dt)?;
+            let out_f32 = if dt == DType::F32 {
+                score_dt
+            } else {
+                let mut f = b.alloc(Shape::new(&[num_out, out_dim])?, DType::F32)?;
+                b.cast_dtype(&score_dt, &mut f)?;
+                f
+            };
+            b.end_step_and_sync()?;
+            let bytes = b.copy_to_host(&out_f32)?;
+            return Ok((None, Some(bytemuck::cast_slice(&bytes).to_vec())));
+        }
+
+        let lm_head = self
+            .lm_head
+            .as_ref()
+            .ok_or_else(|| RinferError::Unsupported("model loaded without lm_head".into()))?;
         let mut logits_dt = sp.logits_buf.slice_outer(0, num_out)?;
         lm_head.forward(b, self.tp_comm.as_ref(), &normed_last, &mut logits_dt)?;
 
@@ -1901,7 +2007,7 @@ impl DecoderTransformer {
                 b.copy_tensor(&capped, &mut logits_dt)?;
             }
         }
-        Ok(Some(logits_dt))
+        Ok((Some(logits_dt), None))
     }
 
     pub fn release_scratchpad_buffers(&self) {
@@ -2026,5 +2132,18 @@ impl TextModel for DecoderTransformer {
             .read()
             .ok()
             .and_then(|r| r.resolve_id(name))
+    }
+
+    fn forward_hidden_states(&self, batch: &ForwardBatch, kv_pool: &mut KvBlockPool) -> Result<Vec<f32>> {
+        let (_, hidden_opt) = self.forward_core_dt(batch, kv_pool, ForwardOutMode::AllHiddenF32)?;
+        Ok(hidden_opt.unwrap_or_default())
+    }
+
+    fn forward_score(&self, batch: &ForwardBatch, kv_pool: &mut KvBlockPool) -> Result<Option<Vec<f32>>> {
+        if self.score_head.is_none() {
+            return Ok(None);
+        }
+        let (_, score_opt) = self.forward_core_dt(batch, kv_pool, ForwardOutMode::ScoreF32)?;
+        Ok(score_opt)
     }
 }

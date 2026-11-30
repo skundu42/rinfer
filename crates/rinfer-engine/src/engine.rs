@@ -1,5 +1,5 @@
 use crate::distributed::{
-    ModelExecutor, MultiDeviceExecutor, ParallelConfig, SingleDeviceExecutor,
+    EncoderExecutor, ModelExecutor, MultiDeviceExecutor, ParallelConfig, SingleDeviceExecutor,
 };
 use crate::guided::GuidedConstraint;
 use crate::sampler::{
@@ -16,11 +16,39 @@ use rinfer_formats::{
     resolve_model_path_with_download, ResolvedModel, WeightSource,
 };
 use rinfer_kv::KvStats;
-use rinfer_models::{DiffusionPipeline, ForwardBatch, ModelConfig, VisionEncoder};
+use rinfer_models::{
+    cosine_similarity, pool_and_normalize, BertEncoderConfig, DiffusionPipeline, ForwardBatch,
+    ModelConfig, PoolingType, VisionEncoder,
+};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EngineTask {
+    #[default]
+    Auto,
+    Generate,
+    Embed,
+    Classify,
+    Score,
+}
+
+impl EngineTask {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "generate" | "gen" => Ok(Self::Generate),
+            "embed" | "embedding" | "embeddings" => Ok(Self::Embed),
+            "classify" | "classification" => Ok(Self::Classify),
+            "score" | "rerank" => Ok(Self::Score),
+            other => Err(RinferError::InvalidArgument(format!(
+                "unknown --task '{other}' (expected auto|generate|embed|classify|score)"
+            ))),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -35,6 +63,7 @@ pub struct EngineConfig {
     pub parallel: ParallelConfig,
     pub speculative: SpeculativeConfig,
     pub auto_download: bool,
+    pub task: EngineTask,
 }
 
 impl Default for EngineConfig {
@@ -51,6 +80,7 @@ impl Default for EngineConfig {
             parallel: ParallelConfig::default(),
             speculative: SpeculativeConfig::None,
             auto_download: false,
+            task: EngineTask::Auto,
         }
     }
 }
@@ -156,6 +186,18 @@ impl EngineMetrics {
 enum EngineCmd {
     Submit(ActiveSequence),
     EmbedTokens(Vec<u32>, crossbeam_channel::Sender<Result<Vec<f32>>>),
+    EmbedPool {
+        token_ids: Vec<u32>,
+        pooling: Option<PoolingType>,
+        normalize: bool,
+        dimensions: Option<usize>,
+        reply: crossbeam_channel::Sender<Result<Vec<f32>>>,
+    },
+    Classify {
+        token_ids: Vec<u32>,
+        token_type_ids: Option<Vec<u32>>,
+        reply: crossbeam_channel::Sender<Result<Vec<f32>>>,
+    },
     CancelSeq(u64),
     Sleep {
         level: u8,
@@ -216,6 +258,10 @@ pub struct EngineHandle {
     pub diffusion: Option<Arc<dyn DiffusionPipeline>>,
     pub diffusion_model_name: Option<String>,
     pub metrics: Arc<EngineMetrics>,
+    pub is_encoder_only: bool,
+    pub has_classifier: bool,
+    pub default_pooling: PoolingType,
+    pub task: EngineTask,
     sleeping: Arc<AtomicBool>,
     lora_names: Arc<RwLock<Vec<String>>>,
     cmd_tx: Option<mpsc::UnboundedSender<EngineCmd>>,
@@ -227,6 +273,11 @@ impl EngineHandle {
         &self,
         req: GenerateRequest,
     ) -> Result<mpsc::UnboundedReceiver<StreamDelta>> {
+        if self.is_encoder_only {
+            return Err(RinferError::Unsupported(
+                "text generation is not supported on encoder-only models".into(),
+            ));
+        }
         if self.sleeping.load(Ordering::Relaxed) {
             return Err(RinferError::InvalidArgument(
                 "engine is sleeping; call /wake_up first".into(),
@@ -530,6 +581,162 @@ impl EngineHandle {
         self.lora_names.read().clone()
     }
 
+    pub fn embed_tokens_raw(
+        &self,
+        token_ids: &[u32],
+        pooling: Option<PoolingType>,
+        normalize: bool,
+        dimensions: Option<usize>,
+    ) -> Result<Vec<f32>> {
+        let tx_cmd = self
+            .cmd_tx
+            .as_ref()
+            .ok_or_else(|| RinferError::Unsupported("text/encoder engine not running".into()))?;
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        tx_cmd
+            .send(EngineCmd::EmbedPool {
+                token_ids: token_ids.to_vec(),
+                pooling,
+                normalize,
+                dimensions,
+                reply: tx,
+            })
+            .map_err(|_| RinferError::BackendError("engine worker loop stopped".into()))?;
+        rx.recv()
+            .map_err(|_| RinferError::BackendError("embed reply channel closed".into()))?
+    }
+
+    pub fn embed_text(
+        &self,
+        text: &str,
+        pooling: Option<PoolingType>,
+        normalize: bool,
+        dimensions: Option<usize>,
+    ) -> Result<(Vec<f32>, usize)> {
+        let tok = self
+            .tokenizer
+            .as_ref()
+            .ok_or_else(|| RinferError::Unsupported("tokenizer unavailable".into()))?;
+        let mut ids = tok.encode(text, true)?;
+        if ids.is_empty() {
+            ids.push(0);
+        }
+        let n = ids.len();
+        let vec = self.embed_tokens_raw(&ids, pooling, normalize, dimensions)?;
+        Ok((vec, n))
+    }
+
+    pub fn classify_pair_tokens(
+        &self,
+        token_ids: &[u32],
+        token_type_ids: Option<&[u32]>,
+    ) -> Result<Vec<f32>> {
+        let tx_cmd = self
+            .cmd_tx
+            .as_ref()
+            .ok_or_else(|| RinferError::Unsupported("text/encoder engine not running".into()))?;
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        tx_cmd
+            .send(EngineCmd::Classify {
+                token_ids: token_ids.to_vec(),
+                token_type_ids: token_type_ids.map(|s| s.to_vec()),
+                reply: tx,
+            })
+            .map_err(|_| RinferError::BackendError("engine worker loop stopped".into()))?;
+        rx.recv()
+            .map_err(|_| RinferError::BackendError("classify reply channel closed".into()))?
+    }
+
+    pub fn classify_pair(&self, text_a: &str, text_b: Option<&str>) -> Result<(Vec<f32>, usize)> {
+        let tok = self
+            .tokenizer
+            .as_ref()
+            .ok_or_else(|| RinferError::Unsupported("tokenizer unavailable".into()))?;
+        let mut ids_a = tok.encode(text_a, true)?;
+        if ids_a.is_empty() {
+            ids_a.push(0);
+        }
+        if let Some(b) = text_b {
+            let mut ids_b = tok.encode(b, false)?;
+            let sep_opt = tok
+                .token_to_id("[SEP]")
+                .or_else(|| tok.token_to_id("</s>"));
+            if let Some(sep) = sep_opt {
+                if ids_a.last() != Some(&sep) {
+                    ids_a.push(sep);
+                }
+            }
+            let len_a = ids_a.len();
+            ids_a.append(&mut ids_b);
+            if let Some(sep) = sep_opt {
+                if ids_a.last() != Some(&sep) {
+                    ids_a.push(sep);
+                }
+            }
+            let mut tt = vec![0u32; len_a];
+            tt.resize(ids_a.len(), 1);
+            let n = ids_a.len();
+            let logits = self.classify_pair_tokens(&ids_a, Some(&tt))?;
+            Ok((logits, n))
+        } else {
+            let n = ids_a.len();
+            let tt = vec![0u32; n];
+            let logits = self.classify_pair_tokens(&ids_a, Some(&tt))?;
+            Ok((logits, n))
+        }
+    }
+
+    pub fn score_pair(&self, text_a: &str, text_b: &str) -> Result<(f32, usize)> {
+        if self.has_classifier {
+            let (logits, n) = self.classify_pair(text_a, Some(text_b))?;
+            let score = if logits.len() == 1 {
+                logits[0]
+            } else if logits.len() >= 2 {
+                let m = logits[0].max(logits[1]);
+                let e0 = (logits[0] - m).exp();
+                let e1 = (logits[1] - m).exp();
+                e1 / (e0 + e1)
+            } else {
+                0.0
+            };
+            Ok((score, n))
+        } else {
+            let (ea, na) = self.embed_text(text_a, None, true, None)?;
+            let (eb, nb) = self.embed_text(text_b, None, true, None)?;
+            Ok((cosine_similarity(&ea, &eb), na + nb))
+        }
+    }
+
+    pub fn rerank_documents(
+        &self,
+        query: &str,
+        documents: &[String],
+        top_n: Option<usize>,
+    ) -> Result<(Vec<(usize, f32)>, usize)> {
+        let mut total_toks = 0usize;
+        let mut scored = Vec::with_capacity(documents.len());
+        if self.has_classifier {
+            for (i, doc) in documents.iter().enumerate() {
+                let (s, n) = self.score_pair(query, doc)?;
+                total_toks += n;
+                scored.push((i, s));
+            }
+        } else {
+            let (q_emb, nq) = self.embed_text(query, None, true, None)?;
+            total_toks += nq;
+            for (i, doc) in documents.iter().enumerate() {
+                let (d_emb, nd) = self.embed_text(doc, None, true, None)?;
+                total_toks += nd;
+                scored.push((i, cosine_similarity(&q_emb, &d_emb)));
+            }
+        }
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        if let Some(k) = top_n {
+            scored.truncate(k);
+        }
+        Ok((scored, total_toks))
+    }
+
     pub fn shutdown(&self) {
         if let Some(tx) = &self.cmd_tx {
             let _ = tx.send(EngineCmd::Shutdown);
@@ -547,6 +754,28 @@ impl InferenceEngine {
     pub fn load(cfg: EngineConfig) -> Result<Self> {
         let resolved = resolve_model_path_with_download(&cfg.model, cfg.auto_download)?;
         let source = WeightSource::open(&resolved)?;
+        let tokenizer = Arc::new(RinferTokenizer::load(&resolved)?);
+
+        if let ResolvedModel::SafetensorsDir(dir) = &resolved {
+            if BertEncoderConfig::is_encoder_config_dir(dir) {
+                let exec = Box::new(EncoderExecutor::load(
+                    dir,
+                    &source,
+                    cfg.device,
+                    DType::F32,
+                )?);
+                return Self::start_with_executor_and_spec(
+                    cfg.model.clone(),
+                    exec,
+                    tokenizer,
+                    cfg,
+                    None,
+                    None,
+                    None,
+                );
+            }
+        }
+
         let model_cfg = match &resolved {
             ResolvedModel::SafetensorsDir(dir) => ModelConfig::from_hf_dir(dir, Some(&source))?,
             ResolvedModel::GgufFile(_) => match &source {
@@ -554,7 +783,6 @@ impl InferenceEngine {
                 _ => unreachable!(),
             },
         };
-        let tokenizer = Arc::new(RinferTokenizer::load(&resolved)?);
 
         let world = cfg.parallel.tp_size * cfg.parallel.pp_size;
         let executor: Box<dyn ModelExecutor> = if world <= 1 {
@@ -667,6 +895,9 @@ impl InferenceEngine {
         let block_size = executor.kv_pool().block_size;
         let vocab_size = model_cfg.vocab_size;
         let eos_ids = model_cfg.eos_token_ids.clone();
+        let is_encoder_only = executor.is_encoder_only();
+        let has_classifier = executor.has_classifier();
+        let default_pooling = executor.default_pooling();
 
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<EngineCmd>();
         let (out_tx, out_rx) = std::sync::mpsc::channel::<OutputMsg>();
@@ -866,6 +1097,32 @@ impl InferenceEngine {
                                 let _ = reply.send(executor.embed_tokens_f32(&ids));
                                 continue;
                             }
+                            Some(EngineCmd::EmbedPool {
+                                token_ids,
+                                pooling,
+                                normalize,
+                                dimensions,
+                                reply,
+                            }) => {
+                                let _ = reply.send(exec_embed_pool(
+                                    executor.as_mut(),
+                                    &token_ids,
+                                    pooling,
+                                    normalize,
+                                    dimensions,
+                                ));
+                                continue;
+                            }
+                            Some(EngineCmd::Classify {
+                                token_ids,
+                                token_type_ids,
+                                reply,
+                            }) => {
+                                let _ = reply.send(
+                                    executor.forward_classify(&token_ids, token_type_ids.as_deref()),
+                                );
+                                continue;
+                            }
                             Some(EngineCmd::CancelSeq(sid)) => {
                                 cancel_sequence(
                                     sid,
@@ -974,6 +1231,30 @@ impl InferenceEngine {
                             }
                             EngineCmd::EmbedTokens(ids, reply) => {
                                 let _ = reply.send(executor.embed_tokens_f32(&ids));
+                            }
+                            EngineCmd::EmbedPool {
+                                token_ids,
+                                pooling,
+                                normalize,
+                                dimensions,
+                                reply,
+                            } => {
+                                let _ = reply.send(exec_embed_pool(
+                                    executor.as_mut(),
+                                    &token_ids,
+                                    pooling,
+                                    normalize,
+                                    dimensions,
+                                ));
+                            }
+                            EngineCmd::Classify {
+                                token_ids,
+                                token_type_ids,
+                                reply,
+                            } => {
+                                let _ = reply.send(
+                                    executor.forward_classify(&token_ids, token_type_ids.as_deref()),
+                                );
                             }
                             EngineCmd::CancelSeq(sid) => {
                                 cancel_sequence(
@@ -1236,6 +1517,10 @@ impl InferenceEngine {
                 diffusion,
                 diffusion_model_name: None,
                 metrics,
+                is_encoder_only,
+                has_classifier,
+                default_pooling,
+                task: cfg.task,
                 sleeping,
                 lora_names,
                 cmd_tx: Some(cmd_tx),
@@ -1258,6 +1543,10 @@ impl InferenceEngine {
                 diffusion: Some(diffusion),
                 diffusion_model_name: Some(model_name),
                 metrics: Arc::new(EngineMetrics::default()),
+                is_encoder_only: false,
+                has_classifier: false,
+                default_pooling: PoolingType::Last,
+                task: EngineTask::Generate,
                 sleeping: Arc::new(AtomicBool::new(false)),
                 lora_names: Arc::new(RwLock::new(Vec::new())),
                 cmd_tx: None,
@@ -1267,6 +1556,19 @@ impl InferenceEngine {
             output_thread: None,
         }
     }
+}
+
+fn exec_embed_pool(
+    executor: &mut dyn ModelExecutor,
+    token_ids: &[u32],
+    pooling: Option<PoolingType>,
+    normalize: bool,
+    dimensions: Option<usize>,
+) -> Result<Vec<f32>> {
+    let h = executor.config().hidden_size;
+    let hidden = executor.forward_hidden_states(token_ids)?;
+    let p = pooling.unwrap_or_else(|| executor.default_pooling());
+    pool_and_normalize(&hidden, token_ids.len(), h, p, normalize, dimensions)
 }
 
 impl Drop for InferenceEngine {

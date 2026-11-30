@@ -2,14 +2,15 @@ use clap::{Parser, Subcommand};
 use rinfer_core::{DType, DeviceId, Result, RinferError};
 use rinfer_diffusion::{DiffusionEngine, SchedulerKind};
 use rinfer_engine::{
-    default_auto_device, make_backend, ChatMessage, EngineConfig, EngineHandle, GenerateRequest,
-    InferenceEngine, ParallelConfig, PromptInput, SamplingParams, SpeculativeConfig,
+    default_auto_device, make_backend, ChatMessage, EngineConfig, EngineHandle, EngineTask,
+    GenerateRequest, InferenceEngine, ParallelConfig, PromptInput, SamplingParams,
+    SpeculativeConfig,
 };
 use rinfer_formats::{resolve_model_path_with_download, ResolvedModel, WeightSource};
 use rinfer_kv::{KvBlockPool, KvLayerSpec};
 use rinfer_models::{
     classify_model, supported_families, ArchitectureFamily, DiffusionPipeline, ImageGenRequest,
-    ModelConfig,
+    ModelConfig, PoolingType,
 };
 use rinfer_server::serve_http_with_auth;
 use std::io::{self, BufRead, Write};
@@ -117,6 +118,8 @@ enum Command {
         download: bool,
         #[arg(long = "lora", value_name = "NAME=PATH")]
         lora: Vec<String>,
+        #[arg(long, default_value = "auto")]
+        task: String,
     },
     /// Benchmark TTFT, prefill/decode tok/s, and concurrency scaling
     Bench {
@@ -173,6 +176,24 @@ enum Command {
         n: usize,
         #[arg(short, long, default_value = "out.png")]
         output: PathBuf,
+    },
+    /// Compute embeddings for one or more text inputs using an encoder or decoder model
+    Embed {
+        model: String,
+        #[arg(long = "input", required = true)]
+        inputs: Vec<String>,
+        #[arg(long)]
+        pooling: Option<String>,
+        #[arg(long)]
+        dimensions: Option<usize>,
+        #[arg(long, default_value_t = false)]
+        no_normalize: bool,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        #[arg(long, default_value = "auto")]
+        device: String,
+        #[arg(long, default_value_t = false)]
+        download: bool,
     },
 }
 
@@ -508,9 +529,11 @@ async fn real_main() -> Result<()> {
             num_speculative_tokens,
             download,
             lora,
+            task,
         } => {
             let dev = parse_device(&device)?;
             let kv_dt = parse_kv_dtype(&kv_dtype)?;
+            let parsed_task = EngineTask::parse(&task)?;
             let spec = parse_speculative(
                 &speculative_method,
                 speculative_model,
@@ -529,6 +552,7 @@ async fn real_main() -> Result<()> {
                     parallel: build_parallel(dev, tp, pp, devices.as_deref())?,
                     speculative: spec,
                     auto_download: download,
+                    task: parsed_task,
                 };
                 let mut e = InferenceEngine::load(eng_cfg)?;
                 if let Some(d_spec) = diffusion_model {
@@ -726,6 +750,64 @@ async fn real_main() -> Result<()> {
                         imgs.len(),
                         p.display(),
                         dt_s
+                    );
+                }
+            }
+            Ok(())
+        }
+        Command::Embed {
+            model,
+            inputs,
+            pooling,
+            dimensions,
+            no_normalize,
+            json,
+            device,
+            download,
+        } => {
+            let dev = parse_device(&device)?;
+            let pooling_ty = match pooling.as_deref() {
+                Some(p) => Some(PoolingType::parse(p)?),
+                None => None,
+            };
+            let eng_cfg = EngineConfig {
+                model,
+                device: dev,
+                enable_prefix_cache: false,
+                auto_download: download,
+                task: EngineTask::Embed,
+                ..Default::default()
+            };
+            let engine = InferenceEngine::load(eng_cfg)?;
+            let mut results = Vec::with_capacity(inputs.len());
+            for (idx, txt) in inputs.iter().enumerate() {
+                let (emb, toks) =
+                    engine
+                        .handle
+                        .embed_text(txt, pooling_ty, !no_normalize, dimensions)?;
+                results.push((idx, emb, toks));
+            }
+            if json {
+                let data: Vec<serde_json::Value> = results
+                    .iter()
+                    .map(|(i, e, t)| {
+                        serde_json::json!({
+                            "index": i,
+                            "dim": e.len(),
+                            "tokens": t,
+                            "embedding": e
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
+            } else {
+                for (i, e, t) in &results {
+                    let preview: Vec<String> =
+                        e.iter().take(6).map(|v| format!("{v:.5}")).collect();
+                    println!(
+                        "[{i}] tokens={t} dim={} head=[{}, ...]",
+                        e.len(),
+                        preview.join(", ")
                     );
                 }
             }

@@ -31,6 +31,23 @@ pub struct KvBlockPool {
 }
 
 impl KvBlockPool {
+    /// Creates an empty KV pool (for encoder-only models that hold no autoregressive KV state).
+    pub fn empty(block_size: usize, dtype: DType) -> Self {
+        Self {
+            num_layers: 0,
+            num_blocks: 0,
+            num_kv_heads: 0,
+            block_size: block_size.max(1),
+            head_dim: 0,
+            dtype,
+            layer_specs: Vec::new(),
+            k_caches: Vec::new(),
+            v_caches: Vec::new(),
+            kv_scale: None,
+            hybrid_states: HybridStatePool::default(),
+        }
+    }
+
     pub fn allocate(
         backend: &dyn ComputeBackend,
         num_layers: usize,

@@ -7,10 +7,11 @@ pub mod speculative;
 pub mod tokenizer;
 
 pub use distributed::{
-    make_backend, ModelExecutor, MultiDeviceExecutor, ParallelConfig, SingleDeviceExecutor,
+    make_backend, EncoderExecutor, ModelExecutor, MultiDeviceExecutor, ParallelConfig,
+    SingleDeviceExecutor,
 };
 pub use engine::{
-    default_auto_device, EngineConfig, EngineHandle, EngineMetrics, GenerateRequest,
+    default_auto_device, EngineConfig, EngineHandle, EngineMetrics, EngineTask, GenerateRequest,
     InferenceEngine, PromptInput,
 };
 pub use guided::{GuidedConstraint, GuidedState, RegexNfa, VocabTokenTable};

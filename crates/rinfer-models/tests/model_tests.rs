@@ -6,7 +6,10 @@ use rinfer_formats::QuantizationConfig;
 use rinfer_kv::KvBlockPool;
 #[cfg(target_os = "macos")]
 use rinfer_metal::MetalBackend;
-use rinfer_models::{DecoderTransformer, ForwardBatch, HiddenAct, ModelConfig, TextModel};
+use rinfer_models::{
+    pool_and_normalize, BertEncoderConfig, BertEncoderModel, DecoderTransformer, ForwardBatch,
+    HiddenAct, ModelConfig, PoolingType, TextModel,
+};
 use std::sync::Arc;
 
 fn gpu_backend() -> Arc<dyn ComputeBackend> {
@@ -302,4 +305,112 @@ fn test_multi_lora_batched_sgmv_cpu_and_metal() {
     assert!(m_cpu.unload_lora_adapter("lora-a").unwrap());
     assert_eq!(m_cpu.list_lora_adapters(), vec!["lora-b".to_string()]);
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_m4_bert_encoder_and_decoder_pooling_cpu_vs_metal() {
+    let cpu: Arc<dyn ComputeBackend> = Arc::new(CpuBackend::new());
+    let gpu = gpu_backend();
+
+    let bcfg = BertEncoderConfig {
+        model_type: "bert".into(),
+        architectures: vec!["BertForSequenceClassification".into()],
+        vocab_size: 128,
+        hidden_size: 64,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        intermediate_size: 128,
+        max_position_embeddings: 64,
+        type_vocab_size: 2,
+        layer_norm_eps: 1e-12,
+        num_labels: 2,
+        pad_token_id: 0,
+        position_id_offset: 0,
+        default_pooling: PoolingType::Cls,
+        compute_dtype: DType::F32,
+    };
+
+    let enc_cpu = BertEncoderModel::from_synthetic(bcfg.clone(), Arc::clone(&cpu)).unwrap();
+    let enc_gpu = BertEncoderModel::from_synthetic(bcfg, Arc::clone(&gpu)).unwrap();
+
+    let toks = [1u32, 12, 33, 7, 2];
+    let tt = [0u32, 0, 0, 1, 1];
+    let h_cpu = enc_cpu.forward_hidden_states(&toks, Some(&tt)).unwrap();
+    let h_gpu = enc_gpu.forward_hidden_states(&toks, Some(&tt)).unwrap();
+    assert_eq!(h_cpu.len(), toks.len() * 64);
+    let max_h_diff = h_cpu
+        .iter()
+        .zip(&h_gpu)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_h_diff < 5e-3, "BERT encoder hidden diff={max_h_diff}");
+
+    let pooled_mean =
+        pool_and_normalize(&h_cpu, toks.len(), 64, PoolingType::Mean, true, Some(32)).unwrap();
+    assert_eq!(pooled_mean.len(), 32);
+    let l2: f32 = pooled_mean.iter().map(|x| x * x).sum::<f32>().sqrt();
+    assert!((l2 - 1.0).abs() < 1e-4, "expected unit L2 norm, got {l2}");
+
+    let cls_cpu = enc_cpu.forward_classify(&toks, Some(&tt)).unwrap();
+    let cls_gpu = enc_gpu.forward_classify(&toks, Some(&tt)).unwrap();
+    assert_eq!(cls_cpu.len(), 2);
+    let max_c_diff = cls_cpu
+        .iter()
+        .zip(&cls_gpu)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_c_diff < 5e-3, "BERT classify diff={max_c_diff}");
+
+    // Decoder hidden states + score head CPU vs GPU parity
+    let cfg = tiny_qwen3_config();
+    let comm = Arc::new(SingleDeviceComm);
+    let m_cpu = DecoderTransformer::from_synthetic(
+        cfg.clone(),
+        Arc::clone(&cpu),
+        Arc::clone(&comm) as _,
+        Arc::clone(&comm) as _,
+        99,
+    )
+    .unwrap()
+    .with_synthetic_score_head(1)
+    .unwrap();
+    let m_gpu = DecoderTransformer::from_synthetic(
+        cfg.clone(),
+        Arc::clone(&gpu),
+        Arc::clone(&comm) as _,
+        Arc::clone(&comm) as _,
+        99,
+    )
+    .unwrap()
+    .with_synthetic_score_head(1)
+    .unwrap();
+    let mut kv_cpu = KvBlockPool::allocate(&*cpu, 2, 4, 2, 16, 16, DType::BF16).unwrap();
+    let mut kv_gpu = KvBlockPool::allocate(&*gpu, 2, 4, 2, 16, 16, DType::BF16).unwrap();
+    let batch = ForwardBatch {
+        total_tokens: 4,
+        input_ids: vec![3, 11, 27, 45],
+        positions: vec![0, 1, 2, 3],
+        slot_mapping: vec![0, 1, 2, 3],
+        num_prefill_tokens: 4,
+        prefill_query_start_loc: vec![0, 4],
+        prefill_seq_lens: vec![4],
+        prefill_block_tables: vec![0],
+        prefill_max_blocks: 1,
+        last_token_indices: vec![3],
+        ..Default::default()
+    };
+    let dc = m_cpu.forward_hidden_states(&batch, &mut kv_cpu).unwrap();
+    let dg = m_gpu.forward_hidden_states(&batch, &mut kv_gpu).unwrap();
+    assert_eq!(dc.len(), 4 * cfg.hidden_size);
+    let max_d_diff = dc
+        .iter()
+        .zip(&dg)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_d_diff < 5e-3, "decoder hidden diff={max_d_diff}");
+
+    let sc_c = m_cpu.forward_score(&batch, &mut kv_cpu).unwrap().unwrap();
+    let sc_g = m_gpu.forward_score(&batch, &mut kv_gpu).unwrap().unwrap();
+    assert_eq!(sc_c.len(), 1);
+    assert!((sc_c[0] - sc_g[0]).abs() < 5e-3);
 }

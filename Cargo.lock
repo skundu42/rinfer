@@ -1311,6 +1311,7 @@ dependencies = [
  "rinfer-models",
  "rinfer-server",
  "rinfer-vision",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
