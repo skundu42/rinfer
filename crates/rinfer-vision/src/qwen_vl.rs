@@ -1,4 +1,4 @@
-use crate::preprocess::{preprocess_image_patches, PreprocessedImage};
+use crate::preprocess::{preprocess_image_patches, preprocess_video_patches, PreprocessedImage};
 use rinfer_core::{
     read_f32_elem, write_f32_elem, ComputeBackend, DType, Result, RinferError, RopeConfig,
     RopeScaling, RopeStyle, Shape, Tensor,
@@ -552,6 +552,29 @@ impl QwenVlVisionEncoder {
             embeddings_f32: all_emb,
             grid_thw: grids,
             mm_hashes: hashes,
+        })
+    }
+
+    pub fn encode_video_frames(
+        &self,
+        frames: &[Vec<u8>],
+        backend: &dyn ComputeBackend,
+    ) -> Result<EncodedVision> {
+        let prep = preprocess_video_patches(
+            frames,
+            self.cfg.patch_size,
+            self.cfg.temporal_patch_size,
+            self.cfg.spatial_merge_size,
+            56 * 56,
+            512 * 512,
+            [0.48145466, 0.4578275, 0.40821073],
+            [0.26862954, 0.26130258, 0.27577711],
+        )?;
+        let emb = self.forward_preprocessed(&prep, backend)?;
+        Ok(EncodedVision {
+            embeddings_f32: emb,
+            grid_thw: vec![prep.grid_thw],
+            mm_hashes: vec![prep.mm_hash],
         })
     }
 }

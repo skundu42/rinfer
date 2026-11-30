@@ -17,8 +17,8 @@ use rinfer_formats::{
 };
 use rinfer_kv::KvStats;
 use rinfer_models::{
-    cosine_similarity, pool_and_normalize, BertEncoderConfig, DiffusionPipeline, ForwardBatch,
-    ModelConfig, PoolingType, VisionEncoder,
+    cosine_similarity, pool_and_normalize, AudioEncoder, BertEncoderConfig, DiffusionPipeline,
+    ForwardBatch, ModelConfig, PoolingType, VisionEncoder,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -118,10 +118,18 @@ pub enum PromptInput {
     Tokens(Vec<u32>),
 }
 
-#[derive(Debug, Clone)]
+impl Default for PromptInput {
+    fn default() -> Self {
+        Self::RawText(String::new())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct GenerateRequest {
     pub prompt: PromptInput,
     pub images: Vec<Vec<u8>>,
+    pub audios: Vec<Vec<u8>>,
+    pub videos: Vec<Vec<Vec<u8>>>,
     pub sampling: SamplingParams,
 }
 
@@ -255,6 +263,7 @@ pub struct EngineHandle {
     pub backend: Option<Arc<dyn ComputeBackend>>,
     pub tokenizer: Option<Arc<RinferTokenizer>>,
     pub vision: Option<Arc<dyn VisionEncoder>>,
+    pub audio: Option<Arc<dyn AudioEncoder>>,
     pub diffusion: Option<Arc<dyn DiffusionPipeline>>,
     pub diffusion_model_name: Option<String>,
     pub metrics: Arc<EngineMetrics>,
@@ -325,80 +334,127 @@ impl EngineHandle {
             );
         }
 
-        // Optional VLM image encoding -> replace image_token_id placeholders, merge text+vision embeds, & compute M-RoPE
-        let multimodal = if !req.images.is_empty() {
+        // Optional VLM image/video & audio encoding -> replace placeholder spans, merge embeds, & compute M-RoPE
+        let mut combined_vis_emb: Vec<f32> = Vec::new();
+        let mut combined_vis_grids: Vec<[usize; 3]> = Vec::new();
+        let mut combined_vis_hashes: Vec<u128> = Vec::new();
+        if !req.images.is_empty() || !req.videos.is_empty() {
             let vision = self.vision.as_ref().ok_or_else(|| {
                 RinferError::Unsupported(
-                    "images supplied in request, but no VisionEncoder is loaded for this model"
+                    "images/videos supplied in request, but no VisionEncoder is loaded for this model"
                         .into(),
                 )
             })?;
             let vis_backend = self.backend.clone().unwrap_or_else(|| {
                 Arc::new(rinfer_cpu::CpuBackend::new()) as Arc<dyn ComputeBackend>
             });
-            let enc = vision.encode_images(&req.images, vis_backend.as_ref())?;
+            if !req.images.is_empty() {
+                let enc = vision.encode_images(&req.images, vis_backend.as_ref())?;
+                combined_vis_emb.extend_from_slice(&enc.embeddings_f32);
+                combined_vis_grids.extend_from_slice(&enc.grid_thw);
+                combined_vis_hashes.extend_from_slice(&enc.mm_hashes);
+            }
+            for frames in &req.videos {
+                let enc = vision.encode_video_frames(frames, vis_backend.as_ref())?;
+                combined_vis_emb.extend_from_slice(&enc.embeddings_f32);
+                combined_vis_grids.extend_from_slice(&enc.grid_thw);
+                combined_vis_hashes.extend_from_slice(&enc.mm_hashes);
+            }
+        }
+
+        let audio_enc_opt = if !req.audios.is_empty() {
+            let audio_enc = self.audio.as_ref().ok_or_else(|| {
+                RinferError::Unsupported(
+                    "audio supplied in request, but no AudioEncoder is loaded for this model"
+                        .into(),
+                )
+            })?;
+            let aud_backend = self.backend.clone().unwrap_or_else(|| {
+                Arc::new(rinfer_cpu::CpuBackend::new()) as Arc<dyn ComputeBackend>
+            });
+            Some(audio_enc.encode_audio(&req.audios, aud_backend.as_ref())?)
+        } else {
+            None
+        };
+
+        let multimodal = if !combined_vis_grids.is_empty() || audio_enc_opt.is_some() {
             let cfg = self.model_config.as_ref().unwrap();
             let h = cfg.hidden_size;
-            let n_vis = enc.embeddings_f32.len() / h.max(1);
+            let n_vis = combined_vis_emb.len() / h.max(1);
             let image_tok = cfg.image_token_id.unwrap_or(151655);
-
-            // Compute token count per image from grid_thw
-            let total_raw_patches: usize = enc.grid_thw.iter().map(|g| g[0] * g[1] * g[2]).sum();
-            let spatial_merge = if n_vis > 0 && total_raw_patches >= n_vis {
-                let ratio = total_raw_patches / n_vis;
-                let s = (ratio as f64).sqrt().round() as usize;
-                s.max(1)
-            } else {
-                2
-            };
-            let mut per_img_toks: Vec<usize> = enc
-                .grid_thw
-                .iter()
-                .map(|&[gt, gh, gw]| gt * (gh / spatial_merge).max(1) * (gw / spatial_merge).max(1))
-                .collect();
-            if per_img_toks.iter().sum::<usize>() != n_vis || per_img_toks.is_empty() {
-                per_img_toks = vec![n_vis];
-            }
-
-            // Expand prompt_tokens placeholders cleanly, tracking visual spans (start_pos, len, mm_hash)
-            let mut expanded = Vec::with_capacity(prompt_tokens.len() + n_vis);
             let mut spans: Vec<(usize, usize, u128)> = Vec::new();
-            let mut img_cursor = 0usize;
-            for &tok in &prompt_tokens {
-                if tok == image_tok && img_cursor < per_img_toks.len() {
-                    let span_start = expanded.len();
-                    let cnt = per_img_toks[img_cursor];
-                    let hash = *enc.mm_hashes.get(img_cursor).unwrap_or(&0);
-                    expanded.extend(std::iter::repeat_n(image_tok, cnt));
-                    spans.push((span_start, cnt, hash));
-                    img_cursor += 1;
-                } else {
-                    expanded.push(tok);
-                }
-            }
-            if img_cursor < per_img_toks.len() {
-                let mut prefix = Vec::new();
-                let mut prefix_spans = Vec::new();
-                while img_cursor < per_img_toks.len() {
-                    let span_start = prefix.len();
-                    let cnt = per_img_toks[img_cursor];
-                    let hash = *enc.mm_hashes.get(img_cursor).unwrap_or(&0);
-                    prefix.extend(std::iter::repeat_n(image_tok, cnt));
-                    prefix_spans.push((span_start, cnt, hash));
-                    img_cursor += 1;
-                }
-                let shift = prefix.len();
-                prefix.extend_from_slice(&expanded);
-                for (st, _, _) in &mut spans {
-                    *st += shift;
-                }
-                prefix_spans.extend(spans);
-                spans = prefix_spans;
-                expanded = prefix;
-            }
-            prompt_tokens = expanded;
+            let mut positions_3d: Option<Vec<i32>> = None;
 
-            // Fetch true text token embeddings and merge visual embeddings into placeholder spans
+            if !combined_vis_grids.is_empty() {
+                let total_raw_patches: usize =
+                    combined_vis_grids.iter().map(|g| g[0] * g[1] * g[2]).sum();
+                let spatial_merge = if n_vis > 0 && total_raw_patches >= n_vis {
+                    let ratio = total_raw_patches / n_vis;
+                    (ratio as f64).sqrt().round().max(1.0) as usize
+                } else {
+                    2
+                };
+                let mut per_img_toks: Vec<usize> = combined_vis_grids
+                    .iter()
+                    .map(|&[gt, gh, gw]| {
+                        gt * (gh / spatial_merge).max(1) * (gw / spatial_merge).max(1)
+                    })
+                    .collect();
+                if per_img_toks.iter().sum::<usize>() != n_vis || per_img_toks.is_empty() {
+                    per_img_toks = vec![n_vis];
+                }
+
+                let mut expanded = Vec::with_capacity(prompt_tokens.len() + n_vis);
+                let mut img_cursor = 0usize;
+                for &tok in &prompt_tokens {
+                    if tok == image_tok && img_cursor < per_img_toks.len() {
+                        let span_start = expanded.len();
+                        let cnt = per_img_toks[img_cursor];
+                        let hash = *combined_vis_hashes.get(img_cursor).unwrap_or(&0);
+                        expanded.extend(std::iter::repeat_n(image_tok, cnt));
+                        spans.push((span_start, cnt, hash));
+                        img_cursor += 1;
+                    } else {
+                        expanded.push(tok);
+                    }
+                }
+                if img_cursor < per_img_toks.len() {
+                    let mut prefix = Vec::new();
+                    let mut prefix_spans = Vec::new();
+                    while img_cursor < per_img_toks.len() {
+                        let span_start = prefix.len();
+                        let cnt = per_img_toks[img_cursor];
+                        let hash = *combined_vis_hashes.get(img_cursor).unwrap_or(&0);
+                        prefix.extend(std::iter::repeat_n(image_tok, cnt));
+                        prefix_spans.push((span_start, cnt, hash));
+                        img_cursor += 1;
+                    }
+                    let shift = prefix.len();
+                    prefix.extend_from_slice(&expanded);
+                    for (st, _, _) in &mut spans {
+                        *st += shift;
+                    }
+                    prefix_spans.extend(spans);
+                    spans = prefix_spans;
+                    expanded = prefix;
+                }
+                prompt_tokens = expanded;
+
+                let use_mrope = matches!(cfg.rope_scaling, RopeScaling::MRope { .. })
+                    || cfg.model_type.contains("vl")
+                    || cfg.model_type.contains("qwen3_5")
+                    || cfg.model_type.contains("qwen4_exp");
+                if use_mrope {
+                    positions_3d = Some(rinfer_vision::build_mrope_positions(
+                        &prompt_tokens,
+                        image_tok,
+                        &combined_vis_grids,
+                        spatial_merge,
+                    ));
+                }
+            }
+
+            // Text token embeddings baseline
             let (emb_tx, emb_rx) = crossbeam_channel::bounded(1);
             tx_cmd
                 .send(EngineCmd::EmbedTokens(prompt_tokens.clone(), emb_tx))
@@ -414,29 +470,12 @@ impl EngineHandle {
             let mut vis_off = 0usize;
             for &(span_start, cnt, _) in &spans {
                 let end = vis_off + cnt * h;
-                if end <= enc.embeddings_f32.len()
-                    && (span_start + cnt) * h <= merged.len()
-                {
+                if end <= combined_vis_emb.len() && (span_start + cnt) * h <= merged.len() {
                     merged[span_start * h..(span_start + cnt) * h]
-                        .copy_from_slice(&enc.embeddings_f32[vis_off..end]);
+                        .copy_from_slice(&combined_vis_emb[vis_off..end]);
                 }
                 vis_off = end;
             }
-
-            let use_mrope = matches!(cfg.rope_scaling, RopeScaling::MRope { .. })
-                || cfg.model_type.contains("vl")
-                || cfg.model_type.contains("qwen3_5")
-                || cfg.model_type.contains("qwen4_exp");
-            let positions_3d = if use_mrope && !enc.grid_thw.is_empty() {
-                Some(rinfer_vision::build_mrope_positions(
-                    &prompt_tokens,
-                    image_tok,
-                    &enc.grid_thw,
-                    spatial_merge,
-                ))
-            } else {
-                None
-            };
 
             let block_sz = rinfer_kv::DEFAULT_BLOCK_SIZE;
             let mut mm_hashes = vec![None; prompt_tokens.len().div_ceil(block_sz)];
@@ -453,6 +492,24 @@ impl EngineHandle {
                     });
                 }
             }
+
+            if let Some(aenc) = audio_enc_opt {
+                // Mix audio clip hashes into prompt prefix blocks for APC separation,
+                // and overwrite leading prefix slots when audio_dim matches hidden_size.
+                if let Some(&first_hash) = aenc.mm_hashes.first() {
+                    if let Some(first_slot) = mm_hashes.first_mut() {
+                        *first_slot = Some(match *first_slot {
+                            Some(prev) => prev ^ first_hash.rotate_left(13),
+                            None => first_hash,
+                        });
+                    }
+                }
+                if aenc.num_frames > 0 && aenc.embeddings_f32.len() == aenc.num_frames * h {
+                    let copy_elems = merged.len().min(aenc.embeddings_f32.len());
+                    merged[..copy_elems].copy_from_slice(&aenc.embeddings_f32[..copy_elems]);
+                }
+            }
+
             Some(Arc::new(MultimodalData {
                 prompt_embeds_f32: merged,
                 positions_3d,
@@ -828,6 +885,25 @@ impl InferenceEngine {
             ResolvedModel::GgufFile(_) => None,
         };
 
+        let audio: Option<Arc<dyn AudioEncoder>> = match &resolved {
+            ResolvedModel::SafetensorsDir(dir) => {
+                match rinfer_vision::WhisperAudioEncoder::try_load_from_dir(
+                    dir,
+                    &source,
+                    executor.primary_backend().as_ref(),
+                    model_cfg.compute_dtype,
+                ) {
+                    Ok(Some(am)) => Some(Arc::new(am)),
+                    Ok(None) => None,
+                    Err(e) => {
+                        tracing::warn!("audio encoder auto-load skipped: {e}");
+                        None
+                    }
+                }
+            }
+            ResolvedModel::GgufFile(_) => None,
+        };
+
         let draft_executor: Option<Box<dyn ModelExecutor>> = match &cfg.speculative {
             SpeculativeConfig::DraftModel { model, .. } => {
                 let d_res = resolve_model_path_with_download(model, cfg.auto_download)?;
@@ -851,7 +927,7 @@ impl InferenceEngine {
             _ => None,
         };
 
-        Self::start_with_executor_and_spec(
+        let mut eng = Self::start_with_executor_and_spec(
             cfg.model.clone(),
             executor,
             tokenizer,
@@ -859,7 +935,9 @@ impl InferenceEngine {
             vision,
             None,
             draft_executor,
-        )
+        )?;
+        eng.handle.audio = audio;
+        Ok(eng)
     }
 
     pub fn start_with_executor(
@@ -1514,6 +1592,7 @@ impl InferenceEngine {
                 backend: Some(backend_handle),
                 tokenizer: Some(tokenizer),
                 vision,
+                audio: None,
                 diffusion,
                 diffusion_model_name: None,
                 metrics,
@@ -1540,6 +1619,7 @@ impl InferenceEngine {
                 backend: None,
                 tokenizer: None,
                 vision: None,
+                audio: None,
                 diffusion: Some(diffusion),
                 diffusion_model_name: Some(model_name),
                 metrics: Arc::new(EngineMetrics::default()),

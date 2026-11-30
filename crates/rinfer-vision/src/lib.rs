@@ -1,10 +1,15 @@
+pub mod audio;
 pub mod preprocess;
 pub mod qwen_vl;
 pub mod siglip;
 
+pub use audio::{
+    compute_log_mel_spectrogram, decode_audio_source, decode_wav_mono_16k, encode_wav_pcm16,
+    WhisperAudioConfig, WhisperAudioEncoder,
+};
 pub use preprocess::{
-    decode_image_source, hash_image_bytes, preprocess_image_patches, smart_resize,
-    PreprocessedImage,
+    decode_image_source, hash_image_bytes, preprocess_image_patches, preprocess_video_patches,
+    smart_resize, PreprocessedImage,
 };
 pub use qwen_vl::{
     build_2d_vision_positions, build_mrope_positions, QwenVlVisionConfig, QwenVlVisionEncoder,
@@ -83,6 +88,17 @@ impl VisionEncoder for VisionModel {
         match self {
             VisionModel::QwenVl(q) => q.encode_batch_images(images_bytes, backend),
             VisionModel::Siglip(s) => s.encode_batch_images(images_bytes, backend),
+        }
+    }
+
+    fn encode_video_frames(
+        &self,
+        frames: &[Vec<u8>],
+        backend: &dyn ComputeBackend,
+    ) -> Result<EncodedVision> {
+        match self {
+            VisionModel::QwenVl(q) => q.encode_video_frames(frames, backend),
+            VisionModel::Siglip(s) => s.encode_batch_images(frames, backend),
         }
     }
 }

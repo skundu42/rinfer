@@ -102,6 +102,36 @@ pub struct EncodedVision {
 /// Vision encoder interface (Phase 3A).
 pub trait VisionEncoder: Send + Sync {
     fn encode_images(&self, images_bytes: &[Vec<u8>], backend: &dyn ComputeBackend) -> Result<EncodedVision>;
+
+    fn encode_video_frames(
+        &self,
+        frames: &[Vec<u8>],
+        backend: &dyn ComputeBackend,
+    ) -> Result<EncodedVision> {
+        if frames.is_empty() {
+            return Ok(EncodedVision {
+                embeddings_f32: Vec::new(),
+                grid_thw: Vec::new(),
+                mm_hashes: Vec::new(),
+            });
+        }
+        self.encode_images(&[frames[0].clone()], backend)
+    }
+}
+
+/// Output of encoding audio clips for an Audio-Language or ASR model.
+#[derive(Debug, Clone)]
+pub struct EncodedAudio {
+    /// Flattened audio embeddings `[num_audio_frames, hidden_size]` (F32).
+    pub embeddings_f32: Vec<f32>,
+    pub num_frames: usize,
+    /// Content hash per audio clip for APC prefix caching.
+    pub mm_hashes: Vec<u128>,
+}
+
+/// Audio encoder interface (Whisper / Qwen2-Audio / multimodal encoders).
+pub trait AudioEncoder: Send + Sync {
+    fn encode_audio(&self, audios_bytes: &[Vec<u8>], backend: &dyn ComputeBackend) -> Result<EncodedAudio>;
 }
 
 /// Diffusion image generation request & result (Phase 3B).

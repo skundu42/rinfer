@@ -27,11 +27,25 @@ pub enum MessageContent {
 pub enum ContentPart {
     Text { text: String },
     ImageUrl { image_url: ImageUrlSpec },
+    InputAudio { input_audio: InputAudioSpec },
+    VideoUrl { video_url: VideoUrlSpec },
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ImageUrlSpec {
     pub url: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct InputAudioSpec {
+    pub data: String,
+    pub format: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct VideoUrlSpec {
+    pub url: Option<String>,
+    pub frames: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -827,4 +841,25 @@ pub struct PoolingRequest {
     pub normalize: Option<bool>,
     pub dimensions: Option<usize>,
     pub encoding_format: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TranscriptionJsonRequest {
+    pub file_base64: String,
+    pub model: Option<String>,
+    pub language: Option<String>,
+    pub prompt: Option<String>,
+    pub response_format: Option<String>,
+    pub temperature: Option<f32>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TranscriptionResponse {
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration: Option<f32>,
 }

@@ -267,6 +267,7 @@ async fn test_vlm_embedding_merge_mrope_and_apc_mm_hash() {
                     max_tokens: 3,
                     ..Default::default()
                 },
+                ..Default::default()
             })
             .unwrap();
         let mut toks = 0;
@@ -355,6 +356,7 @@ async fn test_guided_outputs_json_regex_and_choice() {
                 guided_json: Some(schema),
                 ..Default::default()
             },
+            ..Default::default()
         })
         .unwrap();
     let mut json_text = String::new();
@@ -381,6 +383,7 @@ async fn test_guided_outputs_json_regex_and_choice() {
                 guided_regex: Some("(alice|bob):[12]".into()),
                 ..Default::default()
             },
+            ..Default::default()
         })
         .unwrap();
     let mut re_text = String::new();
@@ -407,6 +410,7 @@ async fn test_guided_outputs_json_regex_and_choice() {
                 guided_choice: Some(vec!["yes".into(), "no".into()]),
                 ..Default::default()
             },
+            ..Default::default()
         })
         .unwrap();
     let mut ch_text = String::new();
@@ -491,6 +495,7 @@ async fn test_speculative_decoding_ngram_and_draft_parity() {
                         max_tokens: 12,
                         ..Default::default()
                     },
+                    ..Default::default()
                 })
                 .unwrap();
             let mut out_toks = Vec::new();
@@ -588,6 +593,7 @@ async fn test_logit_bias_logprobs_and_beam_search() {
                 top_logprobs: 3,
                 ..Default::default()
             },
+            ..Default::default()
         })
         .unwrap();
     let mut got_toks = Vec::new();
@@ -621,6 +627,7 @@ async fn test_logit_bias_logprobs_and_beam_search() {
                 beam_width: 3,
                 ..Default::default()
             },
+            ..Default::default()
         })
         .unwrap();
     let mut beam_toks = Vec::new();

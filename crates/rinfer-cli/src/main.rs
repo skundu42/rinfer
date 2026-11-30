@@ -40,6 +40,10 @@ enum Command {
         #[arg(long)]
         image: Vec<PathBuf>,
         #[arg(long)]
+        audio: Vec<PathBuf>,
+        #[arg(long)]
+        video_frames: Vec<PathBuf>,
+        #[arg(long)]
         system: Option<String>,
         #[arg(long, default_value = "auto")]
         device: String,
@@ -195,6 +199,22 @@ enum Command {
         #[arg(long, default_value_t = false)]
         download: bool,
     },
+    /// Transcribe a WAV audio file using a loaded Whisper / multimodal audio model
+    Transcribe {
+        model: String,
+        #[arg(long)]
+        audio: PathBuf,
+        #[arg(long)]
+        language: Option<String>,
+        #[arg(long)]
+        prompt: Option<String>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        #[arg(long, default_value = "auto")]
+        device: String,
+        #[arg(long, default_value_t = false)]
+        download: bool,
+    },
 }
 
 fn parse_scheduler(s: &str) -> Result<Option<SchedulerKind>> {
@@ -324,6 +344,8 @@ async fn real_main() -> Result<()> {
             model,
             prompt,
             image,
+            audio,
+            video_frames,
             system,
             device,
             kv_dtype,
@@ -390,6 +412,31 @@ async fn real_main() -> Result<()> {
             for p in &image {
                 imgs.push(std::fs::read(p)?);
             }
+            let mut auds = Vec::new();
+            for p in &audio {
+                auds.push(std::fs::read(p)?);
+            }
+            let mut vids = Vec::new();
+            if !video_frames.is_empty() {
+                let mut frames = Vec::new();
+                for p in &video_frames {
+                    if p.is_dir() {
+                        let mut paths: Vec<PathBuf> = std::fs::read_dir(p)?
+                            .filter_map(|e| e.ok().map(|x| x.path()))
+                            .filter(|x| x.is_file())
+                            .collect();
+                        paths.sort();
+                        for fp in paths {
+                            frames.push(std::fs::read(fp)?);
+                        }
+                    } else {
+                        frames.push(std::fs::read(p)?);
+                    }
+                }
+                if !frames.is_empty() {
+                    vids.push(frames);
+                }
+            }
 
             let mcfg = engine.handle.model_config.as_ref().unwrap();
             let sampling = SamplingParams {
@@ -408,6 +455,8 @@ async fn real_main() -> Result<()> {
                     system.as_deref(),
                     &p_txt,
                     imgs,
+                    auds,
+                    vids,
                     sampling,
                     if no_think { Some(false) } else { None },
                 )
@@ -471,6 +520,7 @@ async fn real_main() -> Result<()> {
                         },
                         images: turn_imgs,
                         sampling: sampling.clone(),
+                        ..Default::default()
                     })?;
                     let mut reply = String::new();
                     let t_start = Instant::now();
@@ -655,6 +705,7 @@ async fn real_main() -> Result<()> {
                                     stop_token_ids: Vec::new(),
                                     ..Default::default()
                                 },
+                                ..Default::default()
                             })
                             .unwrap();
                         let mut ttft = 0.0;
@@ -813,6 +864,56 @@ async fn real_main() -> Result<()> {
             }
             Ok(())
         }
+        Command::Transcribe {
+            model,
+            audio,
+            language,
+            prompt,
+            json,
+            device,
+            download,
+        } => {
+            let dev = parse_device(&device)?;
+            let audio_bytes = std::fs::read(&audio)?;
+            let eng_cfg = EngineConfig {
+                model,
+                device: dev,
+                enable_prefix_cache: false,
+                auto_download: download,
+                ..Default::default()
+            };
+            let engine = InferenceEngine::load(eng_cfg)?;
+            let lang_tag = language.as_deref().unwrap_or("en");
+            let task_prompt = format!(
+                "<|startoftranscript|><|{lang_tag}|><|transcribe|>{}",
+                prompt.unwrap_or_default()
+            );
+            let mut rx = engine.handle.submit(GenerateRequest {
+                prompt: PromptInput::RawText(task_prompt),
+                images: Vec::new(),
+                audios: vec![audio_bytes],
+                videos: Vec::new(),
+                sampling: SamplingParams {
+                    temperature: 0.0,
+                    max_tokens: 256,
+                    ..Default::default()
+                },
+            })?;
+            let mut text = String::new();
+            while let Some(d) = rx.recv().await {
+                text.push_str(&d.text);
+                if d.finish_reason.is_some() {
+                    break;
+                }
+            }
+            if json {
+                let obj = serde_json::json!({ "text": text, "language": lang_tag });
+                println!("{}", serde_json::to_string_pretty(&obj).unwrap_or_default());
+            } else {
+                println!("{text}");
+            }
+            Ok(())
+        }
     }
 }
 
@@ -838,13 +939,16 @@ async fn run_one_turn(
     system: Option<&str>,
     prompt: &str,
     images: Vec<Vec<u8>>,
+    audios: Vec<Vec<u8>>,
+    videos: Vec<Vec<Vec<u8>>>,
     sampling: SamplingParams,
     enable_thinking: Option<bool>,
 ) -> Result<()> {
     let mut user_prompt = prompt.to_string();
-    if !images.is_empty() && !has_image_placeholder(&user_prompt) {
+    let vis_count = images.len() + videos.len();
+    if vis_count > 0 && !has_image_placeholder(&user_prompt) {
         let ph = image_placeholder(handle.model_config.as_ref());
-        let prefix: String = std::iter::repeat_n(ph, images.len())
+        let prefix: String = std::iter::repeat_n(ph, vis_count)
             .collect::<Vec<_>>()
             .join("");
         user_prompt = format!("{prefix}{user_prompt}");
@@ -866,6 +970,8 @@ async fn run_one_turn(
             enable_thinking,
         },
         images,
+        audios,
+        videos,
         sampling,
     })?;
 

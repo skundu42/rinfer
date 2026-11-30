@@ -1,7 +1,8 @@
 pub mod openai;
 
+use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Request, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -15,7 +16,7 @@ use rinfer_engine::{
     ChatMessage, EngineHandle, GenerateRequest, PromptInput, SamplingParams, TokenLogprob,
 };
 use rinfer_models::{classify_model, ArchitectureFamily, ImageGenRequest, ModelConfig, PoolingType};
-use rinfer_vision::decode_image_source;
+use rinfer_vision::{decode_audio_source, decode_image_source, decode_wav_mono_16k};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -100,6 +101,8 @@ pub fn build_router_with_auth(engine: EngineHandle, api_key: Option<String>) -> 
         .route("/score", post(score_endpoint))
         .route("/pooling", post(pooling_endpoint))
         .route("/v1/pooling", post(pooling_endpoint))
+        .route("/v1/audio/transcriptions", post(audio_transcriptions_endpoint))
+        .route("/v1/audio/translations", post(audio_translations_endpoint))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
@@ -197,6 +200,8 @@ async fn chat_completions(
     let placeholder = image_placeholder_for_model(st.engine.model_config.as_ref());
     let mut chat_msgs = Vec::with_capacity(req.messages.len());
     let mut images = Vec::new();
+    let mut audios = Vec::new();
+    let mut videos = Vec::new();
     for m in req.messages {
         match m.content {
             MessageContent::Text(t) => chat_msgs.push(ChatMessage {
@@ -215,6 +220,35 @@ async fn chat_completions(
                                     text_acc.push_str(placeholder);
                                 }
                                 Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+                            }
+                        }
+                        ContentPart::InputAudio { input_audio } => {
+                            match decode_audio_source(&input_audio.data) {
+                                Ok(bytes) => {
+                                    audios.push(bytes);
+                                }
+                                Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+                            }
+                        }
+                        ContentPart::VideoUrl { video_url } => {
+                            if let Some(frames_src) = video_url.frames {
+                                let mut frame_bytes = Vec::with_capacity(frames_src.len());
+                                for fsrc in &frames_src {
+                                    match decode_image_source(fsrc) {
+                                        Ok(b) => frame_bytes.push(b),
+                                        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+                                    }
+                                }
+                                videos.push(frame_bytes);
+                                text_acc.push_str(placeholder);
+                            } else if let Some(u) = video_url.url {
+                                match decode_image_source(&u) {
+                                    Ok(b) => {
+                                        videos.push(vec![b]);
+                                        text_acc.push_str(placeholder);
+                                    }
+                                    Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+                                }
                             }
                         }
                     }
@@ -286,6 +320,8 @@ async fn chat_completions(
                     tools: req.tools.clone(),
                 },
                 images: images.clone(),
+                audios: audios.clone(),
+                videos: videos.clone(),
                 sampling: sp,
             }) {
                 Ok(r) => rxs.push(r),
@@ -360,6 +396,8 @@ async fn chat_completions(
             tools: req.tools,
         },
         images,
+        audios,
+        videos,
         sampling: base_sampling,
     }) {
         Ok(r) => r,
@@ -612,6 +650,7 @@ async fn completions(
                 prompt: PromptInput::RawText(req.prompt.clone()),
                 images: Vec::new(),
                 sampling: sp,
+                ..Default::default()
             }) {
                 Ok(r) => rxs.push(r),
                 Err(rinfer_core::RinferError::InvalidArgument(m)) => {
@@ -671,6 +710,7 @@ async fn completions(
         prompt: PromptInput::RawText(req.prompt),
         images: Vec::new(),
         sampling: base_sampling,
+        ..Default::default()
     }) {
         Ok(r) => r,
         Err(rinfer_core::RinferError::InvalidArgument(m)) => {
@@ -915,6 +955,7 @@ async fn responses_api(
         },
         images,
         sampling,
+        ..Default::default()
     }) {
         Ok(r) => r,
         Err(rinfer_core::RinferError::InvalidArgument(m)) => {
@@ -1082,6 +1123,7 @@ async fn create_batch(
                 prompt: PromptInput::RawText(prompt_txt),
                 images: Vec::new(),
                 sampling: sp,
+                ..Default::default()
             }) {
                 Ok(mut rx) => {
                     let mut text = String::new();
@@ -1436,4 +1478,219 @@ async fn score_endpoint(State(st): State<AppState>, Json(req): Json<ScoreRequest
         },
     })
     .into_response()
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> {
+    if needle.is_empty() || start + needle.len() > haystack.len() {
+        return None;
+    }
+    haystack[start..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|pos| start + pos)
+}
+
+#[derive(Default)]
+struct ParsedAudioUpload {
+    audio_bytes: Vec<u8>,
+    language: Option<String>,
+    prompt: Option<String>,
+    response_format: Option<String>,
+    temperature: Option<f32>,
+}
+
+fn parse_multipart_audio_fields(
+    content_type: &str,
+    body: &[u8],
+) -> Result<ParsedAudioUpload, String> {
+    let boundary = content_type
+        .split(';')
+        .find_map(|p| {
+            let t = p.trim();
+            t.strip_prefix("boundary=")
+                .map(|b| b.trim_matches('"').to_string())
+        })
+        .ok_or_else(|| "missing multipart boundary".to_string())?;
+    let marker = format!("--{boundary}").into_bytes();
+    let mut out = ParsedAudioUpload::default();
+    let mut pos = find_bytes(body, &marker, 0).ok_or_else(|| "boundary not found".to_string())?;
+    pos += marker.len();
+
+    while pos < body.len() {
+        if body[pos..].starts_with(b"--") {
+            break;
+        }
+        if body[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        } else if body[pos..].starts_with(b"\n") {
+            pos += 1;
+        }
+        let header_end = find_bytes(body, b"\r\n\r\n", pos)
+            .map(|p| (p, 4))
+            .or_else(|| find_bytes(body, b"\n\n", pos).map(|p| (p, 2)))
+            .ok_or_else(|| "malformed multipart part header".to_string())?;
+        let hdr_str = String::from_utf8_lossy(&body[pos..header_end.0]);
+        let content_start = header_end.0 + header_end.1;
+        let next_boundary = find_bytes(body, &marker, content_start)
+            .ok_or_else(|| "unterminated multipart part".to_string())?;
+        let mut content_end = next_boundary;
+        if content_end >= 2 && &body[content_end - 2..content_end] == b"\r\n" {
+            content_end -= 2;
+        } else if content_end >= 1 && body[content_end - 1] == b'\n' {
+            content_end -= 1;
+        }
+        let part_bytes = &body[content_start..content_end];
+
+        let field_name = hdr_str
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("content-disposition:"))
+            .and_then(|l| {
+                l.split(';').find_map(|seg| {
+                    let s = seg.trim();
+                    s.strip_prefix("name=")
+                        .map(|n| n.trim_matches('"').to_string())
+                })
+            });
+
+        match field_name.as_deref() {
+            Some("file") => out.audio_bytes = part_bytes.to_vec(),
+            Some("language") => {
+                out.language = Some(String::from_utf8_lossy(part_bytes).trim().to_string())
+            }
+            Some("prompt") => {
+                out.prompt = Some(String::from_utf8_lossy(part_bytes).trim().to_string())
+            }
+            Some("response_format") => {
+                out.response_format = Some(String::from_utf8_lossy(part_bytes).trim().to_string())
+            }
+            Some("temperature") => {
+                out.temperature = String::from_utf8_lossy(part_bytes).trim().parse().ok();
+            }
+            _ => {}
+        }
+        pos = next_boundary + marker.len();
+    }
+
+    if out.audio_bytes.is_empty() {
+        return Err("multipart body missing 'file' field".to_string());
+    }
+    Ok(out)
+}
+
+async fn handle_audio_endpoint(
+    st: AppState,
+    headers: HeaderMap,
+    body: Bytes,
+    is_translation: bool,
+) -> Response {
+    let ct = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json");
+
+    let parsed = if ct.to_ascii_lowercase().contains("multipart/form-data") {
+        match parse_multipart_audio_fields(ct, &body) {
+            Ok(p) => p,
+            Err(m) => return err_resp(StatusCode::BAD_REQUEST, m),
+        }
+    } else {
+        let req: TranscriptionJsonRequest = match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("invalid request: {e}")),
+        };
+        let audio_bytes = match decode_audio_source(&req.file_base64) {
+            Ok(b) => b,
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+        };
+        ParsedAudioUpload {
+            audio_bytes,
+            language: req.language,
+            prompt: req.prompt,
+            response_format: req.response_format,
+            temperature: req.temperature,
+        }
+    };
+
+    let samples = match decode_wav_mono_16k(&parsed.audio_bytes) {
+        Ok(s) => s,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let duration = samples.len() as f32 / 16_000.0;
+    let language = if is_translation {
+        "english".to_string()
+    } else {
+        parsed.language.unwrap_or_else(|| "en".to_string())
+    };
+    let task_prompt = if is_translation {
+        format!(
+            "<|startoftranscript|><|translate|>{}",
+            parsed.prompt.unwrap_or_default()
+        )
+    } else {
+        format!(
+            "<|startoftranscript|><|transcribe|>{}",
+            parsed.prompt.unwrap_or_default()
+        )
+    };
+
+    let mut rx = match st.engine.submit(GenerateRequest {
+        prompt: PromptInput::RawText(task_prompt),
+        images: Vec::new(),
+        audios: vec![parsed.audio_bytes],
+        videos: Vec::new(),
+        sampling: SamplingParams {
+            temperature: parsed.temperature.unwrap_or(0.0),
+            max_tokens: 128,
+            ..Default::default()
+        },
+    }) {
+        Ok(r) => r,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+
+    let mut text = String::new();
+    while let Some(d) = rx.recv().await {
+        text.push_str(&d.text);
+        if d.finish_reason.is_some() {
+            break;
+        }
+    }
+
+    match parsed.response_format.as_deref() {
+        Some("text") => (StatusCode::OK, text).into_response(),
+        Some("verbose_json") => Json(TranscriptionResponse {
+            text,
+            task: Some(if is_translation {
+                "translate"
+            } else {
+                "transcribe"
+            }),
+            language: Some(language),
+            duration: Some(duration),
+        })
+        .into_response(),
+        _ => Json(TranscriptionResponse {
+            text,
+            task: None,
+            language: None,
+            duration: None,
+        })
+        .into_response(),
+    }
+}
+
+async fn audio_transcriptions_endpoint(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle_audio_endpoint(st, headers, body, false).await
+}
+
+async fn audio_translations_endpoint(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle_audio_endpoint(st, headers, body, true).await
 }

@@ -19,7 +19,7 @@ pub use linear::{load_linear, try_fuse_linears, Linear, ParallelMode, WeightKind
 pub use lora::{apply_lora_sgmv, LoadedLoraAdapter, LoraPair, LoraRegistry};
 pub use registry::{classify_model, supported_families, ArchitectureFamily, ModelFamilyInfo};
 pub use traits::{
-    DiffusionPipeline, EncodedVision, ForwardBatch, GeneratedImage, ImageGenRequest, TextModel,
-    VisionEncoder,
+    AudioEncoder, DiffusionPipeline, EncodedAudio, EncodedVision, ForwardBatch, GeneratedImage,
+    ImageGenRequest, TextModel, VisionEncoder,
 };
 pub use transformer::DecoderTransformer;

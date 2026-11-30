@@ -155,7 +155,7 @@ pub fn smart_resize(
     (w_bar, h_bar)
 }
 
-/// Decodes and preprocesses an image into normalized RGB patches `[num_patches, C * temporal * ps * ps]`.
+/// Decodes and preprocesses a single image into normalized RGB patches `[num_patches, C * temporal * ps * ps]`.
 pub fn preprocess_image_patches(
     bytes: &[u8],
     patch_size: usize,
@@ -166,9 +166,38 @@ pub fn preprocess_image_patches(
     mean: [f32; 3],
     std: [f32; 3],
 ) -> Result<PreprocessedImage> {
-    let img = image::load_from_memory(bytes)
+    preprocess_video_patches(
+        &[bytes.to_vec()],
+        patch_size,
+        temporal_patch_size,
+        spatial_merge_size,
+        min_pixels,
+        max_pixels,
+        mean,
+        std,
+    )
+}
+
+/// Decodes and preprocesses 1 or more video frames into spatiotemporal patches
+/// with `grid_t = frames.len().div_ceil(temporal_patch_size.max(1))` in spatial-merge-grouped order.
+pub fn preprocess_video_patches(
+    frames: &[Vec<u8>],
+    patch_size: usize,
+    temporal_patch_size: usize,
+    spatial_merge_size: usize,
+    min_pixels: usize,
+    max_pixels: usize,
+    mean: [f32; 3],
+    std: [f32; 3],
+) -> Result<PreprocessedImage> {
+    if frames.is_empty() {
+        return Err(RinferError::InvalidArgument(
+            "video frame list must not be empty".into(),
+        ));
+    }
+    let first_img = image::load_from_memory(&frames[0])
         .map_err(|e| RinferError::InvalidArgument(format!("invalid image bytes: {e}")))?;
-    let (orig_w, orig_h) = img.dimensions();
+    let (orig_w, orig_h) = first_img.dimensions();
     let factor = patch_size * spatial_merge_size.max(1);
     let (w, h) = smart_resize(
         orig_w as usize,
@@ -177,32 +206,54 @@ pub fn preprocess_image_patches(
         min_pixels,
         max_pixels,
     );
-    let resized = img.resize_exact(w as u32, h as u32, FilterType::CatmullRom);
-    let rgb = resized.to_rgb8();
 
+    let mut rgb_frames = Vec::with_capacity(frames.len());
+    let mut combined_hash_bytes = Vec::new();
+    for (idx, fbytes) in frames.iter().enumerate() {
+        combined_hash_bytes.extend_from_slice(&hash_image_bytes(fbytes).to_le_bytes());
+        let img = if idx == 0 {
+            first_img.clone()
+        } else {
+            image::load_from_memory(fbytes)
+                .map_err(|e| RinferError::InvalidArgument(format!("invalid frame {idx}: {e}")))?
+        };
+        rgb_frames.push(
+            img.resize_exact(w as u32, h as u32, FilterType::CatmullRom)
+                .to_rgb8(),
+        );
+    }
+
+    let tps = temporal_patch_size.max(1);
+    while rgb_frames.len() % tps != 0 {
+        if let Some(last) = rgb_frames.last().cloned() {
+            rgb_frames.push(last);
+        }
+    }
+    let grid_t = (rgb_frames.len() / tps).max(1);
     let grid_h = h / patch_size;
     let grid_w = w / patch_size;
     let merge = spatial_merge_size.max(1);
-    let patch_dim = 3 * temporal_patch_size * patch_size * patch_size;
-    let mut pixels_f32 = Vec::with_capacity(grid_h * grid_w * patch_dim);
+    let patch_dim = 3 * tps * patch_size * patch_size;
+    let mut pixels_f32 = Vec::with_capacity(grid_t * grid_h * grid_w * patch_dim);
 
-    // Emit patches in spatial-merge-grouped order: (gh/merge, gw/merge, mh, mw)
-    // matching Qwen2.5-VL / Qwen3-VL PatchMerger order!
     let mh_blocks = grid_h / merge;
     let mw_blocks = grid_w / merge;
-    for bh in 0..mh_blocks {
-        for bw in 0..mw_blocks {
-            for mh in 0..merge {
-                for mw in 0..merge {
-                    let py = (bh * merge + mh) * patch_size;
-                    let px = (bw * merge + mw) * patch_size;
-                    for _t in 0..temporal_patch_size {
-                        for c in 0..3 {
-                            for dy in 0..patch_size {
-                                for dx in 0..patch_size {
-                                    let p = rgb.get_pixel((px + dx) as u32, (py + dy) as u32);
-                                    let v = (p[c] as f32 / 255.0 - mean[c]) / std[c];
-                                    pixels_f32.push(v);
+    for gt_idx in 0..grid_t {
+        for bh in 0..mh_blocks {
+            for bw in 0..mw_blocks {
+                for mh in 0..merge {
+                    for mw in 0..merge {
+                        let py = (bh * merge + mh) * patch_size;
+                        let px = (bw * merge + mw) * patch_size;
+                        for dt in 0..tps {
+                            let rgb = &rgb_frames[gt_idx * tps + dt];
+                            for c in 0..3 {
+                                for dy in 0..patch_size {
+                                    for dx in 0..patch_size {
+                                        let p = rgb.get_pixel((px + dx) as u32, (py + dy) as u32);
+                                        let v = (p[c] as f32 / 255.0 - mean[c]) / std[c];
+                                        pixels_f32.push(v);
+                                    }
                                 }
                             }
                         }
@@ -214,9 +265,9 @@ pub fn preprocess_image_patches(
 
     Ok(PreprocessedImage {
         pixels_f32,
-        grid_thw: [1, grid_h, grid_w],
+        grid_thw: [grid_t, grid_h, grid_w],
         width: w,
         height: h,
-        mm_hash: hash_image_bytes(bytes),
+        mm_hash: hash_image_bytes(&combined_hash_bytes),
     })
 }

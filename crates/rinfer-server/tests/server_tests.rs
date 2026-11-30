@@ -1123,3 +1123,157 @@ async fn test_m4_embeddings_rerank_score_pooling_endpoints() {
         .unwrap();
     assert_eq!(r_dec.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn test_m5_audio_transcription_and_video_url_http() {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+    use rinfer_vision::{
+        encode_wav_pcm16, QwenVlVisionConfig, QwenVlVisionEncoder, VisionModel, WhisperAudioConfig,
+        WhisperAudioEncoder,
+    };
+    use std::io::Cursor;
+
+    let mut eng = build_test_engine();
+    let h = eng.handle.model_config.as_ref().unwrap().hidden_size;
+    let cpu = CpuBackend::new();
+
+    let acfg = WhisperAudioConfig {
+        num_mel_bins: 80,
+        d_model: 32,
+        encoder_layers: 1,
+        encoder_attention_heads: 4,
+        encoder_ffn_dim: 64,
+        max_source_positions: 256,
+        out_hidden_size: Some(h),
+    };
+    let audio_enc = Arc::new(WhisperAudioEncoder::from_synthetic(acfg, &cpu, DType::F32).unwrap());
+
+    let vcfg = QwenVlVisionConfig {
+        depth: 1,
+        hidden_size: 32,
+        intermediate_size: 64,
+        num_heads: 4,
+        out_hidden_size: h,
+        in_chans: 3,
+        patch_size: 14,
+        temporal_patch_size: 2,
+        spatial_merge_size: 2,
+        hidden_act: "silu".into(),
+        fullatt_block_indexes: vec![0],
+        window_size: 28,
+    };
+    let vis_enc = Arc::new(VisionModel::QwenVl(
+        QwenVlVisionEncoder::from_synthetic(vcfg, &cpu, DType::F32).unwrap(),
+    ));
+
+    eng.handle.audio = Some(audio_enc);
+    eng.handle.vision = Some(vis_enc);
+    let app = build_router(eng.handle.clone());
+
+    let samples: Vec<f32> = (0..1600)
+        .map(|i| (2.0 * std::f32::consts::PI * 300.0 * (i as f32) / 16_000.0).sin() * 0.4)
+        .collect();
+    let wav = encode_wav_pcm16(&samples, 16_000);
+    let wav_b64 = BASE64.encode(&wav);
+
+    // 1. /v1/audio/transcriptions via multipart/form-data
+    let boundary = "----rinferboundary123";
+    let mut mp_body = Vec::new();
+    mp_body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    mp_body.extend_from_slice(
+        b"Content-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\nContent-Type: audio/wav\r\n\r\n",
+    );
+    mp_body.extend_from_slice(&wav);
+    mp_body.extend_from_slice(format!("\r\n--{boundary}\r\n").as_bytes());
+    mp_body.extend_from_slice(
+        b"Content-Disposition: form-data; name=\"response_format\"\r\n\r\nverbose_json",
+    );
+    mp_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let r_tr = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/audio/transcriptions")
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(mp_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_tr.status(), StatusCode::OK);
+    let trv: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(r_tr.into_body(), 1 << 20).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(trv["task"], "transcribe");
+    assert!(trv["duration"].as_f64().unwrap() > 0.05);
+
+    // 2. /v1/audio/translations via JSON
+    let r_tl = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/audio/translations")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "file_base64": wav_b64,
+                        "response_format": "verbose_json"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_tl.status(), StatusCode::OK);
+    let tlv: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(r_tl.into_body(), 1 << 20).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tlv["task"], "translate");
+
+    // 3. Chat completion with input_audio + multi-frame video_url
+    let mut img = image::RgbImage::new(56, 56);
+    for px in img.pixels_mut() {
+        *px = image::Rgb([100, 150, 200]);
+    }
+    let mut png = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let img_data_url = format!("data:image/png;base64,{}", BASE64.encode(png.into_inner()));
+
+    let r_mm = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "messages": [{
+                            "role": "user",
+                            "content": [
+                                {"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}},
+                                {"type": "video_url", "video_url": {"frames": [img_data_url, img_data_url, img_data_url]}},
+                                {"type": "text", "text": "hello world"}
+                            ]
+                        }],
+                        "max_tokens": 3,
+                        "temperature": 0.0
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_mm.status(), StatusCode::OK);
+}
