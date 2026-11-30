@@ -14,7 +14,9 @@ cuda = ["rinfer-cuda/cuda", "rinfer-engine/cuda"]
 nccl = ["cuda", "rinfer-cuda/nccl", "rinfer-engine/nccl"]
 
 [dependencies]
+bytemuck.workspace = true
 clap.workspace = true
+half.workspace = true
 rinfer-core.workspace = true
 rinfer-cpu.workspace = true
 rinfer-cuda.workspace = true

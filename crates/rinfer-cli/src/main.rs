@@ -1,3 +1,4 @@
+mod bench;
 use clap::{Parser, Subcommand};
 use rinfer_core::{DType, DeviceId, Result, RinferError};
 use rinfer_diffusion::{DiffusionEngine, SchedulerKind};
@@ -157,9 +158,11 @@ enum Command {
         #[arg(long, default_value_t = 8.0)]
         kv_offload_max_gb: f64,
     },
-    /// Benchmark TTFT, prefill/decode tok/s, and concurrency scaling
+    /// Benchmark micro-kernels (--mode micro) or end-to-end TTFT/decode/concurrency (--mode sweep|e2e|all)
     Bench {
-        model: String,
+        model: Option<String>,
+        #[arg(long, default_value = "sweep")]
+        mode: String,
         #[arg(long, default_value_t = 256)]
         prompt_len: usize,
         #[arg(long, default_value_t = 64)]
@@ -186,6 +189,18 @@ enum Command {
         speculative_model: Option<String>,
         #[arg(long, default_value_t = 4)]
         num_speculative_tokens: usize,
+        #[arg(long)]
+        max_kv_blocks: Option<usize>,
+        #[arg(long, default_value_t = 3)]
+        trials: usize,
+        #[arg(long, default_value_t = 1)]
+        warmup: usize,
+        #[arg(long, default_value_t = 5)]
+        micro_warmup: usize,
+        #[arg(long, default_value_t = 50)]
+        micro_iters: usize,
+        #[arg(long, default_value_t = false)]
+        download: bool,
     },
     /// Inspect model architecture, weights, quantization scheme, and memory footprint
     Inspect { model: String },
@@ -792,6 +807,7 @@ async fn real_main() -> Result<()> {
         }
         Command::Bench {
             model,
+            mode,
             prompt_len,
             gen_len,
             concurrency,
@@ -805,10 +821,36 @@ async fn real_main() -> Result<()> {
             speculative_method,
             speculative_model,
             num_speculative_tokens,
+            max_kv_blocks,
+            trials,
+            warmup,
+            micro_warmup,
+            micro_iters,
+            download,
         } => {
             let _ = dp;
             let dev = parse_device(&device)?;
             let kv_dt = parse_kv_dtype(&kv_dtype)?;
+            if !mode.eq_ignore_ascii_case("sweep") {
+                return bench::cmd_bench(
+                    &mode,
+                    model,
+                    dev,
+                    kv_dt,
+                    max_kv_blocks,
+                    trials,
+                    warmup,
+                    micro_warmup,
+                    micro_iters,
+                    download,
+                )
+                .await;
+            }
+            let model = model.ok_or_else(|| {
+                RinferError::InvalidArgument(
+                    "<MODEL> is required for `rinfer bench` unless `--mode micro` is passed".into(),
+                )
+            })?;
             let spec = parse_speculative(
                 &speculative_method,
                 speculative_model,
@@ -821,6 +863,7 @@ async fn real_main() -> Result<()> {
                 enable_prefix_cache: false,
                 parallel: build_parallel(dev, tp, pp, ep, 0, 1, None, devices.as_deref())?,
                 speculative: spec,
+                auto_download: download,
                 ..Default::default()
             };
             let engine = InferenceEngine::load(eng_cfg)?;

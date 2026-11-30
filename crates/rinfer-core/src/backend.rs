@@ -80,6 +80,15 @@ impl StepHandle for SyncStepHandle {
     }
 }
 
+/// Host-known per-step attention bounds pushed once per step before layer kernels run,
+/// allowing backends like CUDA to skip per-layer GPU-to-CPU reads.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StepAttentionHints {
+    pub decode_max_ctx: Option<usize>,
+    pub prefill_max_q_len: Option<usize>,
+    pub prefill_num_seqs: Option<usize>,
+}
+
 /// Core hardware abstraction implemented by CPU, Metal, and CUDA backends.
 pub trait ComputeBackend: Send + Sync {
     fn as_any(&self) -> &dyn std::any::Any;
@@ -104,6 +113,9 @@ pub trait ComputeBackend: Send + Sync {
         self.end_step_and_sync()?;
         Ok(Box::new(SyncStepHandle))
     }
+
+    /// Provides host-known bounds for the current forward step before layer execution.
+    fn set_step_attention_hints(&self, _hints: StepAttentionHints) {}
 
     // ---- Memory operations ----
     fn alloc(&self, shape: Shape, dtype: DType) -> Result<Tensor>;

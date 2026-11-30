@@ -1854,6 +1854,35 @@ impl DecoderTransformer {
         let sp = scratch_guard.slots[slot].as_ref().unwrap();
 
         b.begin_step()?;
+        let decode_max_ctx = if d_seqs > 0 {
+            Some(
+                batch
+                    .decode_context_lens
+                    .iter()
+                    .copied()
+                    .max()
+                    .unwrap_or(0)
+                    .max(0) as usize,
+            )
+        } else {
+            None
+        };
+        let (prefill_max_q_len, prefill_num_seqs) = if p_toks > 0 {
+            let max_q = batch
+                .prefill_query_start_loc
+                .windows(2)
+                .map(|w| (w[1] - w[0]).max(0) as usize)
+                .max()
+                .unwrap_or(0);
+            (Some(max_q), Some(batch.prefill_seq_lens.len()))
+        } else {
+            (None, None)
+        };
+        b.set_step_attention_hints(rinfer_core::StepAttentionHints {
+            decode_max_ctx,
+            prefill_max_q_len,
+            prefill_num_seqs,
+        });
 
         // Prepare reusable host->device buffers BEFORE graph capture/replay
         let mut hidden = sp.hidden_buf.slice_outer(0, t)?;

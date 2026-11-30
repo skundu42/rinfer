@@ -10,7 +10,8 @@ mod cuda_backend {
     use cudarc::driver::{CudaEvent, DevicePtr, LaunchConfig, PushKernelArg};
     use rinfer_core::{
         ComputeBackend, Conv2dParams, DType, DeviceBuffer, DeviceId, QuantizedTensor, Result,
-        RinferError, RopeConfig, RopeStyle, Shape, StepHandle, SyncStepHandle, Tensor,
+        RinferError, RopeConfig, RopeStyle, Shape, StepAttentionHints, StepHandle, SyncStepHandle,
+        Tensor,
     };
     use std::sync::Arc;
 
@@ -458,6 +459,10 @@ mod cuda_backend {
                 })),
                 None => Ok(Box::new(SyncStepHandle)),
             }
+        }
+
+        fn set_step_attention_hints(&self, hints: StepAttentionHints) {
+            *self.rt.step_attn_hints.lock() = hints;
         }
 
         fn alloc(&self, shape: Shape, dtype: DType) -> Result<Tensor> {
@@ -1957,6 +1962,8 @@ mod cuda_backend {
             let (ks, vs) = kv_scale.unwrap_or((1.0, 1.0));
             let max_ctx = if self.rt.is_capturing() {
                 0usize
+            } else if let Some(m) = self.rt.step_attn_hints.lock().decode_max_ctx {
+                m
             } else {
                 let ctx_b = self.copy_to_host(context_lens)?;
                 let ctx_slice: &[i32] = bytemuck::cast_slice(&ctx_b);
@@ -2131,10 +2138,9 @@ mod cuda_backend {
             let block_size = k_cache.shape.dim(2)? as u32;
             let max_num_blocks = block_tables.shape.dim(1)? as u32;
 
-            let qs_b = self.copy_to_host(query_start_loc)?;
-            let sl_b = self.copy_to_host(seq_lens)?;
-            let q_starts: &[i32] = bytemuck::cast_slice(&qs_b);
-            let s_lens: &[i32] = bytemuck::cast_slice(&sl_b);
+            let num_seqs = seq_lens.shape.dim(0)?;
+            let q_starts_len = query_start_loc.shape.dim(0)?;
+            let hint_max_q = self.rt.step_attn_hints.lock().prefill_max_q_len;
             let sw = sliding_window.unwrap_or(0) as u32;
             let cap = logit_softcap.unwrap_or(0.0);
             let (ks, vs) = kv_scale.unwrap_or((1.0, 1.0));
@@ -2147,14 +2153,10 @@ mod cuda_backend {
             if !self.rt.is_capturing()
                 && total_q >= 16
                 && matches!(head_dim, 64 | 128)
-                && q_starts.len() == s_lens.len() + 1
-                && !s_lens.is_empty()
+                && q_starts_len == num_seqs + 1
+                && num_seqs > 0
             {
-                let max_q_len = q_starts
-                    .windows(2)
-                    .map(|w| (w[1] - w[0]).max(0) as u32)
-                    .max()
-                    .unwrap_or(0);
+                let max_q_len = hint_max_q.unwrap_or(total_q) as u32;
                 if max_q_len > 0 {
                     let f = self.rt.func("flash_attention_prefill_tc")?;
                     let (qp, kcp, vcp, btp, qsp, slp, op) = (
@@ -2166,9 +2168,9 @@ mod cuda_backend {
                         cuda_ptr(seq_lens)?,
                         cuda_ptr(out)?,
                     );
-                    let num_seqs = s_lens.len() as u32;
+                    let num_seqs_u = num_seqs as u32;
                     let cfg = LaunchConfig {
-                        grid_dim: (num_q_heads, max_q_len.div_ceil(64), num_seqs),
+                        grid_dim: (num_q_heads, max_q_len.div_ceil(64), num_seqs_u),
                         block_dim: (32, 4, 1),
                         shared_mem_bytes: 0,
                     };
@@ -2183,7 +2185,7 @@ mod cuda_backend {
                             .arg(&qsp)
                             .arg(&slp)
                             .arg(&op)
-                            .arg(&num_seqs)
+                            .arg(&num_seqs_u)
                             .arg(&num_q_heads)
                             .arg(&num_kv_heads)
                             .arg(&head_dim)
@@ -2204,34 +2206,43 @@ mod cuda_backend {
                 }
             }
 
-            let mut tok_seq_pos = vec![0u32; total_q * 2];
-            for (seq, &total_ctx) in s_lens.iter().enumerate() {
-                let q0 = q_starts[seq] as usize;
-                let q1 = q_starts[seq + 1] as usize;
-                let q_len = q1 - q0;
-                let prefix_len = (total_ctx as usize).saturating_sub(q_len);
-                for off in 0..q_len {
-                    let t = q0 + off;
-                    tok_seq_pos[t * 2] = seq as u32;
-                    tok_seq_pos[t * 2 + 1] = (prefix_len + off) as u32;
+            let meta = self.alloc(Shape::from_dims(&[total_q, 2]), DType::U32)?;
+            let f_meta = self.rt.func("build_prefill_tok_seq_pos_kernel")?;
+            let (qsp, slp, mp) = (
+                cuda_ptr(query_start_loc)?,
+                cuda_ptr(seq_lens)?,
+                cuda_ptr(&meta)?,
+            );
+            let num_seqs_u = num_seqs as u32;
+            let total_qu = total_q as u32;
+            if num_seqs_u > 0 {
+                let cfg_meta = LaunchConfig {
+                    grid_dim: (num_seqs_u, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                unsafe {
+                    self.rt
+                        .stream
+                        .launch_builder(&f_meta)
+                        .arg(&qsp)
+                        .arg(&slp)
+                        .arg(&mp)
+                        .arg(&num_seqs_u)
+                        .arg(&total_qu)
+                        .launch(cfg_meta)
                 }
+                .map_err(|e| RinferError::BackendError(format!("cuda build_prefill_tok_seq_pos: {e:?}")))?;
             }
-            let meta = self.from_host_bytes(
-                bytemuck::cast_slice(&tok_seq_pos),
-                Shape::from_dims(&[total_q, 2]),
-                DType::U32,
-            )?;
 
             let f = self.rt.func("paged_attention_prefill")?;
-            let (qp, kcp, vcp, btp, mp, op) = (
+            let (qp, kcp, vcp, btp, op) = (
                 cuda_ptr(q)?,
                 cuda_ptr(k_cache)?,
                 cuda_ptr(v_cache)?,
                 cuda_ptr(block_tables)?,
-                cuda_ptr(&meta)?,
                 cuda_ptr(out)?,
             );
-            let total_qu = total_q as u32;
             let cfg = LaunchConfig {
                 grid_dim: (num_q_heads, total_qu, 1),
                 block_dim: (32, 1, 1),

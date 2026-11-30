@@ -6,7 +6,8 @@ pub mod error;
 pub mod shape;
 
 pub use backend::{
-    ComputeBackend, Conv2dParams, RopeConfig, RopeScaling, RopeStyle, StepHandle, SyncStepHandle,
+    ComputeBackend, Conv2dParams, RopeConfig, RopeScaling, RopeStyle, StepAttentionHints,
+    StepHandle, SyncStepHandle,
 };
 pub use comm::{Communicator, LocalChannelComm, SingleDeviceComm, TcpCommunicator};
 pub use device::{BufferPool, DeviceBuffer, DeviceId, QuantizedTensor, RawBuffer, Tensor};

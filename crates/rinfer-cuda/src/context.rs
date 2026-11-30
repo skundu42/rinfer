@@ -8,7 +8,9 @@ mod cuda_ctx {
     };
     use cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions, Ptx};
     use parking_lot::Mutex;
-    use rinfer_core::{BufferPool, DeviceId, RawBuffer, Result, RinferError, Tensor};
+    use rinfer_core::{
+        BufferPool, DeviceId, RawBuffer, Result, RinferError, StepAttentionHints, Tensor,
+    };
     use std::any::Any;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -134,6 +136,7 @@ mod cuda_ctx {
         pub pool: Arc<BufferPool<CudaRawAlloc>>,
         pub decode_graphs: DecodeGraphCache,
         pub marlin_cache: crate::marlin::MarlinWeightCache,
+        pub step_attn_hints: Mutex<StepAttentionHints>,
         modules: Vec<Arc<CudaModule>>,
         funcs: Mutex<HashMap<&'static str, CudaFunction>>,
         step_depth: Mutex<usize>,
@@ -233,6 +236,7 @@ mod cuda_ctx {
                 pool: Arc::new(BufferPool::new(pool_budget)),
                 decode_graphs: DecodeGraphCache::default(),
                 marlin_cache: crate::marlin::MarlinWeightCache::default(),
+                step_attn_hints: Mutex::new(StepAttentionHints::default()),
                 modules,
                 funcs: Mutex::new(HashMap::new()),
                 step_depth: Mutex::new(0),
@@ -265,6 +269,7 @@ mod cuda_ctx {
                 *d -= 1;
             }
             if *d == 0 {
+                *self.step_attn_hints.lock() = StepAttentionHints::default();
                 self.stream
                     .synchronize()
                     .map_err(|e| RinferError::BackendError(format!("CUDA sync: {e:?}")))?;
@@ -279,6 +284,7 @@ mod cuda_ctx {
                 *d -= 1;
             }
             if *d == 0 {
+                *self.step_attn_hints.lock() = StepAttentionHints::default();
                 let ev = self
                     .stream
                     .record_event(None)

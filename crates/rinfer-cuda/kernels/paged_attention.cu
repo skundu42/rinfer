@@ -1241,3 +1241,30 @@ extern "C" __global__ void flash_attention_prefill_tc(
     }
 #endif
 }
+
+extern "C" __global__ void build_prefill_tok_seq_pos_kernel(
+    const int* query_start_loc,
+    const int* seq_lens,
+    uint32_t* tok_seq_pos,
+    uint32_t num_seqs,
+    uint32_t total_q
+) {
+    uint32_t seq = blockIdx.x;
+    if (seq >= num_seqs) return;
+    int q0_i = query_start_loc[seq];
+    int q1_i = query_start_loc[seq + 1u];
+    int ctx_i = seq_lens[seq];
+    uint32_t q0 = q0_i > 0 ? (uint32_t)q0_i : 0u;
+    uint32_t q1 = q1_i > 0 ? (uint32_t)q1_i : 0u;
+    if (q1 <= q0) return;
+    uint32_t q_len = q1 - q0;
+    uint32_t total_ctx = ctx_i > 0 ? (uint32_t)ctx_i : 0u;
+    uint32_t prefix_len = (total_ctx >= q_len) ? (total_ctx - q_len) : 0u;
+    for (uint32_t off = threadIdx.x; off < q_len; off += blockDim.x) {
+        uint32_t t = q0 + off;
+        if (t < total_q) {
+            tok_seq_pos[t * 2u] = seq;
+            tok_seq_pos[t * 2u + 1u] = prefix_len + off;
+        }
+    }
+}
