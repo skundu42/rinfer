@@ -377,8 +377,44 @@ impl InferenceEngine {
                         .requests_waiting
                         .store(scheduler.waiting.len() as u64, Ordering::Relaxed);
 
-                    let logits = match executor.forward_batch(&step.batch) {
-                        Ok(l) => l,
+                    let all_greedy = !step.output_seq_ids.is_empty()
+                        && step.output_seq_ids.iter().all(|sid| {
+                            scheduler
+                                .running
+                                .iter()
+                                .find(|s| s.seq_id == *sid)
+                                .map(|s| {
+                                    s.params.temperature <= 0.0
+                                        && (s.params.repetition_penalty - 1.0).abs() < 1e-6
+                                        && s.params.frequency_penalty == 0.0
+                                        && s.params.presence_penalty == 0.0
+                                })
+                                .unwrap_or(false)
+                        });
+
+                    let sampled_ids: Result<Vec<u32>> = if all_greedy {
+                        executor.forward_batch_greedy(&step.batch)
+                    } else {
+                        executor.forward_batch(&step.batch).map(|logits| {
+                            step.output_seq_ids
+                                .iter()
+                                .enumerate()
+                                .map(|(out_i, sid)| {
+                                    let row = &logits[out_i * vocab_size..(out_i + 1) * vocab_size];
+                                    if let Some(seq) =
+                                        scheduler.running.iter_mut().find(|s| s.seq_id == *sid)
+                                    {
+                                        sample_next_token(row, &seq.params, &mut seq.sampler)
+                                    } else {
+                                        0
+                                    }
+                                })
+                                .collect()
+                        })
+                    };
+
+                    let sampled_ids = match sampled_ids {
+                        Ok(ids) => ids,
                         Err(e) => {
                             tracing::error!("forward_batch error: {e}");
                             for seq in scheduler.running.drain(..) {
@@ -408,15 +444,17 @@ impl InferenceEngine {
                         }
                     }
 
-                    // Sample next token for each sequence producing an output logit
+                    // Apply sampled next token for each sequence producing an output logit
                     let mut finished_ids = Vec::new();
                     for (out_i, sid) in step.output_seq_ids.iter().enumerate() {
-                        let row = &logits[out_i * vocab_size..(out_i + 1) * vocab_size];
+                        let next_tok = sampled_ids[out_i];
                         let Some(seq) = scheduler.running.iter_mut().find(|s| s.seq_id == *sid)
                         else {
                             continue;
                         };
-                        let next_tok = sample_next_token(row, &seq.params, &mut seq.sampler);
+                        if all_greedy {
+                            seq.sampler.record_token(next_tok);
+                        }
                         let now = std::time::Instant::now();
                         let ttft_ms = if seq.first_token_at.is_none() {
                             seq.first_token_at = Some(now);

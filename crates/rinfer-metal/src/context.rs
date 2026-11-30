@@ -138,24 +138,29 @@ mod macos {
                 RinferError::BackendError("failed to create MTLCommandQueue".into())
             })?;
 
-            // Write embedded metallib to temp file and load via newLibraryWithURL
+            // Write embedded metallib to unique temp file and load via newLibraryWithURL
+            static LIB_COUNTER: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let seq = LIB_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let tmp_path = std::env::temp_dir().join(format!(
-                "rinfer_{}_{}.metallib",
+                "rinfer_{}_{}_{}.metallib",
                 std::process::id(),
+                seq,
                 METALLIB_BYTES.len()
             ));
             std::fs::write(&tmp_path, METALLIB_BYTES)?;
             let ns_path = NSString::from_str(tmp_path.to_str().unwrap());
             let url = NSURL::fileURLWithPath(&ns_path);
-            let library = device.newLibraryWithURL_error(&url).map_err(|e| {
+            let library = device.newLibraryWithURL_error(&url);
+            let _ = std::fs::remove_file(&tmp_path);
+            let library = library.map_err(|e| {
                 RinferError::BackendError(format!("failed to load metallib: {e:?}"))
             })?;
-            let _ = std::fs::remove_file(&tmp_path);
 
             let max_ws = device.recommendedMaxWorkingSetSize() as usize;
             let pool_budget = (max_ws / 8).clamp(256 * 1024 * 1024, 2 * 1024 * 1024 * 1024);
 
-            Ok(Self {
+            let ctx = Self {
                 device_id: DeviceId::Metal(index),
                 device,
                 queue,
@@ -167,7 +172,41 @@ mod macos {
                     cmd_buf: None,
                     encoder: None,
                 }),
-            })
+            };
+            ctx.prewarm_core_pipelines();
+            Ok(ctx)
+        }
+
+        fn prewarm_core_pipelines(&self) {
+            const CORE_KERNELS: &[&str] = &[
+                "embedding_gather_kernel",
+                "rmsnorm_kernel",
+                "add_rmsnorm_kernel",
+                "gemv_generic",
+                "gemv_batched_4",
+                "gemv_batched_8",
+                "gemm_bf16_bf16",
+                "gemm_f16_f16",
+                "gemm_f32_f32",
+                "split_qkv_kernel",
+                "concat_last_dim_kernel",
+                "select_rows_kernel",
+                "argmax_rows_kernel",
+                "copy_bytes_kernel",
+                "qk_norm_rope_kernel",
+                "reshape_and_cache",
+                "paged_attention_v1",
+                "paged_attention_v2",
+                "paged_attention_v2_reduce",
+                "paged_attention_prefill",
+                "silu_mul_kernel",
+                "gelu_mul_kernel",
+                "add_inplace_kernel",
+                "cast_dtype_kernel",
+            ];
+            for &name in CORE_KERNELS {
+                let _ = self.pipeline(name);
+            }
         }
 
         pub fn pipeline(

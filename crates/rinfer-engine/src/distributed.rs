@@ -55,6 +55,27 @@ pub trait ModelExecutor: Send {
     fn kv_pool(&self) -> &KvBlockPool;
     fn kv_pool_mut(&mut self) -> &mut KvBlockPool;
     fn forward_batch(&mut self, batch: &ForwardBatch) -> Result<Vec<f32>>;
+
+    /// Greedy-fast forward pass returning `argmax` token IDs per output row directly from device.
+    fn forward_batch_greedy(&mut self, batch: &ForwardBatch) -> Result<Vec<u32>> {
+        let vocab = self.config().vocab_size;
+        let logits = self.forward_batch(batch)?;
+        let rows = batch.last_token_indices.len();
+        let mut out = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let row = &logits[r * vocab..(r + 1) * vocab];
+            let mut best_id = 0u32;
+            let mut best_v = f32::NEG_INFINITY;
+            for (i, &v) in row.iter().enumerate() {
+                if v > best_v {
+                    best_v = v;
+                    best_id = i as u32;
+                }
+            }
+            out.push(best_id);
+        }
+        Ok(out)
+    }
 }
 
 pub struct SingleDeviceExecutor {
@@ -125,6 +146,9 @@ impl ModelExecutor for SingleDeviceExecutor {
         let logits_t: Tensor = self.model.forward(batch, &mut self.kv_pool)?;
         let bytes = self.backend.copy_to_host(&logits_t)?;
         Ok(bytemuck::cast_slice(&bytes).to_vec())
+    }
+    fn forward_batch_greedy(&mut self, batch: &ForwardBatch) -> Result<Vec<u32>> {
+        self.model.forward_greedy(batch, &mut self.kv_pool)
     }
 }
 

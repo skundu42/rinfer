@@ -98,11 +98,12 @@ kernel void paged_attention_v1(
     uint ctx_len = uint(max(context_lens[seq], 0));
     uint kv_start = (p.sliding_window > 0 && ctx_len > p.sliding_window) ? (ctx_len - p.sliding_window) : 0;
 
-    // Supports head_dim up to 256 (8 elements per lane across 32 lanes)
-    float q_reg[8];
-    float acc[8];
+    // Supports head_dim up to 512 (n_iters <= 16 elements per lane across 32 lanes)
+    uint n_iters = (p.head_dim + 31u) >> 5;
+    float q_reg[16];
+    float acc[16];
     uint q_base = (seq * p.num_q_heads + qh) * p.head_dim;
-    for (uint i = 0; i < 8; i++) {
+    for (uint i = 0; i < n_iters; i++) {
         uint d = lane + i * 32;
         q_reg[i] = (d < p.head_dim) ? load_elem(Q, q_base + d, p.q_dtype) : 0.0f;
         acc[i] = 0.0f;
@@ -112,40 +113,94 @@ kernel void paged_attention_v1(
     float exp_sum = 0.0f;
     device const int* seq_bt = block_tables + seq * p.max_num_blocks;
 
-    for (uint kv_pos = kv_start; kv_pos < ctx_len; kv_pos++) {
-        uint phys_blk = uint(seq_bt[kv_pos / p.block_size]);
-        uint blk_off = kv_pos % p.block_size;
-        uint kv_base = ((phys_blk * p.num_kv_heads + kvh) * p.block_size + blk_off) * p.head_dim;
+    if (p.kv_dtype == DTYPE_BF16) {
+        device const bfloat* kc_bf = reinterpret_cast<device const bfloat*>(k_cache);
+        device const bfloat* vc_bf = reinterpret_cast<device const bfloat*>(v_cache);
+        for (uint kv_pos = kv_start; kv_pos < ctx_len; kv_pos++) {
+            uint phys_blk = uint(seq_bt[kv_pos / p.block_size]);
+            uint blk_off = kv_pos % p.block_size;
+            uint kv_base = ((phys_blk * p.num_kv_heads + kvh) * p.block_size + blk_off) * p.head_dim;
 
-        float partial_dot = 0.0f;
-        for (uint i = 0; i < 8; i++) {
-            uint d = lane + i * 32;
-            if (d < p.head_dim) {
-                partial_dot += q_reg[i] * load_elem(k_cache, kv_base + d, p.kv_dtype);
+            float partial_dot = 0.0f;
+            for (uint i = 0; i < n_iters; i++) {
+                uint d = lane + i * 32;
+                if (d < p.head_dim) partial_dot += q_reg[i] * float(kc_bf[kv_base + d]);
             }
-        }
-        float dot = simd_sum(partial_dot);
-        float logit = dot * p.scale * p.k_scale;
-        if (p.logit_softcap > 0.0f) {
-            logit = p.logit_softcap * tanh(logit / p.logit_softcap);
-        }
+            float logit = simd_sum(partial_dot) * p.scale * p.k_scale;
+            if (p.logit_softcap > 0.0f) logit = p.logit_softcap * tanh(logit / p.logit_softcap);
 
-        float new_max = max(max_logit, logit);
-        float resc = isfinite(max_logit) ? exp(max_logit - new_max) : 0.0f;
-        float prob = exp(logit - new_max);
-        exp_sum = exp_sum * resc + prob;
-        for (uint i = 0; i < 8; i++) {
-            uint d = lane + i * 32;
-            if (d < p.head_dim) {
-                float vv = load_elem(v_cache, kv_base + d, p.kv_dtype) * p.v_scale;
-                acc[i] = acc[i] * resc + prob * vv;
+            float new_max = max(max_logit, logit);
+            float resc = isfinite(max_logit) ? exp(max_logit - new_max) : 0.0f;
+            float prob = exp(logit - new_max);
+            exp_sum = exp_sum * resc + prob;
+            for (uint i = 0; i < n_iters; i++) {
+                uint d = lane + i * 32;
+                if (d < p.head_dim) acc[i] = acc[i] * resc + prob * (float(vc_bf[kv_base + d]) * p.v_scale);
             }
+            max_logit = new_max;
         }
-        max_logit = new_max;
+    } else if (p.kv_dtype == DTYPE_F16) {
+        device const half* kc_f16 = reinterpret_cast<device const half*>(k_cache);
+        device const half* vc_f16 = reinterpret_cast<device const half*>(v_cache);
+        for (uint kv_pos = kv_start; kv_pos < ctx_len; kv_pos++) {
+            uint phys_blk = uint(seq_bt[kv_pos / p.block_size]);
+            uint blk_off = kv_pos % p.block_size;
+            uint kv_base = ((phys_blk * p.num_kv_heads + kvh) * p.block_size + blk_off) * p.head_dim;
+
+            float partial_dot = 0.0f;
+            for (uint i = 0; i < n_iters; i++) {
+                uint d = lane + i * 32;
+                if (d < p.head_dim) partial_dot += q_reg[i] * float(kc_f16[kv_base + d]);
+            }
+            float logit = simd_sum(partial_dot) * p.scale * p.k_scale;
+            if (p.logit_softcap > 0.0f) logit = p.logit_softcap * tanh(logit / p.logit_softcap);
+
+            float new_max = max(max_logit, logit);
+            float resc = isfinite(max_logit) ? exp(max_logit - new_max) : 0.0f;
+            float prob = exp(logit - new_max);
+            exp_sum = exp_sum * resc + prob;
+            for (uint i = 0; i < n_iters; i++) {
+                uint d = lane + i * 32;
+                if (d < p.head_dim) acc[i] = acc[i] * resc + prob * (float(vc_f16[kv_base + d]) * p.v_scale);
+            }
+            max_logit = new_max;
+        }
+    } else {
+        for (uint kv_pos = kv_start; kv_pos < ctx_len; kv_pos++) {
+            uint phys_blk = uint(seq_bt[kv_pos / p.block_size]);
+            uint blk_off = kv_pos % p.block_size;
+            uint kv_base = ((phys_blk * p.num_kv_heads + kvh) * p.block_size + blk_off) * p.head_dim;
+
+            float partial_dot = 0.0f;
+            for (uint i = 0; i < n_iters; i++) {
+                uint d = lane + i * 32;
+                if (d < p.head_dim) {
+                    partial_dot += q_reg[i] * load_elem(k_cache, kv_base + d, p.kv_dtype);
+                }
+            }
+            float dot = simd_sum(partial_dot);
+            float logit = dot * p.scale * p.k_scale;
+            if (p.logit_softcap > 0.0f) {
+                logit = p.logit_softcap * tanh(logit / p.logit_softcap);
+            }
+
+            float new_max = max(max_logit, logit);
+            float resc = isfinite(max_logit) ? exp(max_logit - new_max) : 0.0f;
+            float prob = exp(logit - new_max);
+            exp_sum = exp_sum * resc + prob;
+            for (uint i = 0; i < n_iters; i++) {
+                uint d = lane + i * 32;
+                if (d < p.head_dim) {
+                    float vv = load_elem(v_cache, kv_base + d, p.kv_dtype) * p.v_scale;
+                    acc[i] = acc[i] * resc + prob * vv;
+                }
+            }
+            max_logit = new_max;
+        }
     }
 
     float inv = (exp_sum > 0.0f) ? (1.0f / exp_sum) : 0.0f;
-    for (uint i = 0; i < 8; i++) {
+    for (uint i = 0; i < n_iters; i++) {
         uint d = lane + i * 32;
         if (d < p.head_dim) {
             store_elem(Out, q_base + d, p.out_dtype, acc[i] * inv);
@@ -191,9 +246,10 @@ kernel void paged_attention_v2(
     uint kvh = qh / gqa;
     uint q_base = (seq * p.num_q_heads + qh) * p.head_dim;
 
-    float q_reg[8];
-    float acc[8];
-    for (uint i = 0; i < 8; i++) {
+    uint n_iters = (p.head_dim + 31u) >> 5;
+    float q_reg[16];
+    float acc[16];
+    for (uint i = 0; i < n_iters; i++) {
         uint d = lane + i * 32;
         q_reg[i] = (d < p.head_dim) ? load_elem(Q, q_base + d, p.q_dtype) : 0.0f;
         acc[i] = 0.0f;
@@ -203,31 +259,85 @@ kernel void paged_attention_v2(
     float exp_sum = 0.0f;
     device const int* seq_bt = block_tables + seq * p.max_num_blocks;
 
-    for (uint kv_pos = part_start; kv_pos < part_end; kv_pos++) {
-        uint phys_blk = uint(seq_bt[kv_pos / p.block_size]);
-        uint blk_off = kv_pos % p.block_size;
-        uint kv_base = ((phys_blk * p.num_kv_heads + kvh) * p.block_size + blk_off) * p.head_dim;
+    if (p.kv_dtype == DTYPE_BF16) {
+        device const bfloat* kc_bf = reinterpret_cast<device const bfloat*>(k_cache);
+        device const bfloat* vc_bf = reinterpret_cast<device const bfloat*>(v_cache);
+        for (uint kv_pos = part_start; kv_pos < part_end; kv_pos++) {
+            uint phys_blk = uint(seq_bt[kv_pos / p.block_size]);
+            uint blk_off = kv_pos % p.block_size;
+            uint kv_base = ((phys_blk * p.num_kv_heads + kvh) * p.block_size + blk_off) * p.head_dim;
 
-        float partial_dot = 0.0f;
-        for (uint i = 0; i < 8; i++) {
-            uint d = lane + i * 32;
-            if (d < p.head_dim) partial_dot += q_reg[i] * load_elem(k_cache, kv_base + d, p.kv_dtype);
-        }
-        float logit = simd_sum(partial_dot) * p.scale * p.k_scale;
-        if (p.logit_softcap > 0.0f) logit = p.logit_softcap * tanh(logit / p.logit_softcap);
-
-        float new_max = max(max_logit, logit);
-        float resc = isfinite(max_logit) ? exp(max_logit - new_max) : 0.0f;
-        float prob = exp(logit - new_max);
-        exp_sum = exp_sum * resc + prob;
-        for (uint i = 0; i < 8; i++) {
-            uint d = lane + i * 32;
-            if (d < p.head_dim) {
-                float vv = load_elem(v_cache, kv_base + d, p.kv_dtype) * p.v_scale;
-                acc[i] = acc[i] * resc + prob * vv;
+            float partial_dot = 0.0f;
+            for (uint i = 0; i < n_iters; i++) {
+                uint d = lane + i * 32;
+                if (d < p.head_dim) partial_dot += q_reg[i] * float(kc_bf[kv_base + d]);
             }
+            float logit = simd_sum(partial_dot) * p.scale * p.k_scale;
+            if (p.logit_softcap > 0.0f) logit = p.logit_softcap * tanh(logit / p.logit_softcap);
+
+            float new_max = max(max_logit, logit);
+            float resc = isfinite(max_logit) ? exp(max_logit - new_max) : 0.0f;
+            float prob = exp(logit - new_max);
+            exp_sum = exp_sum * resc + prob;
+            for (uint i = 0; i < n_iters; i++) {
+                uint d = lane + i * 32;
+                if (d < p.head_dim) acc[i] = acc[i] * resc + prob * (float(vc_bf[kv_base + d]) * p.v_scale);
+            }
+            max_logit = new_max;
         }
-        max_logit = new_max;
+    } else if (p.kv_dtype == DTYPE_F16) {
+        device const half* kc_f16 = reinterpret_cast<device const half*>(k_cache);
+        device const half* vc_f16 = reinterpret_cast<device const half*>(v_cache);
+        for (uint kv_pos = part_start; kv_pos < part_end; kv_pos++) {
+            uint phys_blk = uint(seq_bt[kv_pos / p.block_size]);
+            uint blk_off = kv_pos % p.block_size;
+            uint kv_base = ((phys_blk * p.num_kv_heads + kvh) * p.block_size + blk_off) * p.head_dim;
+
+            float partial_dot = 0.0f;
+            for (uint i = 0; i < n_iters; i++) {
+                uint d = lane + i * 32;
+                if (d < p.head_dim) partial_dot += q_reg[i] * float(kc_f16[kv_base + d]);
+            }
+            float logit = simd_sum(partial_dot) * p.scale * p.k_scale;
+            if (p.logit_softcap > 0.0f) logit = p.logit_softcap * tanh(logit / p.logit_softcap);
+
+            float new_max = max(max_logit, logit);
+            float resc = isfinite(max_logit) ? exp(max_logit - new_max) : 0.0f;
+            float prob = exp(logit - new_max);
+            exp_sum = exp_sum * resc + prob;
+            for (uint i = 0; i < n_iters; i++) {
+                uint d = lane + i * 32;
+                if (d < p.head_dim) acc[i] = acc[i] * resc + prob * (float(vc_f16[kv_base + d]) * p.v_scale);
+            }
+            max_logit = new_max;
+        }
+    } else {
+        for (uint kv_pos = part_start; kv_pos < part_end; kv_pos++) {
+            uint phys_blk = uint(seq_bt[kv_pos / p.block_size]);
+            uint blk_off = kv_pos % p.block_size;
+            uint kv_base = ((phys_blk * p.num_kv_heads + kvh) * p.block_size + blk_off) * p.head_dim;
+
+            float partial_dot = 0.0f;
+            for (uint i = 0; i < n_iters; i++) {
+                uint d = lane + i * 32;
+                if (d < p.head_dim) partial_dot += q_reg[i] * load_elem(k_cache, kv_base + d, p.kv_dtype);
+            }
+            float logit = simd_sum(partial_dot) * p.scale * p.k_scale;
+            if (p.logit_softcap > 0.0f) logit = p.logit_softcap * tanh(logit / p.logit_softcap);
+
+            float new_max = max(max_logit, logit);
+            float resc = isfinite(max_logit) ? exp(max_logit - new_max) : 0.0f;
+            float prob = exp(logit - new_max);
+            exp_sum = exp_sum * resc + prob;
+            for (uint i = 0; i < n_iters; i++) {
+                uint d = lane + i * 32;
+                if (d < p.head_dim) {
+                    float vv = load_elem(v_cache, kv_base + d, p.kv_dtype) * p.v_scale;
+                    acc[i] = acc[i] * resc + prob * vv;
+                }
+            }
+            max_logit = new_max;
+        }
     }
 
     if (lane == 0) {
@@ -236,7 +346,7 @@ kernel void paged_attention_v2(
     }
     uint out_base = meta_idx * p.head_dim;
     float inv = (exp_sum > 0.0f) ? (1.0f / exp_sum) : 0.0f;
-    for (uint i = 0; i < 8; i++) {
+    for (uint i = 0; i < n_iters; i++) {
         uint d = lane + i * 32;
         if (d < p.head_dim) tmp_out[out_base + d] = acc[i] * inv;
     }
@@ -275,8 +385,9 @@ kernel void paged_attention_v2_reduce(
         }
     }
 
+    uint n_iters = (p.head_dim + 31u) >> 5;
     uint out_base = (seq * p.num_q_heads + qh) * p.head_dim;
-    for (uint i = 0; i < 8; i++) {
+    for (uint i = 0; i < n_iters; i++) {
         uint d = lane + i * 32;
         if (d < p.head_dim) {
             float acc = 0.0f;
@@ -321,9 +432,10 @@ kernel void paged_attention_prefill(
     uint kvh = qh / gqa;
     uint q_base = (tok * p.num_q_heads + qh) * p.head_dim;
 
-    float q_reg[8];
-    float acc[8];
-    for (uint i = 0; i < 8; i++) {
+    uint n_iters = (p.head_dim + 31u) >> 5;
+    float q_reg[16];
+    float acc[16];
+    for (uint i = 0; i < n_iters; i++) {
         uint d = lane + i * 32;
         q_reg[i] = (d < p.head_dim) ? load_elem(Q, q_base + d, p.q_dtype) : 0.0f;
         acc[i] = 0.0f;
@@ -333,35 +445,89 @@ kernel void paged_attention_prefill(
     float exp_sum = 0.0f;
     device const int* seq_bt = block_tables + seq * p.max_num_blocks;
 
-    for (uint kv_pos = kv_start; kv_pos < kv_end; kv_pos++) {
-        uint phys_blk = uint(seq_bt[kv_pos / p.block_size]);
-        uint blk_off = kv_pos % p.block_size;
-        uint kv_base = ((phys_blk * p.num_kv_heads + kvh) * p.block_size + blk_off) * p.head_dim;
+    if (p.kv_dtype == DTYPE_BF16) {
+        device const bfloat* kc_bf = reinterpret_cast<device const bfloat*>(k_cache);
+        device const bfloat* vc_bf = reinterpret_cast<device const bfloat*>(v_cache);
+        for (uint kv_pos = kv_start; kv_pos < kv_end; kv_pos++) {
+            uint phys_blk = uint(seq_bt[kv_pos / p.block_size]);
+            uint blk_off = kv_pos % p.block_size;
+            uint kv_base = ((phys_blk * p.num_kv_heads + kvh) * p.block_size + blk_off) * p.head_dim;
 
-        float partial_dot = 0.0f;
-        for (uint i = 0; i < 8; i++) {
-            uint d = lane + i * 32;
-            if (d < p.head_dim) partial_dot += q_reg[i] * load_elem(k_cache, kv_base + d, p.kv_dtype);
-        }
-        float logit = simd_sum(partial_dot) * p.scale * p.k_scale;
-        if (p.logit_softcap > 0.0f) logit = p.logit_softcap * tanh(logit / p.logit_softcap);
-
-        float new_max = max(max_logit, logit);
-        float resc = isfinite(max_logit) ? exp(max_logit - new_max) : 0.0f;
-        float prob = exp(logit - new_max);
-        exp_sum = exp_sum * resc + prob;
-        for (uint i = 0; i < 8; i++) {
-            uint d = lane + i * 32;
-            if (d < p.head_dim) {
-                float vv = load_elem(v_cache, kv_base + d, p.kv_dtype) * p.v_scale;
-                acc[i] = acc[i] * resc + prob * vv;
+            float partial_dot = 0.0f;
+            for (uint i = 0; i < n_iters; i++) {
+                uint d = lane + i * 32;
+                if (d < p.head_dim) partial_dot += q_reg[i] * float(kc_bf[kv_base + d]);
             }
+            float logit = simd_sum(partial_dot) * p.scale * p.k_scale;
+            if (p.logit_softcap > 0.0f) logit = p.logit_softcap * tanh(logit / p.logit_softcap);
+
+            float new_max = max(max_logit, logit);
+            float resc = isfinite(max_logit) ? exp(max_logit - new_max) : 0.0f;
+            float prob = exp(logit - new_max);
+            exp_sum = exp_sum * resc + prob;
+            for (uint i = 0; i < n_iters; i++) {
+                uint d = lane + i * 32;
+                if (d < p.head_dim) acc[i] = acc[i] * resc + prob * (float(vc_bf[kv_base + d]) * p.v_scale);
+            }
+            max_logit = new_max;
         }
-        max_logit = new_max;
+    } else if (p.kv_dtype == DTYPE_F16) {
+        device const half* kc_f16 = reinterpret_cast<device const half*>(k_cache);
+        device const half* vc_f16 = reinterpret_cast<device const half*>(v_cache);
+        for (uint kv_pos = kv_start; kv_pos < kv_end; kv_pos++) {
+            uint phys_blk = uint(seq_bt[kv_pos / p.block_size]);
+            uint blk_off = kv_pos % p.block_size;
+            uint kv_base = ((phys_blk * p.num_kv_heads + kvh) * p.block_size + blk_off) * p.head_dim;
+
+            float partial_dot = 0.0f;
+            for (uint i = 0; i < n_iters; i++) {
+                uint d = lane + i * 32;
+                if (d < p.head_dim) partial_dot += q_reg[i] * float(kc_f16[kv_base + d]);
+            }
+            float logit = simd_sum(partial_dot) * p.scale * p.k_scale;
+            if (p.logit_softcap > 0.0f) logit = p.logit_softcap * tanh(logit / p.logit_softcap);
+
+            float new_max = max(max_logit, logit);
+            float resc = isfinite(max_logit) ? exp(max_logit - new_max) : 0.0f;
+            float prob = exp(logit - new_max);
+            exp_sum = exp_sum * resc + prob;
+            for (uint i = 0; i < n_iters; i++) {
+                uint d = lane + i * 32;
+                if (d < p.head_dim) acc[i] = acc[i] * resc + prob * (float(vc_f16[kv_base + d]) * p.v_scale);
+            }
+            max_logit = new_max;
+        }
+    } else {
+        for (uint kv_pos = kv_start; kv_pos < kv_end; kv_pos++) {
+            uint phys_blk = uint(seq_bt[kv_pos / p.block_size]);
+            uint blk_off = kv_pos % p.block_size;
+            uint kv_base = ((phys_blk * p.num_kv_heads + kvh) * p.block_size + blk_off) * p.head_dim;
+
+            float partial_dot = 0.0f;
+            for (uint i = 0; i < n_iters; i++) {
+                uint d = lane + i * 32;
+                if (d < p.head_dim) partial_dot += q_reg[i] * load_elem(k_cache, kv_base + d, p.kv_dtype);
+            }
+            float logit = simd_sum(partial_dot) * p.scale * p.k_scale;
+            if (p.logit_softcap > 0.0f) logit = p.logit_softcap * tanh(logit / p.logit_softcap);
+
+            float new_max = max(max_logit, logit);
+            float resc = isfinite(max_logit) ? exp(max_logit - new_max) : 0.0f;
+            float prob = exp(logit - new_max);
+            exp_sum = exp_sum * resc + prob;
+            for (uint i = 0; i < n_iters; i++) {
+                uint d = lane + i * 32;
+                if (d < p.head_dim) {
+                    float vv = load_elem(v_cache, kv_base + d, p.kv_dtype) * p.v_scale;
+                    acc[i] = acc[i] * resc + prob * vv;
+                }
+            }
+            max_logit = new_max;
+        }
     }
 
     float inv = (exp_sum > 0.0f) ? (1.0f / exp_sum) : 0.0f;
-    for (uint i = 0; i < 8; i++) {
+    for (uint i = 0; i < n_iters; i++) {
         uint d = lane + i * 32;
         if (d < p.head_dim) store_elem(Out, q_base + d, p.out_dtype, acc[i] * inv);
     }

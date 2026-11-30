@@ -43,7 +43,13 @@ mod metal_parity {
         let mtl = MetalBackend::new(0).unwrap();
 
         for dt in [DType::F32, DType::F16, DType::BF16] {
-            for (m, k, n) in [(1usize, 64usize, 32usize), (17, 64, 48), (64, 64, 64)] {
+            for (m, k, n) in [
+                (1usize, 64usize, 32usize),
+                (4, 64, 32),
+                (8, 64, 48),
+                (17, 64, 48),
+                (64, 64, 64),
+            ] {
                 let a_data: Vec<f32> = (0..m * k).map(|i| ((i % 13) as f32 - 6.0) * 0.1).collect();
                 let b_data: Vec<f32> = (0..n * k).map(|i| ((i % 11) as f32 - 5.0) * 0.1).collect();
 
@@ -477,5 +483,68 @@ mod metal_parity {
         mtl.full_attention(&m_fq, &m_fq, &m_fq, 0.25, false, &mut m_fa).unwrap();
         assert!(max_abs_diff(&cpu, &mtl, &c_fa, &m_fa) < 1e-5);
         let _ = (bf16::ZERO, f16::ZERO);
+    }
+
+    #[test]
+    fn parity_layout_copy_and_argmax() {
+        let cpu = CpuBackend::new();
+        let mtl = MetalBackend::new(0).unwrap();
+
+        for dt in [DType::BF16, DType::F16, DType::F32] {
+            let (t, qd, kd, vd) = (5usize, 12usize, 4usize, 4usize);
+            let total = qd + kd + vd;
+            let qkv_data: Vec<f32> = (0..t * total).map(|i| (i as f32) * 0.1 - 3.0).collect();
+
+            let c_qkv = upload_f32_as(&cpu, &qkv_data, &[t, total], dt);
+            let mut c_q = cpu.alloc(Shape::from_dims(&[t, qd]), dt).unwrap();
+            let mut c_k = cpu.alloc(Shape::from_dims(&[t, kd]), dt).unwrap();
+            let mut c_v = cpu.alloc(Shape::from_dims(&[t, vd]), dt).unwrap();
+            cpu.split_qkv(&c_qkv, qd, kd, vd, &mut c_q, &mut c_k, &mut c_v).unwrap();
+
+            let mut c_cat = cpu.alloc(Shape::from_dims(&[t, kd + vd]), dt).unwrap();
+            cpu.concat_last_dim(&c_k, &c_v, &mut c_cat).unwrap();
+
+            let idx_vals = [4u32, 1u32, 3u32];
+            let c_idx = cpu
+                .from_host_bytes(bytemuck::cast_slice(&idx_vals), Shape::from_dims(&[3]), DType::U32)
+                .unwrap();
+            let mut c_sel = cpu.alloc(Shape::from_dims(&[3, qd]), dt).unwrap();
+            cpu.select_rows(&c_q, &c_idx, &mut c_sel).unwrap();
+
+            let mut c_argmax = cpu.alloc(Shape::from_dims(&[3]), DType::U32).unwrap();
+            cpu.argmax_rows(&c_sel, &mut c_argmax).unwrap();
+
+            // Metal batched step (verifying copy_tensor without sync barrier too)
+            mtl.begin_step().unwrap();
+            let m_qkv = upload_f32_as(&mtl, &qkv_data, &[t, total], dt);
+            let mut m_qkv_copy = mtl.alloc(Shape::from_dims(&[t, total]), dt).unwrap();
+            mtl.copy_tensor(&m_qkv, &mut m_qkv_copy).unwrap();
+            let mut m_q = mtl.alloc(Shape::from_dims(&[t, qd]), dt).unwrap();
+            let mut m_k = mtl.alloc(Shape::from_dims(&[t, kd]), dt).unwrap();
+            let mut m_v = mtl.alloc(Shape::from_dims(&[t, vd]), dt).unwrap();
+            mtl.split_qkv(&m_qkv_copy, qd, kd, vd, &mut m_q, &mut m_k, &mut m_v).unwrap();
+
+            let mut m_cat = mtl.alloc(Shape::from_dims(&[t, kd + vd]), dt).unwrap();
+            mtl.concat_last_dim(&m_k, &m_v, &mut m_cat).unwrap();
+
+            let m_idx = mtl
+                .from_host_bytes(bytemuck::cast_slice(&idx_vals), Shape::from_dims(&[3]), DType::U32)
+                .unwrap();
+            let mut m_sel = mtl.alloc(Shape::from_dims(&[3, qd]), dt).unwrap();
+            mtl.select_rows(&m_q, &m_idx, &mut m_sel).unwrap();
+
+            let mut m_argmax = mtl.alloc(Shape::from_dims(&[3]), DType::U32).unwrap();
+            mtl.argmax_rows(&m_sel, &mut m_argmax).unwrap();
+            mtl.end_step_and_sync().unwrap();
+
+            assert!(max_abs_diff(&cpu, &mtl, &c_q, &m_q) < 1e-4);
+            assert!(max_abs_diff(&cpu, &mtl, &c_k, &m_k) < 1e-4);
+            assert!(max_abs_diff(&cpu, &mtl, &c_v, &m_v) < 1e-4);
+            assert!(max_abs_diff(&cpu, &mtl, &c_cat, &m_cat) < 1e-4);
+            assert!(max_abs_diff(&cpu, &mtl, &c_sel, &m_sel) < 1e-4);
+            let c_ids = cpu.copy_to_host(&c_argmax).unwrap();
+            let m_ids = mtl.copy_to_host(&m_argmax).unwrap();
+            assert_eq!(c_ids, m_ids, "argmax mismatch for dt={dt}");
+        }
     }
 }

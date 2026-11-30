@@ -248,6 +248,48 @@ mod backend_impl {
         out_dtype: i32,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CopyBytesParams {
+        num_bytes: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SplitQkvParams {
+        t: u32,
+        q_dim: u32,
+        k_dim: u32,
+        v_dim: u32,
+        elem_bytes: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ConcatLastDimParams {
+        t: u32,
+        d0: u32,
+        d1: u32,
+        elem_bytes: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SelectRowsParams {
+        num_out: u32,
+        hidden: u32,
+        elem_bytes: u32,
+        idx_dtype: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ArgmaxRowsParams {
+        rows: u32,
+        cols: u32,
+        logits_dtype: i32,
+    }
+
     fn build_rope_params(
         num_tokens: usize,
         num_heads: usize,
@@ -456,14 +498,32 @@ mod backend_impl {
                     "copy_tensor shape/dtype mismatch".into(),
                 ));
             }
-            self.ctx.sync_if_needed()?;
+            let len = src.size_bytes();
+            if len == 0 {
+                return Ok(());
+            }
             let (sb, soff) = mtl_buf_of(src)?;
             let (db, doff) = mtl_buf_of(dst)?;
-            let len = src.size_bytes();
-            unsafe {
-                std::ptr::copy(sb.contents_ptr().add(soff), db.contents_ptr().add(doff), len);
-            }
-            Ok(())
+            let aligned16 = ((sb.contents_ptr() as usize + soff) & 15) == 0
+                && ((db.contents_ptr() as usize + doff) & 15) == 0;
+            let n_threads = if aligned16 {
+                (len >> 4) + (len & 15)
+            } else {
+                len
+            };
+            let p = CopyBytesParams {
+                num_bytes: len as u64,
+            };
+            self.ctx.dispatch(
+                "copy_bytes_kernel",
+                mtl_size(n_threads.div_ceil(256), 1, 1),
+                mtl_size(256, 1, 1),
+                |enc| unsafe {
+                    let _ = set_tensor(enc, src, 0);
+                    let _ = set_tensor(enc, dst, 1);
+                    set_bytes(enc, &p, 2);
+                },
+            )
         }
 
         fn embedding_gather(&self, table: &Tensor, token_ids: &Tensor, out: &mut Tensor) -> Result<()> {
@@ -510,10 +570,34 @@ mod backend_impl {
                 b_dtype: dtype_code(b_t.dtype)?,
                 out_dtype: dtype_code(out.dtype)?,
             };
-            if m <= 4 {
+            if m == 1 {
                 self.ctx.dispatch(
                     "gemv_generic",
-                    mtl_size(n.div_ceil(4), m, 1),
+                    mtl_size(n.div_ceil(8), 1, 1),
+                    mtl_size(32, 4, 1),
+                    |enc| unsafe {
+                        let _ = set_tensor(enc, a, 0);
+                        let _ = set_tensor(enc, b_t, 1);
+                        let _ = set_tensor(enc, out, 2);
+                        set_bytes(enc, &p, 3);
+                    },
+                )
+            } else if m <= 4 {
+                self.ctx.dispatch(
+                    "gemv_batched_4",
+                    mtl_size(n.div_ceil(4), 1, 1),
+                    mtl_size(32, 4, 1),
+                    |enc| unsafe {
+                        let _ = set_tensor(enc, a, 0);
+                        let _ = set_tensor(enc, b_t, 1);
+                        let _ = set_tensor(enc, out, 2);
+                        set_bytes(enc, &p, 3);
+                    },
+                )
+            } else if m <= 8 {
+                self.ctx.dispatch(
+                    "gemv_batched_8",
+                    mtl_size(n.div_ceil(4), 1, 1),
                     mtl_size(32, 4, 1),
                     |enc| unsafe {
                         let _ = set_tensor(enc, a, 0);
@@ -1082,6 +1166,140 @@ mod backend_impl {
             )
         }
 
+        fn split_qkv(
+            &self,
+            qkv: &Tensor,
+            q_dim: usize,
+            k_dim: usize,
+            v_dim: usize,
+            q: &mut Tensor,
+            k: &mut Tensor,
+            v: &mut Tensor,
+        ) -> Result<()> {
+            let t = qkv.shape.dim(0)?;
+            let total = q_dim + k_dim + v_dim;
+            if t == 0 || total == 0 {
+                return Ok(());
+            }
+            if qkv.shape.dim(1)? != total
+                || q.shape.as_slice() != [t, q_dim]
+                || k.shape.as_slice() != [t, k_dim]
+                || v.shape.as_slice() != [t, v_dim]
+                || q.dtype != qkv.dtype
+                || k.dtype != qkv.dtype
+                || v.dtype != qkv.dtype
+            {
+                return Err(RinferError::ShapeMismatch("split_qkv mismatch".into()));
+            }
+            let p = SplitQkvParams {
+                t: t as u32,
+                q_dim: q_dim as u32,
+                k_dim: k_dim as u32,
+                v_dim: v_dim as u32,
+                elem_bytes: qkv.dtype.size_bytes() as u32,
+            };
+            self.ctx.dispatch(
+                "split_qkv_kernel",
+                mtl_size(total.div_ceil(256), t, 1),
+                mtl_size(256, 1, 1),
+                |enc| unsafe {
+                    let _ = set_tensor(enc, qkv, 0);
+                    let _ = set_tensor(enc, q, 1);
+                    let _ = set_tensor(enc, k, 2);
+                    let _ = set_tensor(enc, v, 3);
+                    set_bytes(enc, &p, 4);
+                },
+            )
+        }
+
+        fn concat_last_dim(&self, a: &Tensor, b: &Tensor, out: &mut Tensor) -> Result<()> {
+            let t = a.shape.dim(0)?;
+            let d0 = a.shape.dim(1)?;
+            let d1 = b.shape.dim(1)?;
+            let total = d0 + d1;
+            if t == 0 || total == 0 {
+                return Ok(());
+            }
+            if b.shape.dim(0)? != t
+                || out.shape.as_slice() != [t, total]
+                || a.dtype != b.dtype
+                || out.dtype != a.dtype
+            {
+                return Err(RinferError::ShapeMismatch("concat_last_dim mismatch".into()));
+            }
+            let p = ConcatLastDimParams {
+                t: t as u32,
+                d0: d0 as u32,
+                d1: d1 as u32,
+                elem_bytes: a.dtype.size_bytes() as u32,
+            };
+            self.ctx.dispatch(
+                "concat_last_dim_kernel",
+                mtl_size(total.div_ceil(256), t, 1),
+                mtl_size(256, 1, 1),
+                |enc| unsafe {
+                    let _ = set_tensor(enc, a, 0);
+                    let _ = set_tensor(enc, b, 1);
+                    let _ = set_tensor(enc, out, 2);
+                    set_bytes(enc, &p, 3);
+                },
+            )
+        }
+
+        fn select_rows(&self, src: &Tensor, indices: &Tensor, out: &mut Tensor) -> Result<()> {
+            let num_out = indices.numel();
+            let hidden = src.shape.dim(1)?;
+            if num_out == 0 || hidden == 0 {
+                return Ok(());
+            }
+            if out.shape.as_slice() != [num_out, hidden] || out.dtype != src.dtype {
+                return Err(RinferError::ShapeMismatch("select_rows mismatch".into()));
+            }
+            let p = SelectRowsParams {
+                num_out: num_out as u32,
+                hidden: hidden as u32,
+                elem_bytes: src.dtype.size_bytes() as u32,
+                idx_dtype: dtype_code(indices.dtype)?,
+            };
+            self.ctx.dispatch(
+                "select_rows_kernel",
+                mtl_size(hidden.div_ceil(256), num_out, 1),
+                mtl_size(256, 1, 1),
+                |enc| unsafe {
+                    let _ = set_tensor(enc, src, 0);
+                    let _ = set_tensor(enc, indices, 1);
+                    let _ = set_tensor(enc, out, 2);
+                    set_bytes(enc, &p, 3);
+                },
+            )
+        }
+
+        fn argmax_rows(&self, logits: &Tensor, out_ids: &mut Tensor) -> Result<()> {
+            let rows = logits.shape.dim(0)?;
+            let cols = logits.shape.dim(1)?;
+            if rows == 0 {
+                return Ok(());
+            }
+            if out_ids.numel() != rows || out_ids.dtype != DType::U32 {
+                return Err(RinferError::ShapeMismatch("argmax_rows mismatch".into()));
+            }
+            let p = ArgmaxRowsParams {
+                rows: rows as u32,
+                cols: cols as u32,
+                logits_dtype: dtype_code(logits.dtype)?,
+            };
+            self.ctx.dispatch(
+                "argmax_rows_kernel",
+                mtl_size(rows, 1, 1),
+                mtl_size(256, 1, 1),
+                |enc| unsafe {
+                    let _ = set_tensor(enc, logits, 0);
+                    let _ = set_tensor(enc, out_ids, 1);
+                    set_bytes(enc, &p, 2);
+                },
+            )
+        }
+
         fn reshape_and_cache(
             &self,
             k: &Tensor,
@@ -1153,7 +1371,7 @@ mod backend_impl {
             // Read CPU-written context_lens directly from StorageModeShared without breaking command batching.
             let ctx_lens_slice = read_shared_i32_slice(context_lens)?;
             let max_ctx = ctx_lens_slice.iter().copied().max().unwrap_or(0).max(0) as usize;
-            let partition_size = 512usize;
+            let partition_size = if num_seqs <= 4 { 128usize } else { 256usize };
             let (ks, vs) = kv_scale.unwrap_or((1.0, 1.0));
 
             if max_ctx <= partition_size {

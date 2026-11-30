@@ -89,12 +89,39 @@ mod cuda_ctx {
         }
     }
 
+    /// Cache key for CUDA Graph capture/replay during fixed-shape decode steps.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct DecodeGraphKey {
+        pub num_seqs: usize,
+        pub max_blocks: usize,
+        pub kv_dtype: u8,
+    }
+
+    #[derive(Default)]
+    pub struct DecodeGraphCache {
+        pub captured_keys: Mutex<Vec<DecodeGraphKey>>,
+    }
+
+    impl DecodeGraphCache {
+        pub fn has_key(&self, key: &DecodeGraphKey) -> bool {
+            self.captured_keys.lock().contains(key)
+        }
+
+        pub fn register(&self, key: DecodeGraphKey) {
+            let mut g = self.captured_keys.lock();
+            if !g.contains(&key) {
+                g.push(key);
+            }
+        }
+    }
+
     pub struct CudaRuntime {
         pub device_id: DeviceId,
         pub ctx: Arc<DriverCtx>,
         pub stream: Arc<CudaStream>,
         pub blas: CudaBlas,
         pub pool: Arc<BufferPool<CudaRawAlloc>>,
+        pub decode_graphs: DecodeGraphCache,
         modules: Vec<Arc<CudaModule>>,
         funcs: Mutex<HashMap<&'static str, CudaFunction>>,
         step_depth: Mutex<usize>,
@@ -139,6 +166,7 @@ mod cuda_ctx {
                 stream,
                 blas,
                 pool: Arc::new(BufferPool::new(pool_budget)),
+                decode_graphs: DecodeGraphCache::default(),
                 modules,
                 funcs: Mutex::new(HashMap::new()),
                 step_depth: Mutex::new(0),

@@ -855,3 +855,133 @@ pub fn ada_ln_zero(
         });
     Ok(())
 }
+
+#[allow(clippy::too_many_arguments)]
+pub fn split_qkv(
+    qkv: &Tensor,
+    q_dim: usize,
+    k_dim: usize,
+    v_dim: usize,
+    q: &mut Tensor,
+    k: &mut Tensor,
+    v: &mut Tensor,
+) -> Result<()> {
+    let t = qkv.shape.dim(0)?;
+    let total = q_dim + k_dim + v_dim;
+    if qkv.shape.dim(1)? != total
+        || q.shape.as_slice() != [t, q_dim]
+        || k.shape.as_slice() != [t, k_dim]
+        || v.shape.as_slice() != [t, v_dim]
+        || q.dtype != qkv.dtype
+        || k.dtype != qkv.dtype
+        || v.dtype != qkv.dtype
+    {
+        return Err(RinferError::ShapeMismatch("split_qkv shape/dtype mismatch".into()));
+    }
+    let es = qkv.dtype.size_bytes();
+    let q_bytes = q_dim * es;
+    let k_bytes = k_dim * es;
+    let v_bytes = v_dim * es;
+    let row_bytes = total * es;
+    let src = cpu_bytes(qkv)?;
+    let qb = cpu_bytes_mut(q)?.as_mut_ptr();
+    let kb = cpu_bytes_mut(k)?.as_mut_ptr();
+    let vb = cpu_bytes_mut(v)?.as_mut_ptr();
+    for ti in 0..t {
+        let s = &src[ti * row_bytes..(ti + 1) * row_bytes];
+        unsafe {
+            std::ptr::copy_nonoverlapping(s.as_ptr(), qb.add(ti * q_bytes), q_bytes);
+            std::ptr::copy_nonoverlapping(s[q_bytes..].as_ptr(), kb.add(ti * k_bytes), k_bytes);
+            std::ptr::copy_nonoverlapping(
+                s[q_bytes + k_bytes..].as_ptr(),
+                vb.add(ti * v_bytes),
+                v_bytes,
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn concat_last_dim(a: &Tensor, b: &Tensor, out: &mut Tensor) -> Result<()> {
+    let t = a.shape.dim(0)?;
+    let d0 = a.shape.dim(1)?;
+    let d1 = b.shape.dim(1)?;
+    if b.shape.dim(0)? != t
+        || out.shape.as_slice() != [t, d0 + d1]
+        || a.dtype != b.dtype
+        || out.dtype != a.dtype
+    {
+        return Err(RinferError::ShapeMismatch(
+            "concat_last_dim shape/dtype mismatch".into(),
+        ));
+    }
+    let es = a.dtype.size_bytes();
+    let b0 = d0 * es;
+    let b1 = d1 * es;
+    let row_b = b0 + b1;
+    let ab = cpu_bytes(a)?;
+    let bb = cpu_bytes(b)?;
+    let ob = cpu_bytes_mut(out)?;
+    for ti in 0..t {
+        let dst = &mut ob[ti * row_b..(ti + 1) * row_b];
+        dst[..b0].copy_from_slice(&ab[ti * b0..(ti + 1) * b0]);
+        dst[b0..].copy_from_slice(&bb[ti * b1..(ti + 1) * b1]);
+    }
+    Ok(())
+}
+
+pub fn select_rows(src: &Tensor, indices: &Tensor, out: &mut Tensor) -> Result<()> {
+    let t = src.shape.dim(0)?;
+    let hidden = src.shape.dim(1)?;
+    let num_out = indices.numel();
+    if out.shape.as_slice() != [num_out, hidden] || out.dtype != src.dtype {
+        return Err(RinferError::ShapeMismatch(
+            "select_rows shape/dtype mismatch".into(),
+        ));
+    }
+    let idx_dt = indices.dtype;
+    let idx_b = cpu_bytes(indices)?;
+    let src_b = cpu_bytes(src)?;
+    let es = src.dtype.size_bytes();
+    let row_b = hidden * es;
+    let ob = cpu_bytes_mut(out)?;
+    for oi in 0..num_out {
+        let row_idx = read_id(idx_b, oi, idx_dt)?;
+        if row_idx >= t {
+            return Err(RinferError::ShapeMismatch(format!(
+                "select_rows index {row_idx} >= {t}"
+            )));
+        }
+        ob[oi * row_b..(oi + 1) * row_b]
+            .copy_from_slice(&src_b[row_idx * row_b..(row_idx + 1) * row_b]);
+    }
+    Ok(())
+}
+
+pub fn argmax_rows(logits: &Tensor, out_ids: &mut Tensor) -> Result<()> {
+    let rows = logits.shape.dim(0)?;
+    let cols = logits.shape.dim(1)?;
+    if out_ids.numel() != rows || out_ids.dtype != DType::U32 {
+        return Err(RinferError::ShapeMismatch(
+            "argmax_rows shape/dtype mismatch".into(),
+        ));
+    }
+    let dt = logits.dtype;
+    let lb = cpu_bytes(logits)?;
+    let ob = cpu_bytes_mut(out_ids)?;
+    let out_u32: &mut [u32] = bytemuck::cast_slice_mut(ob);
+    out_u32.par_iter_mut().enumerate().for_each(|(r, slot)| {
+        let base = r * cols;
+        let mut best_idx = 0usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for c in 0..cols {
+            let v = read_f32_elem(lb, base + c, dt);
+            if v > best_val {
+                best_val = v;
+                best_idx = c;
+            }
+        }
+        *slot = best_idx as u32;
+    });
+    Ok(())
+}

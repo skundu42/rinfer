@@ -659,3 +659,205 @@ kernel void upsample_nearest_2x_kernel(
     float v = load_elem(Input, (bc * p.h + iy) * p.w + ix, p.in_dtype);
     store_elem(Out, (bc * p.oh + oy) * p.ow + ox, p.out_dtype, v);
 }
+
+struct CopyBytesParams {
+    ulong num_bytes;
+};
+
+kernel void copy_bytes_kernel(
+    device const uchar* Src [[buffer(0)]],
+    device uchar* Dst [[buffer(1)]],
+    constant CopyBytesParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    bool aligned16 = ((ulong(Src) & 15ul) == 0ul) && ((ulong(Dst) & 15ul) == 0ul);
+    if (aligned16) {
+        ulong n16 = p.num_bytes >> 4;
+        if (ulong(gid) < n16) {
+            reinterpret_cast<device uint4*>(Dst)[gid] = reinterpret_cast<device const uint4*>(Src)[gid];
+            return;
+        }
+        ulong tail_idx = n16 * 16ul + ulong(gid) - n16;
+        if (gid >= n16 && tail_idx < p.num_bytes) {
+            Dst[tail_idx] = Src[tail_idx];
+        }
+    } else if (ulong(gid) < p.num_bytes) {
+        Dst[gid] = Src[gid];
+    }
+}
+
+struct SplitQkvParams {
+    uint t;
+    uint q_dim;
+    uint k_dim;
+    uint v_dim;
+    uint elem_bytes;
+};
+
+kernel void split_qkv_kernel(
+    device const uchar* Qkv [[buffer(0)]],
+    device uchar* Q [[buffer(1)]],
+    device uchar* K [[buffer(2)]],
+    device uchar* V [[buffer(3)]],
+    constant SplitQkvParams& p [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint col = gid.x;
+    uint row = gid.y;
+    uint total = p.q_dim + p.k_dim + p.v_dim;
+    if (row >= p.t || col >= total) return;
+
+    uint src_elem = row * total + col;
+    if (p.elem_bytes == 2u) {
+        ushort val = reinterpret_cast<device const ushort*>(Qkv)[src_elem];
+        if (col < p.q_dim) {
+            reinterpret_cast<device ushort*>(Q)[row * p.q_dim + col] = val;
+        } else if (col < p.q_dim + p.k_dim) {
+            reinterpret_cast<device ushort*>(K)[row * p.k_dim + (col - p.q_dim)] = val;
+        } else {
+            reinterpret_cast<device ushort*>(V)[row * p.v_dim + (col - p.q_dim - p.k_dim)] = val;
+        }
+    } else if (p.elem_bytes == 4u) {
+        uint val = reinterpret_cast<device const uint*>(Qkv)[src_elem];
+        if (col < p.q_dim) {
+            reinterpret_cast<device uint*>(Q)[row * p.q_dim + col] = val;
+        } else if (col < p.q_dim + p.k_dim) {
+            reinterpret_cast<device uint*>(K)[row * p.k_dim + (col - p.q_dim)] = val;
+        } else {
+            reinterpret_cast<device uint*>(V)[row * p.v_dim + (col - p.q_dim - p.k_dim)] = val;
+        }
+    } else {
+        device const uchar* sp = Qkv + src_elem * p.elem_bytes;
+        device uchar* dp;
+        if (col < p.q_dim) {
+            dp = Q + (row * p.q_dim + col) * p.elem_bytes;
+        } else if (col < p.q_dim + p.k_dim) {
+            dp = K + (row * p.k_dim + (col - p.q_dim)) * p.elem_bytes;
+        } else {
+            dp = V + (row * p.v_dim + (col - p.q_dim - p.k_dim)) * p.elem_bytes;
+        }
+        for (uint b = 0; b < p.elem_bytes; b++) dp[b] = sp[b];
+    }
+}
+
+struct ConcatLastDimParams {
+    uint t;
+    uint d0;
+    uint d1;
+    uint elem_bytes;
+};
+
+kernel void concat_last_dim_kernel(
+    device const uchar* A [[buffer(0)]],
+    device const uchar* B [[buffer(1)]],
+    device uchar* Out [[buffer(2)]],
+    constant ConcatLastDimParams& p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint col = gid.x;
+    uint row = gid.y;
+    uint total = p.d0 + p.d1;
+    if (row >= p.t || col >= total) return;
+
+    uint dst_elem = row * total + col;
+    if (p.elem_bytes == 2u) {
+        ushort val = (col < p.d0)
+            ? reinterpret_cast<device const ushort*>(A)[row * p.d0 + col]
+            : reinterpret_cast<device const ushort*>(B)[row * p.d1 + (col - p.d0)];
+        reinterpret_cast<device ushort*>(Out)[dst_elem] = val;
+    } else if (p.elem_bytes == 4u) {
+        uint val = (col < p.d0)
+            ? reinterpret_cast<device const uint*>(A)[row * p.d0 + col]
+            : reinterpret_cast<device const uint*>(B)[row * p.d1 + (col - p.d0)];
+        reinterpret_cast<device uint*>(Out)[dst_elem] = val;
+    } else {
+        device const uchar* sp = (col < p.d0)
+            ? (A + (row * p.d0 + col) * p.elem_bytes)
+            : (B + (row * p.d1 + (col - p.d0)) * p.elem_bytes);
+        device uchar* dp = Out + dst_elem * p.elem_bytes;
+        for (uint b = 0; b < p.elem_bytes; b++) dp[b] = sp[b];
+    }
+}
+
+struct SelectRowsParams {
+    uint num_out;
+    uint hidden;
+    uint elem_bytes;
+    int idx_dtype;
+};
+
+kernel void select_rows_kernel(
+    device const uchar* Src [[buffer(0)]],
+    device const uchar* Indices [[buffer(1)]],
+    device uchar* Out [[buffer(2)]],
+    constant SelectRowsParams& p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint col = gid.x;
+    uint out_row = gid.y;
+    if (out_row >= p.num_out || col >= p.hidden) return;
+    int src_row = (p.idx_dtype == DTYPE_U32)
+        ? int(reinterpret_cast<device const uint*>(Indices)[out_row])
+        : reinterpret_cast<device const int*>(Indices)[out_row];
+    if (src_row < 0) return;
+
+    uint src_elem = uint(src_row) * p.hidden + col;
+    uint dst_elem = out_row * p.hidden + col;
+    if (p.elem_bytes == 2u) {
+        reinterpret_cast<device ushort*>(Out)[dst_elem] = reinterpret_cast<device const ushort*>(Src)[src_elem];
+    } else if (p.elem_bytes == 4u) {
+        reinterpret_cast<device uint*>(Out)[dst_elem] = reinterpret_cast<device const uint*>(Src)[src_elem];
+    } else {
+        for (uint b = 0; b < p.elem_bytes; b++) {
+            Out[dst_elem * p.elem_bytes + b] = Src[src_elem * p.elem_bytes + b];
+        }
+    }
+}
+
+struct ArgmaxRowsParams {
+    uint rows;
+    uint cols;
+    int logits_dtype;
+};
+
+kernel void argmax_rows_kernel(
+    device const uchar* Logits [[buffer(0)]],
+    device uint* OutIds [[buffer(1)]],
+    constant ArgmaxRowsParams& p [[buffer(2)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (tgid >= p.rows) return;
+    threadgroup float s_val[8];
+    threadgroup uint s_idx[8];
+
+    uint base = tgid * p.cols;
+    float best_v = -INFINITY;
+    uint best_i = 0u;
+    for (uint c = tid; c < p.cols; c += 256u) {
+        float v = load_elem(Logits, base + c, p.logits_dtype);
+        if (v > best_v) {
+            best_v = v;
+            best_i = c;
+        }
+    }
+
+    float max_v = simd_max(best_v);
+    uint cand_i = (best_v == max_v) ? best_i : 0xffffffffu;
+    uint win_i = simd_min(cand_i);
+    if ((tid & 31u) == 0u) {
+        s_val[tid >> 5] = max_v;
+        s_idx[tid >> 5] = win_i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 32u) {
+        float v = (tid < 8u) ? s_val[tid] : -INFINITY;
+        uint ix = (tid < 8u) ? s_idx[tid] : 0xffffffffu;
+        float gm = simd_max(v);
+        uint gi = simd_min((v == gm) ? ix : 0xffffffffu);
+        if (tid == 0u) {
+            OutIds[tgid] = gi;
+        }
+    }
+}

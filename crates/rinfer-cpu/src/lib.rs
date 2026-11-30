@@ -197,6 +197,31 @@ impl ComputeBackend for CpuBackend {
         ops::cast_dtype(src, dst)
     }
 
+    fn split_qkv(
+        &self,
+        qkv: &Tensor,
+        q_dim: usize,
+        k_dim: usize,
+        v_dim: usize,
+        q: &mut Tensor,
+        k: &mut Tensor,
+        v: &mut Tensor,
+    ) -> Result<()> {
+        ops::split_qkv(qkv, q_dim, k_dim, v_dim, q, k, v)
+    }
+
+    fn concat_last_dim(&self, a: &Tensor, b: &Tensor, out: &mut Tensor) -> Result<()> {
+        ops::concat_last_dim(a, b, out)
+    }
+
+    fn select_rows(&self, src: &Tensor, indices: &Tensor, out: &mut Tensor) -> Result<()> {
+        ops::select_rows(src, indices, out)
+    }
+
+    fn argmax_rows(&self, logits: &Tensor, out_ids: &mut Tensor) -> Result<()> {
+        ops::argmax_rows(logits, out_ids)
+    }
+
     fn reshape_and_cache(
         &self,
         k: &Tensor,

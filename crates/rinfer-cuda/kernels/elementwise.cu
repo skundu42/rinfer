@@ -476,3 +476,121 @@ extern "C" __global__ void upsample_nearest_2x_kernel(
     if (ox >= ow || oy >= oh || bc >= bc_total) return;
     store_elem(Out, (bc * oh + oy) * ow + ox, o_dt, load_elem(Input, (bc * h + (oy >> 1)) * w + (ox >> 1), in_dt));
 }
+
+extern "C" __global__ void split_qkv_kernel(
+    const uint8_t* Qkv, uint8_t* Q, uint8_t* K, uint8_t* V,
+    uint32_t t, uint32_t q_dim, uint32_t k_dim, uint32_t v_dim, uint32_t elem_bytes
+) {
+    uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t row = blockIdx.y;
+    uint32_t total = q_dim + k_dim + v_dim;
+    if (row >= t || col >= total) return;
+    uint32_t src_elem = row * total + col;
+    if (elem_bytes == 2u) {
+        uint16_t val = reinterpret_cast<const uint16_t*>(Qkv)[src_elem];
+        if (col < q_dim) reinterpret_cast<uint16_t*>(Q)[row * q_dim + col] = val;
+        else if (col < q_dim + k_dim) reinterpret_cast<uint16_t*>(K)[row * k_dim + (col - q_dim)] = val;
+        else reinterpret_cast<uint16_t*>(V)[row * v_dim + (col - q_dim - k_dim)] = val;
+    } else if (elem_bytes == 4u) {
+        uint32_t val = reinterpret_cast<const uint32_t*>(Qkv)[src_elem];
+        if (col < q_dim) reinterpret_cast<uint32_t*>(Q)[row * q_dim + col] = val;
+        else if (col < q_dim + k_dim) reinterpret_cast<uint32_t*>(K)[row * k_dim + (col - q_dim)] = val;
+        else reinterpret_cast<uint32_t*>(V)[row * v_dim + (col - q_dim - k_dim)] = val;
+    } else {
+        const uint8_t* sp = Qkv + (size_t)src_elem * elem_bytes;
+        uint8_t* dp = (col < q_dim)
+            ? (Q + ((size_t)row * q_dim + col) * elem_bytes)
+            : (col < q_dim + k_dim)
+                ? (K + ((size_t)row * k_dim + (col - q_dim)) * elem_bytes)
+                : (V + ((size_t)row * v_dim + (col - q_dim - k_dim)) * elem_bytes);
+        for (uint32_t b = 0; b < elem_bytes; b++) dp[b] = sp[b];
+    }
+}
+
+extern "C" __global__ void concat_last_dim_kernel(
+    const uint8_t* A, const uint8_t* B, uint8_t* Out,
+    uint32_t t, uint32_t d0, uint32_t d1, uint32_t elem_bytes
+) {
+    uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t row = blockIdx.y;
+    uint32_t total = d0 + d1;
+    if (row >= t || col >= total) return;
+    uint32_t dst_elem = row * total + col;
+    if (elem_bytes == 2u) {
+        uint16_t val = (col < d0)
+            ? reinterpret_cast<const uint16_t*>(A)[row * d0 + col]
+            : reinterpret_cast<const uint16_t*>(B)[row * d1 + (col - d0)];
+        reinterpret_cast<uint16_t*>(Out)[dst_elem] = val;
+    } else if (elem_bytes == 4u) {
+        uint32_t val = (col < d0)
+            ? reinterpret_cast<const uint32_t*>(A)[row * d0 + col]
+            : reinterpret_cast<const uint32_t*>(B)[row * d1 + (col - d0)];
+        reinterpret_cast<uint32_t*>(Out)[dst_elem] = val;
+    } else {
+        const uint8_t* sp = (col < d0)
+            ? (A + ((size_t)row * d0 + col) * elem_bytes)
+            : (B + ((size_t)row * d1 + (col - d0)) * elem_bytes);
+        uint8_t* dp = Out + (size_t)dst_elem * elem_bytes;
+        for (uint32_t b = 0; b < elem_bytes; b++) dp[b] = sp[b];
+    }
+}
+
+extern "C" __global__ void select_rows_kernel(
+    const uint8_t* Src, const uint8_t* Indices, uint8_t* Out,
+    uint32_t num_out, uint32_t hidden, uint32_t elem_bytes, int idx_dt
+) {
+    uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t out_row = blockIdx.y;
+    if (out_row >= num_out || col >= hidden) return;
+    int src_row = (idx_dt == DTYPE_U32)
+        ? (int)reinterpret_cast<const uint32_t*>(Indices)[out_row]
+        : reinterpret_cast<const int*>(Indices)[out_row];
+    if (src_row < 0) return;
+    size_t src_elem = (size_t)src_row * hidden + col;
+    size_t dst_elem = (size_t)out_row * hidden + col;
+    if (elem_bytes == 2u) {
+        reinterpret_cast<uint16_t*>(Out)[dst_elem] = reinterpret_cast<const uint16_t*>(Src)[src_elem];
+    } else if (elem_bytes == 4u) {
+        reinterpret_cast<uint32_t*>(Out)[dst_elem] = reinterpret_cast<const uint32_t*>(Src)[src_elem];
+    } else {
+        for (uint32_t b = 0; b < elem_bytes; b++) {
+            Out[dst_elem * elem_bytes + b] = Src[src_elem * elem_bytes + b];
+        }
+    }
+}
+
+extern "C" __global__ void argmax_rows_kernel(
+    const uint8_t* Logits, uint32_t* OutIds, uint32_t rows, uint32_t cols, int logits_dt
+) {
+    uint32_t r = blockIdx.x;
+    if (r >= rows) return;
+    __shared__ float s_val[8];
+    __shared__ uint32_t s_idx[8];
+    uint32_t tid = threadIdx.x;
+    size_t base = (size_t)r * cols;
+    float best_v = -INFINITY;
+    uint32_t best_i = 0u;
+    for (uint32_t c = tid; c < cols; c += blockDim.x) {
+        float v = load_elem(Logits, base + c, logits_dt);
+        if (v > best_v) { best_v = v; best_i = c; }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor_sync(0xffffffff, best_v, off);
+        uint32_t oi = __shfl_xor_sync(0xffffffff, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    if ((tid & 31u) == 0u) { s_val[tid >> 5] = best_v; s_idx[tid >> 5] = best_i; }
+    __syncthreads();
+    if (tid == 0u) {
+        float bv = -INFINITY;
+        uint32_t bi = 0u;
+        uint32_t warps = (blockDim.x + 31u) >> 5;
+        for (uint32_t w = 0; w < warps; w++) {
+            if (s_val[w] > bv || (s_val[w] == bv && s_idx[w] < bi)) {
+                bv = s_val[w];
+                bi = s_idx[w];
+            }
+        }
+        OutIds[r] = bi;
+    }
+}

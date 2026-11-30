@@ -10,20 +10,20 @@ struct GemmParams {
 };
 
 // Hardware simdgroup_matrix 32x32 tiled GEMM: C[M, N] = A[M, K] * B[N, K]^T
-// Threadgroup: 128 threads (4 simdgroups, 2x2 layout of 16x16 tiles).
+// Threadgroup: 128 threads (4 simdgroups, 2x2 layout; each simdgroup computes 16x16 = 2x2 tiles of 8x8).
 constant uint BM = 32;
 constant uint BN = 32;
 constant uint BK = 32;
-constant uint PAD = 4; // 32 + 4 = 36 stride to avoid bank conflicts
+constant uint PAD = 8; // 32 + 8 = 40 stride (16-byte aligned for 16-bit & 32-bit tiles)
 
-template<typename TA, typename TB>
-inline void gemm_tiled_impl(
-    device const TA* A,
-    device const TB* B,
+template<typename ElemT, typename SgMat>
+inline void gemm_native_impl(
+    device const ElemT* A,
+    device const ElemT* B,
     device uchar* C,
     constant GemmParams& p,
-    threadgroup float* As,
-    threadgroup float* Bs,
+    threadgroup ElemT* As,
+    threadgroup ElemT* Bs,
     threadgroup float* Cs,
     uint2 tgid,
     uint tid_in_tg,
@@ -32,8 +32,8 @@ inline void gemm_tiled_impl(
     uint row0 = tgid.y * BM;
     uint col0 = tgid.x * BN;
 
-    uint sg_m = sg_id >> 1; // 0 or 1
-    uint sg_n = sg_id & 1u; // 0 or 1
+    uint sg_m = sg_id >> 1; // 0..1 -> 16 rows
+    uint sg_n = sg_id & 1u; // 0..1 -> 16 cols
 
     simdgroup_float8x8 acc[2][2];
     for (uint i = 0; i < 2; i++) {
@@ -43,36 +43,31 @@ inline void gemm_tiled_impl(
     }
 
     for (uint k0 = 0; k0 < p.K; k0 += BK) {
-        // Cooperatively load BM*BK = 1024 elems with 128 threads -> 8 elems/thread
         for (uint idx = tid_in_tg; idx < BM * BK; idx += 128) {
             uint lr = idx / BK;
             uint lc = idx % BK;
             uint gr = row0 + lr;
             uint gc = k0 + lc;
-            float val = (gr < p.M && gc < p.K) ? float(A[gr * p.K + gc]) : 0.0f;
-            As[lr * (BK + PAD) + lc] = val;
+            As[lr * (BK + PAD) + lc] = (gr < p.M && gc < p.K) ? A[gr * p.K + gc] : ElemT(0.0f);
         }
-        // Cooperatively load BN*BK = 1024 elems from B[N, K]
         for (uint idx = tid_in_tg; idx < BN * BK; idx += 128) {
             uint lr = idx / BK;
             uint lc = idx % BK;
             uint gn = col0 + lr;
             uint gk = k0 + lc;
-            float val = (gn < p.N && gk < p.K) ? float(B[gn * p.K + gk]) : 0.0f;
-            Bs[lr * (BK + PAD) + lc] = val;
+            Bs[lr * (BK + PAD) + lc] = (gn < p.N && gk < p.K) ? B[gn * p.K + gk] : ElemT(0.0f);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (uint ks = 0; ks < BK; ks += 8) {
-            simdgroup_float8x8 ma[2];
-            simdgroup_float8x8 mb[2];
+            SgMat ma[2];
+            SgMat mb[2];
             for (uint im = 0; im < 2; im++) {
                 uint ar = sg_m * 16 + im * 8;
                 simdgroup_load(ma[im], &As[ar * (BK + PAD) + ks], BK + PAD, ulong2(0, 0), false);
             }
             for (uint in = 0; in < 2; in++) {
                 uint bn = sg_n * 16 + in * 8;
-                // B tile is stored [N, K]; transpose=true loads [K, N] slice!
                 simdgroup_load(mb[in], &Bs[bn * (BK + PAD) + ks], BK + PAD, ulong2(0, 0), true);
             }
             for (uint im = 0; im < 2; im++) {
@@ -84,7 +79,6 @@ inline void gemm_tiled_impl(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Store accumulators to threadgroup staging tile, then bounds-checked global write
     for (uint im = 0; im < 2; im++) {
         for (uint in = 0; in < 2; in++) {
             uint cr = sg_m * 16 + im * 8;
@@ -117,7 +111,7 @@ kernel void gemm_f32_f32(
     threadgroup float As[BM * (BK + PAD)];
     threadgroup float Bs[BN * (BK + PAD)];
     threadgroup float Cs[BM * BN];
-    gemm_tiled_impl(A, B, C, p, As, Bs, Cs, tgid, tid_in_tg, sg_id);
+    gemm_native_impl<float, simdgroup_float8x8>(A, B, C, p, As, Bs, Cs, tgid, tid_in_tg, sg_id);
 }
 
 kernel void gemm_f16_f16(
@@ -129,10 +123,10 @@ kernel void gemm_f16_f16(
     uint tid_in_tg [[thread_index_in_threadgroup]],
     uint sg_id [[simdgroup_index_in_threadgroup]]
 ) {
-    threadgroup float As[BM * (BK + PAD)];
-    threadgroup float Bs[BN * (BK + PAD)];
+    threadgroup half As[BM * (BK + PAD)];
+    threadgroup half Bs[BN * (BK + PAD)];
     threadgroup float Cs[BM * BN];
-    gemm_tiled_impl(A, B, C, p, As, Bs, Cs, tgid, tid_in_tg, sg_id);
+    gemm_native_impl<half, simdgroup_half8x8>(A, B, C, p, As, Bs, Cs, tgid, tid_in_tg, sg_id);
 }
 
 kernel void gemm_bf16_bf16(
@@ -144,10 +138,10 @@ kernel void gemm_bf16_bf16(
     uint tid_in_tg [[thread_index_in_threadgroup]],
     uint sg_id [[simdgroup_index_in_threadgroup]]
 ) {
-    threadgroup float As[BM * (BK + PAD)];
-    threadgroup float Bs[BN * (BK + PAD)];
+    threadgroup bfloat As[BM * (BK + PAD)];
+    threadgroup bfloat Bs[BN * (BK + PAD)];
     threadgroup float Cs[BM * BN];
-    gemm_tiled_impl(A, B, C, p, As, Bs, Cs, tgid, tid_in_tg, sg_id);
+    gemm_native_impl<bfloat, simdgroup_bfloat8x8>(A, B, C, p, As, Bs, Cs, tgid, tid_in_tg, sg_id);
 }
 
 // Generic mixed-dtype GEMM fallback (handles mixed A/B dtypes)

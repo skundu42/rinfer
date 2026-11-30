@@ -6,7 +6,68 @@ use rinfer_core::{
 };
 use rinfer_formats::WeightSource;
 use rinfer_kv::KvBlockPool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+struct StepScratchpad {
+    cap_t: usize,
+    h: usize,
+    q_dim: usize,
+    kv_dim: usize,
+    inter_local: usize,
+    dt: DType,
+    norm_buf: Tensor,
+    qkv_buf: Tensor,
+    q_buf: Tensor,
+    k_buf: Tensor,
+    v_buf: Tensor,
+    attn_out: Tensor,
+    proj_out: Tensor,
+    gate_up_buf: Tensor,
+    gate_tmp: Tensor,
+    up_tmp: Tensor,
+    mlp_act: Tensor,
+}
+
+impl StepScratchpad {
+    fn new(
+        b: &dyn ComputeBackend,
+        cap_t: usize,
+        h: usize,
+        q_dim: usize,
+        kv_dim: usize,
+        inter_local: usize,
+        dt: DType,
+    ) -> Result<Self> {
+        Ok(Self {
+            cap_t,
+            h,
+            q_dim,
+            kv_dim,
+            inter_local,
+            dt,
+            norm_buf: b.alloc(Shape::new(&[cap_t, h])?, dt)?,
+            qkv_buf: b.alloc(Shape::new(&[cap_t, q_dim + 2 * kv_dim])?, dt)?,
+            q_buf: b.alloc(Shape::new(&[cap_t, q_dim])?, dt)?,
+            k_buf: b.alloc(Shape::new(&[cap_t, kv_dim])?, dt)?,
+            v_buf: b.alloc(Shape::new(&[cap_t, kv_dim])?, dt)?,
+            attn_out: b.alloc(Shape::new(&[cap_t, q_dim])?, dt)?,
+            proj_out: b.alloc(Shape::new(&[cap_t, h])?, dt)?,
+            gate_up_buf: b.alloc(Shape::new(&[cap_t, 2 * inter_local])?, dt)?,
+            gate_tmp: b.alloc(Shape::new(&[cap_t, inter_local])?, dt)?,
+            up_tmp: b.alloc(Shape::new(&[cap_t, inter_local])?, dt)?,
+            mlp_act: b.alloc(Shape::new(&[cap_t, inter_local])?, dt)?,
+        })
+    }
+
+    fn matches(&self, t: usize, h: usize, q_dim: usize, kv_dim: usize, inter_local: usize, dt: DType) -> bool {
+        self.cap_t >= t
+            && self.h == h
+            && self.q_dim == q_dim
+            && self.kv_dim == kv_dim
+            && self.inter_local == inter_local
+            && self.dt == dt
+    }
+}
 
 enum QkvProj {
     Fused(Linear),
@@ -46,6 +107,7 @@ pub struct DecoderTransformer {
     lm_head: Option<Linear>,
     rope_cfg: RopeConfig,
     attn_scale: f32,
+    scratch: Mutex<Option<StepScratchpad>>,
 }
 
 impl DecoderTransformer {
@@ -250,6 +312,7 @@ impl DecoderTransformer {
             lm_head,
             rope_cfg,
             attn_scale,
+            scratch: Mutex::new(None),
         })
     }
 
@@ -411,31 +474,26 @@ impl DecoderTransformer {
             lm_head,
             rope_cfg,
             attn_scale,
+            scratch: Mutex::new(None),
         })
     }
 }
 
-impl TextModel for DecoderTransformer {
-    fn config(&self) -> &ModelConfig {
-        &self.config
-    }
-
-    fn num_local_layers(&self) -> usize {
-        self.layers.len()
-    }
-
-    fn num_local_kv_heads(&self) -> usize {
-        self.local_kv_heads
-    }
-
-    fn forward(&self, batch: &ForwardBatch, kv_pool: &mut KvBlockPool) -> Result<Tensor> {
+impl DecoderTransformer {
+    /// Forward pass returning un-synced device logits (`[num_out, vocab_size]` in `compute_dtype`),
+    /// or `None` when this stage has no outputs (`t == 0`, `num_out == 0`, or non-final PP stage).
+    fn forward_logits_dt(
+        &self,
+        batch: &ForwardBatch,
+        kv_pool: &mut KvBlockPool,
+    ) -> Result<Option<Tensor>> {
         let t = batch.total_tokens;
         let h = self.config.hidden_size;
         let dt = self.config.compute_dtype;
         let b = self.backend.as_ref();
 
         if t == 0 {
-            return b.alloc_zeros(Shape::new(&[0, self.config.vocab_size])?, DType::F32);
+            return Ok(None);
         }
 
         b.begin_step()?;
@@ -533,21 +591,38 @@ impl TextModel for DecoderTransformer {
         let kv_dim = self.local_kv_heads * hd;
         let inter_local = self.config.intermediate_size / self.tp_comm.world_size();
 
-        // Reusable step scratchpads
-        let mut norm_buf = b.alloc(Shape::new(&[t, h])?, dt)?;
-        let mut qkv_buf = b.alloc(Shape::new(&[t, q_dim + 2 * kv_dim])?, dt)?;
-        let mut q_buf = b.alloc(Shape::new(&[t, q_dim])?, dt)?;
-        let mut k_buf = b.alloc(Shape::new(&[t, kv_dim])?, dt)?;
-        let mut v_buf = b.alloc(Shape::new(&[t, kv_dim])?, dt)?;
-        let attn_out = b.alloc(Shape::new(&[t, q_dim])?, dt)?;
-        let mut proj_out = b.alloc(Shape::new(&[t, h])?, dt)?;
-        let mut gate_up_buf = b.alloc(Shape::new(&[t, 2 * inter_local])?, dt)?;
-        let mut gate_tmp = b.alloc(Shape::new(&[t, inter_local])?, dt)?;
-        let mut up_tmp = b.alloc(Shape::new(&[t, inter_local])?, dt)?;
-        let mut mlp_act = b.alloc(Shape::new(&[t, inter_local])?, dt)?;
-
-        let qkv_bytes = q_dim * dt.size_bytes();
-        let kv_bytes = kv_dim * dt.size_bytes();
+        // Persistent step scratchpad: avoids per-step GPU buffer pool alloc/free churn.
+        let mut scratch_guard = self.scratch.lock().map_err(|_| {
+            RinferError::BackendError("transformer scratchpad mutex poisoned".into())
+        })?;
+        let need_realloc = match scratch_guard.as_ref() {
+            Some(s) => !s.matches(t, h, q_dim, kv_dim, inter_local, dt),
+            None => true,
+        };
+        if need_realloc {
+            let cap_t = t.max(16);
+            *scratch_guard = Some(StepScratchpad::new(
+                b,
+                cap_t,
+                h,
+                q_dim,
+                kv_dim,
+                inter_local,
+                dt,
+            )?);
+        }
+        let sp = scratch_guard.as_ref().unwrap();
+        let mut norm_buf = sp.norm_buf.slice_outer(0, t)?;
+        let mut qkv_buf = sp.qkv_buf.slice_outer(0, t)?;
+        let mut q_buf = sp.q_buf.slice_outer(0, t)?;
+        let mut k_buf = sp.k_buf.slice_outer(0, t)?;
+        let mut v_buf = sp.v_buf.slice_outer(0, t)?;
+        let attn_out = sp.attn_out.slice_outer(0, t)?;
+        let mut proj_out = sp.proj_out.slice_outer(0, t)?;
+        let mut gate_up_buf = sp.gate_up_buf.slice_outer(0, t)?;
+        let mut gate_tmp = sp.gate_tmp.slice_outer(0, t)?;
+        let mut up_tmp = sp.up_tmp.slice_outer(0, t)?;
+        let mut mlp_act = sp.mlp_act.slice_outer(0, t)?;
 
         for (local_l, layer) in self.layers.iter().enumerate() {
             // 1. Pre-attention RMSNorm
@@ -559,38 +634,11 @@ impl TextModel for DecoderTransformer {
                 &mut norm_buf,
             )?;
 
-            // 2. QKV Projection
+            // 2. QKV Projection (zero host round-trips, single GPU split kernel for fused)
             match &layer.qkv {
                 QkvProj::Fused(lin) => {
                     lin.forward(b, self.tp_comm.as_ref(), &norm_buf, &mut qkv_buf)?;
-                    // Copy strided [T, q + k + v] into contiguous q_buf, k_buf, v_buf
-                    // Wait: we can unpack Q, K, V cleanly or use slice if T==1!
-                    if t == 1 {
-                        let qkv_flat = qkv_buf.view_reshape(&[q_dim + 2 * kv_dim])?;
-                        let q_src = qkv_flat.slice_outer(0, q_dim)?.view_reshape(&[1, q_dim])?;
-                        let k_src = qkv_flat.slice_outer(q_dim, q_dim + kv_dim)?.view_reshape(&[1, kv_dim])?;
-                        let v_src = qkv_flat.slice_outer(q_dim + kv_dim, q_dim + 2 * kv_dim)?.view_reshape(&[1, kv_dim])?;
-                        b.copy_tensor(&q_src, &mut q_buf)?;
-                        b.copy_tensor(&k_src, &mut k_buf)?;
-                        b.copy_tensor(&v_src, &mut v_buf)?;
-                    } else {
-                        b.end_step_and_sync()?;
-                        let raw = b.copy_to_host(&qkv_buf)?;
-                        let row_bytes = (q_dim + 2 * kv_dim) * dt.size_bytes();
-                        let mut qb = Vec::with_capacity(t * qkv_bytes);
-                        let mut kb = Vec::with_capacity(t * kv_bytes);
-                        let mut vb = Vec::with_capacity(t * kv_bytes);
-                        for ti in 0..t {
-                            let r = &raw[ti * row_bytes..(ti + 1) * row_bytes];
-                            qb.extend_from_slice(&r[0..qkv_bytes]);
-                            kb.extend_from_slice(&r[qkv_bytes..qkv_bytes + kv_bytes]);
-                            vb.extend_from_slice(&r[qkv_bytes + kv_bytes..]);
-                        }
-                        q_buf = b.from_host_bytes(&qb, Shape::new(&[t, q_dim])?, dt)?;
-                        k_buf = b.from_host_bytes(&kb, Shape::new(&[t, kv_dim])?, dt)?;
-                        v_buf = b.from_host_bytes(&vb, Shape::new(&[t, kv_dim])?, dt)?;
-                        b.begin_step()?;
-                    }
+                    b.split_qkv(&qkv_buf, q_dim, kv_dim, kv_dim, &mut q_buf, &mut k_buf, &mut v_buf)?;
                 }
                 QkvProj::Unfused { q, k, v } => {
                     q.forward(b, self.tp_comm.as_ref(), &norm_buf, &mut q_buf)?;
@@ -690,27 +738,7 @@ impl TextModel for DecoderTransformer {
                 MlpProj::Unfused { gate, up } => {
                     gate.forward(b, self.tp_comm.as_ref(), &norm_buf, &mut gate_tmp)?;
                     up.forward(b, self.tp_comm.as_ref(), &norm_buf, &mut up_tmp)?;
-                    if t == 1 {
-                        let g_flat = gate_tmp.view_reshape(&[inter_local])?;
-                        let u_flat = up_tmp.view_reshape(&[inter_local])?;
-                        let gu_flat = gate_up_buf.view_reshape(&[2 * inter_local])?;
-                        let mut d0 = gu_flat.slice_outer(0, inter_local)?;
-                        let mut d1 = gu_flat.slice_outer(inter_local, 2 * inter_local)?;
-                        b.copy_tensor(&g_flat, &mut d0)?;
-                        b.copy_tensor(&u_flat, &mut d1)?;
-                    } else {
-                        b.end_step_and_sync()?;
-                        let gb = b.copy_to_host(&gate_tmp)?;
-                        let ub = b.copy_to_host(&up_tmp)?;
-                        let row_b = inter_local * dt.size_bytes();
-                        let mut comb = Vec::with_capacity(t * 2 * row_b);
-                        for ti in 0..t {
-                            comb.extend_from_slice(&gb[ti * row_b..(ti + 1) * row_b]);
-                            comb.extend_from_slice(&ub[ti * row_b..(ti + 1) * row_b]);
-                        }
-                        gate_up_buf = b.from_host_bytes(&comb, Shape::new(&[t, 2 * inter_local])?, dt)?;
-                        b.begin_step()?;
-                    }
+                    b.concat_last_dim(&gate_tmp, &up_tmp, &mut gate_up_buf)?;
                 }
             }
 
@@ -726,28 +754,25 @@ impl TextModel for DecoderTransformer {
         if self.pp_comm.rank() + 1 < self.pp_comm.world_size() {
             self.pp_comm.send(b, &hidden, self.pp_comm.rank() + 1)?;
             b.end_step_and_sync()?;
-            return Ok(hidden);
+            return Ok(None);
         }
 
-        // Final stage: apply norm + lm_head ONLY on `last_token_indices`
         let norm = self.final_norm.as_ref().unwrap();
         let lm_head = self.lm_head.as_ref().unwrap();
 
         let num_out = batch.last_token_indices.len();
         if num_out == 0 {
             b.end_step_and_sync()?;
-            return b.alloc_zeros(Shape::new(&[0, self.config.vocab_size])?, DType::F32);
+            return Ok(None);
         }
 
         let selected_hidden = if num_out == t && batch.last_token_indices.iter().enumerate().all(|(i, &idx)| i == idx) {
             hidden
         } else {
-            let sel = b.alloc(Shape::new(&[num_out, h])?, dt)?;
-            for (out_i, &tok_idx) in batch.last_token_indices.iter().enumerate() {
-                let src_row = hidden.slice_outer(tok_idx, tok_idx + 1)?;
-                let mut dst_row = sel.slice_outer(out_i, out_i + 1)?;
-                b.copy_tensor(&src_row, &mut dst_row)?;
-            }
+            let idx_u32: Vec<u32> = batch.last_token_indices.iter().map(|&i| i as u32).collect();
+            let idx_t = b.from_host_bytes(bytemuck::cast_slice(&idx_u32), Shape::new(&[num_out])?, DType::U32)?;
+            let mut sel = b.alloc(Shape::new(&[num_out, h])?, dt)?;
+            b.select_rows(&hidden, &idx_t, &mut sel)?;
             sel
         };
 
@@ -762,7 +787,44 @@ impl TextModel for DecoderTransformer {
 
         let mut logits_dt = b.alloc(Shape::new(&[num_out, self.config.vocab_size])?, dt)?;
         lm_head.forward(b, self.tp_comm.as_ref(), &normed_last, &mut logits_dt)?;
+        Ok(Some(logits_dt))
+    }
 
+    /// Greedy-fast forward pass computing on-device `argmax_rows` without F32 cast or full-vocab host transfer.
+    pub fn forward_greedy(&self, batch: &ForwardBatch, kv_pool: &mut KvBlockPool) -> Result<Vec<u32>> {
+        let Some(logits_dt) = self.forward_logits_dt(batch, kv_pool)? else {
+            return Ok(Vec::new());
+        };
+        let b = self.backend.as_ref();
+        let num_out = logits_dt.shape.dim(0)?;
+        let mut out_ids = b.alloc(Shape::new(&[num_out])?, DType::U32)?;
+        b.argmax_rows(&logits_dt, &mut out_ids)?;
+        b.end_step_and_sync()?;
+        let bytes = b.copy_to_host(&out_ids)?;
+        Ok(bytemuck::cast_slice(&bytes).to_vec())
+    }
+}
+
+impl TextModel for DecoderTransformer {
+    fn config(&self) -> &ModelConfig {
+        &self.config
+    }
+
+    fn num_local_layers(&self) -> usize {
+        self.layers.len()
+    }
+
+    fn num_local_kv_heads(&self) -> usize {
+        self.local_kv_heads
+    }
+
+    fn forward(&self, batch: &ForwardBatch, kv_pool: &mut KvBlockPool) -> Result<Tensor> {
+        let b = self.backend.as_ref();
+        let dt = self.config.compute_dtype;
+        let Some(logits_dt) = self.forward_logits_dt(batch, kv_pool)? else {
+            return b.alloc_zeros(Shape::new(&[0, self.config.vocab_size])?, DType::F32);
+        };
+        let num_out = logits_dt.shape.dim(0)?;
         let logits_f32 = if dt == DType::F32 {
             logits_dt
         } else {
@@ -770,7 +832,6 @@ impl TextModel for DecoderTransformer {
             b.cast_dtype(&logits_dt, &mut out)?;
             out
         };
-
         b.end_step_and_sync()?;
         Ok(logits_f32)
     }

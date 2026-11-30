@@ -153,6 +153,29 @@ pub trait ComputeBackend: Send + Sync {
     fn scale_inplace(&self, a: &mut Tensor, scale: f32) -> Result<()>;
     fn cast_dtype(&self, src: &Tensor, dst: &mut Tensor) -> Result<()>;
 
+    // ---- Layout / selection / fast greedy argmax ----
+    /// Splits packed `qkv [T, q_dim + k_dim + v_dim]` -> `q [T, q_dim]`, `k [T, k_dim]`, `v [T, v_dim]`.
+    #[allow(clippy::too_many_arguments)]
+    fn split_qkv(
+        &self,
+        qkv: &Tensor,
+        q_dim: usize,
+        k_dim: usize,
+        v_dim: usize,
+        q: &mut Tensor,
+        k: &mut Tensor,
+        v: &mut Tensor,
+    ) -> Result<()>;
+
+    /// Concatenates `a [T, d0]` and `b [T, d1]` along the last dimension -> `out [T, d0 + d1]`.
+    fn concat_last_dim(&self, a: &Tensor, b: &Tensor, out: &mut Tensor) -> Result<()>;
+
+    /// Gathers rows `indices [K]` (I32/U32) from `src [T, H]` -> `out [K, H]`.
+    fn select_rows(&self, src: &Tensor, indices: &Tensor, out: &mut Tensor) -> Result<()>;
+
+    /// Greedy argmax over last dim of `logits [rows, cols]` -> `out_ids [rows]` (U32).
+    fn argmax_rows(&self, logits: &Tensor, out_ids: &mut Tensor) -> Result<()>;
+
     // ---- KV Cache & PagedAttention operations ----
     /// Writes `k [T, num_kv_heads, head_dim]` and `v [T, num_kv_heads, head_dim]`
     /// into paged caches `[num_blocks, num_kv_heads, block_size, head_dim]` using `slot_mapping [T]` (I32).

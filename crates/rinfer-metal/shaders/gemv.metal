@@ -9,9 +9,8 @@ struct GemvParams {
     int out_dtype;
 };
 
-// Vectorized GEMV for decode / small M (M <= 4):
-// 4 simdgroups per threadgroup (128 threads), 1 simdgroup (32 lanes) per output row n.
-// Grid: (ceil(N / 4), M, 1), Threadgroup: (32, 4, 1).
+// Vectorized 2-row-per-simdgroup GEMV for M == 1 (8 output rows per 128-thread TG):
+// Grid: (ceil(N / 8), M, 1), Threadgroup: (32, 4, 1).
 kernel void gemv_generic(
     device const uchar* A [[buffer(0)]],
     device const uchar* B [[buffer(1)]],
@@ -21,48 +20,230 @@ kernel void gemv_generic(
     uint2 tid [[thread_position_in_threadgroup]]
 ) {
     uint m = tgid.y;
-    uint n = tgid.x * 4 + tid.y;
-    if (m >= p.M || n >= p.N) return;
+    uint n0 = tgid.x * 8u + tid.y * 2u;
+    if (m >= p.M || n0 >= p.N) return;
+    uint n1 = n0 + 1u;
+    bool has_n1 = (n1 < p.N);
 
     uint lane = tid.x;
     uint a_base = m * p.K;
-    uint b_base = n * p.K;
+    uint b0_base = n0 * p.K;
+    uint b1_base = has_n1 ? (n1 * p.K) : b0_base;
 
-    float sum = 0.0f;
-    // Fast vec4 path when types are homogeneous and K divisible by 4
-    if (p.a_dtype == DTYPE_BF16 && p.b_dtype == DTYPE_BF16 && (p.K & 3u) == 0u) {
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+
+    if (p.a_dtype == DTYPE_BF16 && p.b_dtype == DTYPE_BF16 && (p.K & 7u) == 0u) {
         device const bfloat4* a4 = reinterpret_cast<device const bfloat4*>(A + a_base * 2);
-        device const bfloat4* b4 = reinterpret_cast<device const bfloat4*>(B + b_base * 2);
+        device const bfloat4* b0 = reinterpret_cast<device const bfloat4*>(B + b0_base * 2);
+        device const bfloat4* b1 = reinterpret_cast<device const bfloat4*>(B + b1_base * 2);
+        uint k4 = p.K >> 2;
+        uint i = lane * 2;
+        for (; i + 1 < k4; i += 64) {
+            float4 va0 = float4(a4[i]);
+            float4 va1 = float4(a4[i + 1]);
+            sum0 += dot(va0, float4(b0[i])) + dot(va1, float4(b0[i + 1]));
+            if (has_n1) {
+                sum1 += dot(va0, float4(b1[i])) + dot(va1, float4(b1[i + 1]));
+            }
+        }
+        if (i < k4) {
+            float4 va0 = float4(a4[i]);
+            sum0 += dot(va0, float4(b0[i]));
+            if (has_n1) {
+                sum1 += dot(va0, float4(b1[i]));
+            }
+        }
+    } else if (p.a_dtype == DTYPE_BF16 && p.b_dtype == DTYPE_BF16 && (p.K & 3u) == 0u) {
+        device const bfloat4* a4 = reinterpret_cast<device const bfloat4*>(A + a_base * 2);
+        device const bfloat4* b0 = reinterpret_cast<device const bfloat4*>(B + b0_base * 2);
+        device const bfloat4* b1 = reinterpret_cast<device const bfloat4*>(B + b1_base * 2);
         uint k4 = p.K >> 2;
         for (uint i = lane; i < k4; i += 32) {
             float4 va = float4(a4[i]);
-            float4 vb = float4(b4[i]);
-            sum += dot(va, vb);
+            sum0 += dot(va, float4(b0[i]));
+            if (has_n1) sum1 += dot(va, float4(b1[i]));
+        }
+    } else if (p.a_dtype == DTYPE_F16 && p.b_dtype == DTYPE_F16 && (p.K & 7u) == 0u) {
+        device const half4* a4 = reinterpret_cast<device const half4*>(A + a_base * 2);
+        device const half4* b0 = reinterpret_cast<device const half4*>(B + b0_base * 2);
+        device const half4* b1 = reinterpret_cast<device const half4*>(B + b1_base * 2);
+        uint k4 = p.K >> 2;
+        uint i = lane * 2;
+        for (; i + 1 < k4; i += 64) {
+            float4 va0 = float4(a4[i]);
+            float4 va1 = float4(a4[i + 1]);
+            sum0 += dot(va0, float4(b0[i])) + dot(va1, float4(b0[i + 1]));
+            if (has_n1) {
+                sum1 += dot(va0, float4(b1[i])) + dot(va1, float4(b1[i + 1]));
+            }
+        }
+        if (i < k4) {
+            float4 va0 = float4(a4[i]);
+            sum0 += dot(va0, float4(b0[i]));
+            if (has_n1) sum1 += dot(va0, float4(b1[i]));
         }
     } else if (p.a_dtype == DTYPE_F16 && p.b_dtype == DTYPE_F16 && (p.K & 3u) == 0u) {
         device const half4* a4 = reinterpret_cast<device const half4*>(A + a_base * 2);
-        device const half4* b4 = reinterpret_cast<device const half4*>(B + b_base * 2);
+        device const half4* b0 = reinterpret_cast<device const half4*>(B + b0_base * 2);
+        device const half4* b1 = reinterpret_cast<device const half4*>(B + b1_base * 2);
         uint k4 = p.K >> 2;
         for (uint i = lane; i < k4; i += 32) {
             float4 va = float4(a4[i]);
-            float4 vb = float4(b4[i]);
-            sum += dot(va, vb);
+            sum0 += dot(va, float4(b0[i]));
+            if (has_n1) sum1 += dot(va, float4(b1[i]));
         }
     } else if (p.a_dtype == DTYPE_F32 && p.b_dtype == DTYPE_F32 && (p.K & 3u) == 0u) {
         device const float4* a4 = reinterpret_cast<device const float4*>(A + a_base * 4);
-        device const float4* b4 = reinterpret_cast<device const float4*>(B + b_base * 4);
+        device const float4* b0 = reinterpret_cast<device const float4*>(B + b0_base * 4);
+        device const float4* b1 = reinterpret_cast<device const float4*>(B + b1_base * 4);
         uint k4 = p.K >> 2;
         for (uint i = lane; i < k4; i += 32) {
-            sum += dot(a4[i], b4[i]);
+            float4 va = a4[i];
+            sum0 += dot(va, b0[i]);
+            if (has_n1) sum1 += dot(va, b1[i]);
         }
     } else {
         for (uint k = lane; k < p.K; k += 32) {
-            sum += load_elem(A, a_base + k, p.a_dtype) * load_elem(B, b_base + k, p.b_dtype);
+            float va = load_elem(A, a_base + k, p.a_dtype);
+            sum0 += va * load_elem(B, b0_base + k, p.b_dtype);
+            if (has_n1) sum1 += va * load_elem(B, b1_base + k, p.b_dtype);
         }
     }
 
-    sum = simd_sum(sum);
+    sum0 = simd_sum(sum0);
+    sum1 = simd_sum(sum1);
     if (lane == 0) {
-        store_elem(C, m * p.N + n, p.out_dtype, sum);
+        store_elem(C, m * p.N + n0, p.out_dtype, sum0);
+        if (has_n1) {
+            store_elem(C, m * p.N + n1, p.out_dtype, sum1);
+        }
     }
+}
+
+template<uint MAX_M>
+inline void gemv_batched_impl(
+    device const uchar* A,
+    device const uchar* B,
+    device uchar* C,
+    constant GemvParams& p,
+    uint2 tgid,
+    uint2 tid
+) {
+    uint n = tgid.x * 4u + tid.y;
+    if (n >= p.N) return;
+
+    uint lane = tid.x;
+    uint M = min(p.M, MAX_M);
+    float acc[MAX_M];
+    for (uint m = 0; m < MAX_M; m++) acc[m] = 0.0f;
+
+    if (p.a_dtype == DTYPE_BF16 && p.b_dtype == DTYPE_BF16 && (p.K & 7u) == 0u) {
+        device const bfloat4* a4 = reinterpret_cast<device const bfloat4*>(A);
+        device const bfloat4* b4 = reinterpret_cast<device const bfloat4*>(B + (n * p.K) * 2);
+        uint k4 = p.K >> 2;
+        uint i = lane * 2;
+        for (; i + 1 < k4; i += 64) {
+            float4 vb0 = float4(b4[i]);
+            float4 vb1 = float4(b4[i + 1]);
+            for (uint m = 0; m < M; m++) {
+                float4 va0 = float4(a4[m * k4 + i]);
+                float4 va1 = float4(a4[m * k4 + i + 1]);
+                acc[m] += dot(va0, vb0) + dot(va1, vb1);
+            }
+        }
+        if (i < k4) {
+            float4 vb0 = float4(b4[i]);
+            for (uint m = 0; m < M; m++) {
+                acc[m] += dot(float4(a4[m * k4 + i]), vb0);
+            }
+        }
+    } else if (p.a_dtype == DTYPE_BF16 && p.b_dtype == DTYPE_BF16 && (p.K & 3u) == 0u) {
+        device const bfloat4* a4 = reinterpret_cast<device const bfloat4*>(A);
+        device const bfloat4* b4 = reinterpret_cast<device const bfloat4*>(B + (n * p.K) * 2);
+        uint k4 = p.K >> 2;
+        for (uint i = lane; i < k4; i += 32) {
+            float4 vb = float4(b4[i]);
+            for (uint m = 0; m < M; m++) {
+                acc[m] += dot(float4(a4[m * k4 + i]), vb);
+            }
+        }
+    } else if (p.a_dtype == DTYPE_F16 && p.b_dtype == DTYPE_F16 && (p.K & 7u) == 0u) {
+        device const half4* a4 = reinterpret_cast<device const half4*>(A);
+        device const half4* b4 = reinterpret_cast<device const half4*>(B + (n * p.K) * 2);
+        uint k4 = p.K >> 2;
+        uint i = lane * 2;
+        for (; i + 1 < k4; i += 64) {
+            float4 vb0 = float4(b4[i]);
+            float4 vb1 = float4(b4[i + 1]);
+            for (uint m = 0; m < M; m++) {
+                float4 va0 = float4(a4[m * k4 + i]);
+                float4 va1 = float4(a4[m * k4 + i + 1]);
+                acc[m] += dot(va0, vb0) + dot(va1, vb1);
+            }
+        }
+        if (i < k4) {
+            float4 vb0 = float4(b4[i]);
+            for (uint m = 0; m < M; m++) {
+                acc[m] += dot(float4(a4[m * k4 + i]), vb0);
+            }
+        }
+    } else if (p.a_dtype == DTYPE_F16 && p.b_dtype == DTYPE_F16 && (p.K & 3u) == 0u) {
+        device const half4* a4 = reinterpret_cast<device const half4*>(A);
+        device const half4* b4 = reinterpret_cast<device const half4*>(B + (n * p.K) * 2);
+        uint k4 = p.K >> 2;
+        for (uint i = lane; i < k4; i += 32) {
+            float4 vb = float4(b4[i]);
+            for (uint m = 0; m < M; m++) {
+                acc[m] += dot(float4(a4[m * k4 + i]), vb);
+            }
+        }
+    } else if (p.a_dtype == DTYPE_F32 && p.b_dtype == DTYPE_F32 && (p.K & 3u) == 0u) {
+        device const float4* a4 = reinterpret_cast<device const float4*>(A);
+        device const float4* b4 = reinterpret_cast<device const float4*>(B + (n * p.K) * 4);
+        uint k4 = p.K >> 2;
+        for (uint i = lane; i < k4; i += 32) {
+            float4 vb = b4[i];
+            for (uint m = 0; m < M; m++) {
+                acc[m] += dot(a4[m * k4 + i], vb);
+            }
+        }
+    } else {
+        uint b_base = n * p.K;
+        for (uint k = lane; k < p.K; k += 32) {
+            float vb = load_elem(B, b_base + k, p.b_dtype);
+            for (uint m = 0; m < M; m++) {
+                acc[m] += load_elem(A, m * p.K + k, p.a_dtype) * vb;
+            }
+        }
+    }
+
+    for (uint m = 0; m < M; m++) {
+        float s = simd_sum(acc[m]);
+        if (lane == 0) {
+            store_elem(C, m * p.N + n, p.out_dtype, s);
+        }
+    }
+}
+
+kernel void gemv_batched_4(
+    device const uchar* A [[buffer(0)]],
+    device const uchar* B [[buffer(1)]],
+    device uchar* C [[buffer(2)]],
+    constant GemvParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    gemv_batched_impl<4>(A, B, C, p, tgid, tid);
+}
+
+kernel void gemv_batched_8(
+    device const uchar* A [[buffer(0)]],
+    device const uchar* B [[buffer(1)]],
+    device uchar* C [[buffer(2)]],
+    constant GemvParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    gemv_batched_impl<8>(A, B, C, p, tgid, tid);
 }

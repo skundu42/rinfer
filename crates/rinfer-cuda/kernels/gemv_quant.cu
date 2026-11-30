@@ -28,6 +28,37 @@ extern "C" __global__ void gemv_generic(
     }
 }
 
+extern "C" __global__ void gemv_batched(
+    const uint8_t* A,
+    const uint8_t* B,
+    uint8_t* C,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    int a_dtype,
+    int b_dtype,
+    int out_dtype
+) {
+    uint32_t n = blockIdx.x * 4u + threadIdx.y;
+    if (n >= N) return;
+    uint32_t lane = threadIdx.x;
+    uint32_t m_cap = (M < 8u) ? M : 8u;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    uint32_t b_base = n * K;
+    for (uint32_t k = lane; k < K; k += 32u) {
+        float vb = load_elem(B, b_base + k, b_dtype);
+        for (uint32_t m = 0; m < m_cap; m++) {
+            acc[m] += load_elem(A, m * K + k, a_dtype) * vb;
+        }
+    }
+    for (uint32_t m = 0; m < m_cap; m++) {
+        float s = warp_reduce_sum(acc[m]);
+        if (lane == 0u) {
+            store_elem(C, m * N + n, out_dtype, s);
+        }
+    }
+}
+
 extern "C" __global__ void quant_matmul_q4_0(
     const uint8_t* A,
     const uint8_t* W,

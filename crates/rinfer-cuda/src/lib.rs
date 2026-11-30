@@ -188,8 +188,11 @@ mod cuda_backend {
             if m == 0 || n == 0 || k == 0 {
                 return Ok(());
             }
-            if m <= 4 || a.dtype != b_t.dtype || a.dtype != out.dtype {
-                let func = self.rt.func("gemv_generic")?;
+            if m <= 8 || a.dtype != b_t.dtype || a.dtype != out.dtype {
+                let is_batched = (2..=8).contains(&m);
+                let func = self
+                    .rt
+                    .func(if is_batched { "gemv_batched" } else { "gemv_generic" })?;
                 let a_p = cuda_ptr(a)?;
                 let b_p = cuda_ptr(b_t)?;
                 let c_p = cuda_ptr(out)?;
@@ -200,7 +203,7 @@ mod cuda_backend {
                     dtype_code(out.dtype)?,
                 );
                 let cfg = LaunchConfig {
-                    grid_dim: (nu.div_ceil(4), mu, 1),
+                    grid_dim: (nu.div_ceil(4), if is_batched { 1 } else { mu }, 1),
                     block_dim: (32, 4, 1),
                     shared_mem_bytes: 0,
                 };
@@ -219,7 +222,7 @@ mod cuda_backend {
                         .arg(&odt)
                         .launch(cfg)
                 }
-                .map_err(|e| RinferError::BackendError(format!("gemv_generic: {e:?}")))?;
+                .map_err(|e| RinferError::BackendError(format!("gemv: {e:?}")))?;
                 return Ok(());
             }
 
@@ -805,6 +808,147 @@ mod cuda_backend {
                     .launch(LaunchConfig::for_num_elems(n))
             }
             .map_err(|e| RinferError::BackendError(format!("cuda cast_dtype: {e:?}")))?;
+            Ok(())
+        }
+
+        fn split_qkv(
+            &self,
+            qkv: &Tensor,
+            q_dim: usize,
+            k_dim: usize,
+            v_dim: usize,
+            q: &mut Tensor,
+            k: &mut Tensor,
+            v: &mut Tensor,
+        ) -> Result<()> {
+            let t = qkv.shape.dim(0)? as u32;
+            let total = (q_dim + k_dim + v_dim) as u32;
+            if t == 0 || total == 0 {
+                return Ok(());
+            }
+            let f = self.rt.func("split_qkv_kernel")?;
+            let (qkv_p, q_p, k_p, v_p) = (cuda_ptr(qkv)?, cuda_ptr(q)?, cuda_ptr(k)?, cuda_ptr(v)?);
+            let (qu, ku, vu, eb) = (
+                q_dim as u32,
+                k_dim as u32,
+                v_dim as u32,
+                qkv.dtype.size_bytes() as u32,
+            );
+            let cfg = LaunchConfig {
+                grid_dim: (total.div_ceil(256), t, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&qkv_p)
+                    .arg(&q_p)
+                    .arg(&k_p)
+                    .arg(&v_p)
+                    .arg(&t)
+                    .arg(&qu)
+                    .arg(&ku)
+                    .arg(&vu)
+                    .arg(&eb)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda split_qkv: {e:?}")))?;
+            Ok(())
+        }
+
+        fn concat_last_dim(&self, a: &Tensor, b: &Tensor, out: &mut Tensor) -> Result<()> {
+            let t = a.shape.dim(0)? as u32;
+            let d0 = a.shape.dim(1)? as u32;
+            let d1 = b.shape.dim(1)? as u32;
+            let total = d0 + d1;
+            if t == 0 || total == 0 {
+                return Ok(());
+            }
+            let f = self.rt.func("concat_last_dim_kernel")?;
+            let (ap, bp, op) = (cuda_ptr(a)?, cuda_ptr(b)?, cuda_ptr(out)?);
+            let eb = a.dtype.size_bytes() as u32;
+            let cfg = LaunchConfig {
+                grid_dim: (total.div_ceil(256), t, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&ap)
+                    .arg(&bp)
+                    .arg(&op)
+                    .arg(&t)
+                    .arg(&d0)
+                    .arg(&d1)
+                    .arg(&eb)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda concat_last_dim: {e:?}")))?;
+            Ok(())
+        }
+
+        fn select_rows(&self, src: &Tensor, indices: &Tensor, out: &mut Tensor) -> Result<()> {
+            let num_out = indices.numel() as u32;
+            let hidden = src.shape.dim(1)? as u32;
+            if num_out == 0 || hidden == 0 {
+                return Ok(());
+            }
+            let f = self.rt.func("select_rows_kernel")?;
+            let (sp, ip, op) = (cuda_ptr(src)?, cuda_ptr(indices)?, cuda_ptr(out)?);
+            let eb = src.dtype.size_bytes() as u32;
+            let idt = dtype_code(indices.dtype)?;
+            let cfg = LaunchConfig {
+                grid_dim: (hidden.div_ceil(256), num_out, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&sp)
+                    .arg(&ip)
+                    .arg(&op)
+                    .arg(&num_out)
+                    .arg(&hidden)
+                    .arg(&eb)
+                    .arg(&idt)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda select_rows: {e:?}")))?;
+            Ok(())
+        }
+
+        fn argmax_rows(&self, logits: &Tensor, out_ids: &mut Tensor) -> Result<()> {
+            let rows = logits.shape.dim(0)? as u32;
+            let cols = logits.shape.dim(1)? as u32;
+            if rows == 0 {
+                return Ok(());
+            }
+            let f = self.rt.func("argmax_rows_kernel")?;
+            let (lp, op) = (cuda_ptr(logits)?, cuda_ptr(out_ids)?);
+            let ldt = dtype_code(logits.dtype)?;
+            let cfg = LaunchConfig {
+                grid_dim: (rows, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&lp)
+                    .arg(&op)
+                    .arg(&rows)
+                    .arg(&cols)
+                    .arg(&ldt)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda argmax_rows: {e:?}")))?;
             Ok(())
         }
 
