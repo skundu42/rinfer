@@ -49,7 +49,7 @@ brew install rinfer
 docker run --gpus all -p 8000:8000 -v ~/.cache/huggingface:/root/.cache/huggingface \
   ghcr.io/skundu42/rinfer:latest serve Qwen/Qwen3-0.6B --download
 
-# Or install from source with Cargo (add --features cuda,nccl on NVIDIA)
+# Or install from source with Cargo (add --features cuda,nccl for CUDA 12.4+, or --features cuda13,nccl for CUDA 13 / Blackwell)
 cargo install --git https://github.com/skundu42/rinfer.git rinfer-cli
 ```
 

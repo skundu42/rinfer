@@ -2,7 +2,16 @@ pub mod context;
 pub mod marlin;
 pub mod nccl;
 
-#[cfg(feature = "cuda")]
+#[cfg(all(feature = "cuda", feature = "cuda13"))]
+compile_error!(
+    "Features `cuda` (CUDA 12.4) and `cuda13` (CUDA 13.0+) are mutually exclusive; enable only one."
+);
+#[cfg(all(feature = "nccl", not(any(feature = "cuda", feature = "cuda13"))))]
+compile_error!(
+    "Feature `nccl` requires enabling either `cuda` (CUDA 12.4) or `cuda13` (CUDA 13.0+)."
+);
+
+#[cfg(feature = "cuda-runtime")]
 mod cuda_backend {
     use crate::context::{cuda_buf, cuda_ptr, CudaBuffer, CudaRuntime};
     use cudarc::cublas::{result as cublas_res, sys as cublas_sys};
@@ -4586,17 +4595,17 @@ mod cuda_backend {
     }
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-runtime")]
 pub use cuda_backend::CudaBackend;
 
-#[cfg(not(feature = "cuda"))]
+#[cfg(not(feature = "cuda-runtime"))]
 pub struct CudaBackend;
 
-#[cfg(not(feature = "cuda"))]
+#[cfg(not(feature = "cuda-runtime"))]
 impl CudaBackend {
     pub fn new(_device_index: usize) -> rinfer_core::Result<Self> {
         Err(rinfer_core::RinferError::Unsupported(
-            "rinfer compiled without `cuda` feature".into(),
+            "rinfer compiled without `cuda` or `cuda13` feature".into(),
         ))
     }
 }

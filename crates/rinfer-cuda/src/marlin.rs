@@ -1,4 +1,4 @@
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-runtime")]
 mod cuda_marlin {
     use crate::context::{CudaBuffer, CudaRawAlloc, CudaRuntime};
     use cudarc::driver::{CudaSlice, DevicePtr, LaunchConfig, PushKernelArg};
@@ -143,5 +143,5 @@ mod cuda_marlin {
     }
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-runtime")]
 pub use cuda_marlin::*;

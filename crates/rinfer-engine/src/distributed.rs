@@ -58,15 +58,15 @@ pub fn make_backend(device: DeviceId) -> Result<Arc<dyn ComputeBackend>> {
             }
         }
         DeviceId::Cuda(id) => {
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "cuda13"))]
             {
                 Ok(Arc::new(rinfer_cuda::CudaBackend::new(id)?))
             }
-            #[cfg(not(feature = "cuda"))]
+            #[cfg(not(any(feature = "cuda", feature = "cuda13")))]
             {
                 let _ = id;
                 Err(RinferError::Unsupported(
-                    "CUDA backend requires building with `--features cuda`".into(),
+                    "CUDA backend requires building with `--features cuda` or `--features cuda13`".into(),
                 ))
             }
         }

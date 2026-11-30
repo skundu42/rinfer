@@ -111,11 +111,11 @@ pub fn default_auto_device() -> DeviceId {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "cuda13"))]
         {
             DeviceId::Cuda(0)
         }
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(not(any(feature = "cuda", feature = "cuda13")))]
         {
             DeviceId::Cpu
         }

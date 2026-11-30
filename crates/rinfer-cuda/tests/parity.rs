@@ -1,4 +1,4 @@
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-runtime")]
 mod cuda_parity {
     use half::{bf16, f16};
     use rinfer_core::{

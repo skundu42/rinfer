@@ -1,4 +1,4 @@
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-runtime")]
 mod cuda_ctx {
     use cudarc::cublas::CudaBlas;
     use cudarc::cublaslt;
@@ -157,6 +157,14 @@ mod cuda_ctx {
     }
 
     fn nvrtc_arch_for_sm(sm: i32) -> Option<&'static str> {
+        #[cfg(feature = "cuda13")]
+        {
+            if sm >= 120 {
+                return Some("sm_120");
+            } else if sm >= 100 {
+                return Some("sm_100");
+            }
+        }
         if sm >= 90 {
             Some("sm_90")
         } else if sm >= 89 {
@@ -354,7 +362,32 @@ mod cuda_ctx {
                 got: t.device().to_string(),
             })
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::nvrtc_arch_for_sm;
+
+        #[test]
+        fn test_nvrtc_arch_for_sm() {
+            #[cfg(feature = "cuda13")]
+            {
+                assert_eq!(nvrtc_arch_for_sm(120), Some("sm_120"));
+                assert_eq!(nvrtc_arch_for_sm(100), Some("sm_100"));
+            }
+            #[cfg(not(feature = "cuda13"))]
+            {
+                assert_eq!(nvrtc_arch_for_sm(120), Some("sm_90"));
+                assert_eq!(nvrtc_arch_for_sm(100), Some("sm_90"));
+            }
+            assert_eq!(nvrtc_arch_for_sm(90), Some("sm_90"));
+            assert_eq!(nvrtc_arch_for_sm(89), Some("sm_89"));
+            assert_eq!(nvrtc_arch_for_sm(86), Some("sm_86"));
+            assert_eq!(nvrtc_arch_for_sm(80), Some("sm_80"));
+            assert_eq!(nvrtc_arch_for_sm(75), Some("sm_75"));
+            assert_eq!(nvrtc_arch_for_sm(70), None);
+        }
+    }
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-runtime")]
 pub use cuda_ctx::*;

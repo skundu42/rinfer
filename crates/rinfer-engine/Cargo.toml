@@ -7,7 +7,8 @@ license.workspace = true
 [features]
 default = []
 cuda = ["rinfer-cuda/cuda"]
-nccl = ["cuda", "rinfer-cuda/nccl"]
+cuda13 = ["rinfer-cuda/cuda13"]
+nccl = ["rinfer-cuda/nccl"]
 
 [dependencies]
 bytemuck.workspace = true

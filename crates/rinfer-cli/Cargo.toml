@@ -11,7 +11,8 @@ path = "src/main.rs"
 [features]
 default = []
 cuda = ["rinfer-cuda/cuda", "rinfer-engine/cuda"]
-nccl = ["cuda", "rinfer-cuda/nccl", "rinfer-engine/nccl"]
+cuda13 = ["rinfer-cuda/cuda13", "rinfer-engine/cuda13"]
+nccl = ["rinfer-cuda/nccl", "rinfer-engine/nccl"]
 
 [dependencies]
 bytemuck.workspace = true

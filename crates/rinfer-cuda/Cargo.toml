@@ -6,8 +6,10 @@ license.workspace = true
 
 [features]
 default = []
-cuda = ["dep:cudarc"]
-nccl = ["cuda", "cudarc/nccl"]
+cuda-runtime = ["dep:cudarc"]
+cuda = ["cuda-runtime", "cudarc/cuda-12040"]
+cuda13 = ["cuda-runtime", "cudarc/cuda-13000"]
+nccl = ["cuda-runtime", "cudarc/nccl"]
 
 [dependencies]
 bytemuck.workspace = true

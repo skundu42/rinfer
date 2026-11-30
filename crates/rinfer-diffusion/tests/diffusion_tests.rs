@@ -14,11 +14,11 @@ fn gpu_backend() -> Arc<dyn ComputeBackend> {
     {
         Arc::new(MetalBackend::new(0).unwrap())
     }
-    #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+    #[cfg(all(not(target_os = "macos"), any(feature = "cuda", feature = "cuda13")))]
     {
         Arc::new(rinfer_cuda::CudaBackend::new(0).unwrap())
     }
-    #[cfg(not(any(target_os = "macos", feature = "cuda")))]
+    #[cfg(not(any(target_os = "macos", feature = "cuda", feature = "cuda13")))]
     {
         Arc::new(CpuBackend::new())
     }
