@@ -45,13 +45,18 @@ mod cuda_parity {
         for dt in [DType::F32, DType::F16, DType::BF16] {
             for (m, k, n) in [
                 (1usize, 64usize, 32usize),
+                (1, 512, 64),
+                (1, 512, 4608),
                 (4, 64, 32),
+                (4, 512, 64),
+                (4, 512, 4608),
                 (8, 64, 48),
                 (17, 64, 48),
-                (64, 64, 64),
+                (64, 512, 64),
             ] {
-                let a_data: Vec<f32> = (0..m * k).map(|i| ((i % 13) as f32 - 6.0) * 0.1).collect();
-                let b_data: Vec<f32> = (0..n * k).map(|i| ((i % 11) as f32 - 5.0) * 0.1).collect();
+                let amp = if k >= 512 { 0.03f32 } else { 0.1f32 };
+                let a_data: Vec<f32> = (0..m * k).map(|i| ((i % 13) as f32 - 6.0) * amp).collect();
+                let b_data: Vec<f32> = (0..n * k).map(|i| ((i % 11) as f32 - 5.0) * amp).collect();
 
                 let ca = upload_f32_as(&cpu, &a_data, &[m, k], dt);
                 let cb = upload_f32_as(&cpu, &b_data, &[n, k], dt);
@@ -811,6 +816,30 @@ mod cuda_parity {
             let c_ids = cpu.copy_to_host(&c_argmax).unwrap();
             let g_ids = gpu.copy_to_host(&g_argmax).unwrap();
             assert_eq!(c_ids, g_ids, "CUDA argmax mismatch for dt={dt}");
+        }
+
+        // Large-vocab non-multiple-of-8 argmax_rows parity with ties
+        for dt in [DType::BF16, DType::F16] {
+            let rows = 3usize;
+            let cols = 32_771usize;
+            let mut vals: Vec<f32> = (0..rows * cols)
+                .map(|i| ((i % 97) as f32) * 0.05 - 2.0)
+                .collect();
+            vals[15_001] = 12.5;
+            vals[32_770] = 12.5;
+            vals[cols + 32_769] = 14.0;
+            vals[2 * cols + 7] = 15.0;
+            let c_l = upload_f32_as(&cpu, &vals, &[rows, cols], dt);
+            let mut c_out = cpu.alloc(Shape::from_dims(&[rows]), DType::U32).unwrap();
+            cpu.argmax_rows(&c_l, &mut c_out).unwrap();
+            let g_l = upload_f32_as(&gpu, &vals, &[rows, cols], dt);
+            let mut g_out = gpu.alloc(Shape::from_dims(&[rows]), DType::U32).unwrap();
+            gpu.argmax_rows(&g_l, &mut g_out).unwrap();
+            assert_eq!(
+                cpu.copy_to_host(&c_out).unwrap(),
+                gpu.copy_to_host(&g_out).unwrap(),
+                "CUDA large-vocab argmax mismatch for dt={dt}"
+            );
         }
     }
 
@@ -1637,54 +1666,67 @@ mod cuda_parity {
             }
         }
 
-        // 2. paged_attention_v1_vec (ctx<=512) and paged_attention_v2_vec (ctx>512) including odd ctx_len
+        // 2. paged_attention_v2_vec fixed-split (num_seqs=1) and paged_attention_v1_vec multi-warp (num_seqs=16)
         for dt in [DType::F16, DType::BF16] {
             for head_dim in [64usize, 128usize, 256usize] {
                 for ctx_len in [1usize, 33usize, 96usize, 129usize, 513usize, 640usize] {
                     let block_size = 16usize;
-                    let num_blocks = ctx_len.div_ceil(block_size);
+                    let blocks_per_seq = ctx_len.div_ceil(block_size);
+                    let num_blocks = blocks_per_seq;
                     let num_q_heads = 4usize;
                     let num_kv_heads = 2usize;
-                    let bt_vals: Vec<i32> = (0..num_blocks as i32).rev().collect();
                     let kc_vals: Vec<f32> = (0..num_blocks * num_kv_heads * block_size * head_dim)
                         .map(|i| ((i % 29) as f32 - 14.0) * 0.04)
                         .collect();
                     let vc_vals: Vec<f32> = (0..num_blocks * num_kv_heads * block_size * head_dim)
                         .map(|i| ((i % 17) as f32 - 8.0) * 0.04)
                         .collect();
-                    let q_vals: Vec<f32> = (0..num_q_heads * head_dim)
-                        .map(|i| ((i % 13) as f32 - 6.0) * 0.06)
-                        .collect();
-
-                    let cq = upload_f32_as(&cpu, &q_vals, &[1, num_q_heads, head_dim], dt);
                     let ckc = upload_f32_as(&cpu, &kc_vals, &[num_blocks, num_kv_heads, block_size, head_dim], dt);
                     let cvc = upload_f32_as(&cpu, &vc_vals, &[num_blocks, num_kv_heads, block_size, head_dim], dt);
-                    let cbt = cpu.from_host_bytes(bytemuck::cast_slice(&bt_vals), Shape::from_dims(&[1, num_blocks]), DType::I32).unwrap();
-                    let ccl = cpu.from_host_bytes(bytemuck::cast_slice(&[ctx_len as i32]), Shape::from_dims(&[1]), DType::I32).unwrap();
-                    let mut cout = cpu.alloc_zeros(Shape::from_dims(&[1, num_q_heads, head_dim]), dt).unwrap();
-                    cpu.paged_attention_decode(&cq, &ckc, &cvc, &cbt, &ccl, 1.0 / (head_dim as f32).sqrt(), None, None, None, &mut cout).unwrap();
-
-                    let gq = upload_f32_as(&gpu, &q_vals, &[1, num_q_heads, head_dim], dt);
                     let gkc = upload_f32_as(&gpu, &kc_vals, &[num_blocks, num_kv_heads, block_size, head_dim], dt);
                     let gvc = upload_f32_as(&gpu, &vc_vals, &[num_blocks, num_kv_heads, block_size, head_dim], dt);
-                    let gbt = gpu.from_host_bytes(bytemuck::cast_slice(&bt_vals), Shape::from_dims(&[1, num_blocks]), DType::I32).unwrap();
-                    let gcl = gpu.from_host_bytes(bytemuck::cast_slice(&[ctx_len as i32]), Shape::from_dims(&[1]), DType::I32).unwrap();
-                    let mut gout = gpu.alloc_zeros(Shape::from_dims(&[1, num_q_heads, head_dim]), dt).unwrap();
 
-                    for use_hint in [true, false] {
-                        gpu.set_step_attention_hints(if use_hint {
-                            rinfer_core::StepAttentionHints {
-                                decode_max_ctx: Some(ctx_len),
-                                prefill_max_q_len: None,
-                                prefill_num_seqs: None,
+                    for num_seqs in [1usize, 16usize] {
+                        if num_seqs == 16 && (head_dim != 128 || !matches!(ctx_len, 33 | 129)) {
+                            continue;
+                        }
+                        let mut bt_vals = Vec::with_capacity(num_seqs * blocks_per_seq);
+                        for s in 0..num_seqs {
+                            for b in 0..blocks_per_seq {
+                                bt_vals.push(((blocks_per_seq - 1 - b + s) % num_blocks) as i32);
                             }
-                        } else {
-                            rinfer_core::StepAttentionHints::default()
-                        });
-                        gpu.paged_attention_decode(&gq, &gkc, &gvc, &gbt, &gcl, 1.0 / (head_dim as f32).sqrt(), None, None, None, &mut gout).unwrap();
-                        let diff = max_abs_diff(&cpu, &gpu, &cout, &gout);
-                        let tol = if dt == DType::F16 { 1e-2 } else { 3e-2 };
-                        assert!(diff < tol, "cuda paged_attn_vec dt={dt} d={head_dim} ctx={ctx_len} hint={use_hint}: diff={diff}");
+                        }
+                        let cl_vals = vec![ctx_len as i32; num_seqs];
+                        let q_vals: Vec<f32> = (0..num_seqs * num_q_heads * head_dim)
+                            .map(|i| ((i % 13) as f32 - 6.0) * 0.06)
+                            .collect();
+
+                        let cq = upload_f32_as(&cpu, &q_vals, &[num_seqs, num_q_heads, head_dim], dt);
+                        let cbt = cpu.from_host_bytes(bytemuck::cast_slice(&bt_vals), Shape::from_dims(&[num_seqs, blocks_per_seq]), DType::I32).unwrap();
+                        let ccl = cpu.from_host_bytes(bytemuck::cast_slice(&cl_vals), Shape::from_dims(&[num_seqs]), DType::I32).unwrap();
+                        let mut cout = cpu.alloc_zeros(Shape::from_dims(&[num_seqs, num_q_heads, head_dim]), dt).unwrap();
+                        cpu.paged_attention_decode(&cq, &ckc, &cvc, &cbt, &ccl, 1.0 / (head_dim as f32).sqrt(), None, None, None, &mut cout).unwrap();
+
+                        let gq = upload_f32_as(&gpu, &q_vals, &[num_seqs, num_q_heads, head_dim], dt);
+                        let gbt = gpu.from_host_bytes(bytemuck::cast_slice(&bt_vals), Shape::from_dims(&[num_seqs, blocks_per_seq]), DType::I32).unwrap();
+                        let gcl = gpu.from_host_bytes(bytemuck::cast_slice(&cl_vals), Shape::from_dims(&[num_seqs]), DType::I32).unwrap();
+                        let mut gout = gpu.alloc_zeros(Shape::from_dims(&[num_seqs, num_q_heads, head_dim]), dt).unwrap();
+
+                        for use_hint in [true, false] {
+                            gpu.set_step_attention_hints(if use_hint {
+                                rinfer_core::StepAttentionHints {
+                                    decode_max_ctx: Some(ctx_len),
+                                    prefill_max_q_len: None,
+                                    prefill_num_seqs: None,
+                                }
+                            } else {
+                                rinfer_core::StepAttentionHints::default()
+                            });
+                            gpu.paged_attention_decode(&gq, &gkc, &gvc, &gbt, &gcl, 1.0 / (head_dim as f32).sqrt(), None, None, None, &mut gout).unwrap();
+                            let diff = max_abs_diff(&cpu, &gpu, &cout, &gout);
+                            let tol = if dt == DType::F16 { 1e-2 } else { 3e-2 };
+                            assert!(diff < tol, "cuda paged_attn_vec dt={dt} d={head_dim} seqs={num_seqs} ctx={ctx_len} hint={use_hint}: diff={diff}");
+                        }
                     }
                 }
             }

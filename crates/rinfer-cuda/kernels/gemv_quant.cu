@@ -111,6 +111,211 @@ extern "C" __global__ void gemv_batched(
 }
 
 // ============================================================================
+// Vectorized 128-bit Dense GEMV kernels (F16 / BF16, M <= 8, K % 8 == 0, 16B aligned)
+// ============================================================================
+__device__ __forceinline__ float dot8_bf16(uint4 a, uint4 b) {
+    float s = __uint_as_float(a.x << 16) * __uint_as_float(b.x << 16)
+            + __uint_as_float(a.x & 0xFFFF0000u) * __uint_as_float(b.x & 0xFFFF0000u);
+    s += __uint_as_float(a.y << 16) * __uint_as_float(b.y << 16)
+       + __uint_as_float(a.y & 0xFFFF0000u) * __uint_as_float(b.y & 0xFFFF0000u);
+    s += __uint_as_float(a.z << 16) * __uint_as_float(b.z << 16)
+       + __uint_as_float(a.z & 0xFFFF0000u) * __uint_as_float(b.z & 0xFFFF0000u);
+    s += __uint_as_float(a.w << 16) * __uint_as_float(b.w << 16)
+       + __uint_as_float(a.w & 0xFFFF0000u) * __uint_as_float(b.w & 0xFFFF0000u);
+    return s;
+}
+
+__device__ __forceinline__ float dot8_f16(uint4 a, uint4 b) {
+    float s = f16_bits_to_f32((uint16_t)(a.x & 0xFFFFu)) * f16_bits_to_f32((uint16_t)(b.x & 0xFFFFu))
+            + f16_bits_to_f32((uint16_t)(a.x >> 16)) * f16_bits_to_f32((uint16_t)(b.x >> 16));
+    s += f16_bits_to_f32((uint16_t)(a.y & 0xFFFFu)) * f16_bits_to_f32((uint16_t)(b.y & 0xFFFFu))
+       + f16_bits_to_f32((uint16_t)(a.y >> 16)) * f16_bits_to_f32((uint16_t)(b.y >> 16));
+    s += f16_bits_to_f32((uint16_t)(a.z & 0xFFFFu)) * f16_bits_to_f32((uint16_t)(b.z & 0xFFFFu))
+       + f16_bits_to_f32((uint16_t)(a.z >> 16)) * f16_bits_to_f32((uint16_t)(b.z >> 16));
+    s += f16_bits_to_f32((uint16_t)(a.w & 0xFFFFu)) * f16_bits_to_f32((uint16_t)(b.w & 0xFFFFu))
+       + f16_bits_to_f32((uint16_t)(a.w >> 16)) * f16_bits_to_f32((uint16_t)(b.w >> 16));
+    return s;
+}
+
+extern "C" __global__ void gemv_vec8_m1_splitk(
+    const uint8_t* A,
+    const uint8_t* B,
+    uint8_t* C,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    int a_dtype,
+    int b_dtype,
+    int out_dtype
+) {
+    (void)M;
+    (void)b_dtype;
+    uint32_t n = blockIdx.x;
+    if (n >= N) return;
+    uint32_t lane = threadIdx.x;
+    uint32_t wid = threadIdx.y;
+    uint32_t k8 = K >> 3;
+    const uint4* a4 = reinterpret_cast<const uint4*>(A);
+    const uint4* b4 = reinterpret_cast<const uint4*>(B) + (size_t)n * k8;
+
+    float sum = 0.0f;
+    if (a_dtype == DTYPE_BF16) {
+        for (uint32_t i = wid * 32u + lane; i < k8; i += 128u) {
+            sum += dot8_bf16(a4[i], b4[i]);
+        }
+    } else {
+        for (uint32_t i = wid * 32u + lane; i < k8; i += 128u) {
+            sum += dot8_f16(a4[i], b4[i]);
+        }
+    }
+    sum = warp_reduce_sum(sum);
+    __shared__ float s_sum[4];
+    if (lane == 0u) s_sum[wid] = sum;
+    __syncthreads();
+    if (wid == 0u && lane == 0u) {
+        store_elem(C, n, out_dtype, s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3]);
+    }
+}
+
+extern "C" __global__ void gemv_vec8_m1_r2(
+    const uint8_t* A,
+    const uint8_t* B,
+    uint8_t* C,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    int a_dtype,
+    int b_dtype,
+    int out_dtype
+) {
+    (void)M;
+    (void)b_dtype;
+    uint32_t n0 = (blockIdx.x * 4u + threadIdx.y) * 2u;
+    if (n0 >= N) return;
+    uint32_t lane = threadIdx.x;
+    uint32_t k8 = K >> 3;
+    bool has1 = (n0 + 1u) < N;
+    const uint4* a4 = reinterpret_cast<const uint4*>(A);
+    const uint4* b4_0 = reinterpret_cast<const uint4*>(B) + (size_t)n0 * k8;
+    const uint4* b4_1 = has1 ? (b4_0 + k8) : b4_0;
+
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+    if (a_dtype == DTYPE_BF16) {
+        for (uint32_t i = lane; i < k8; i += 32u) {
+            uint4 av = a4[i];
+            sum0 += dot8_bf16(av, b4_0[i]);
+            if (has1) sum1 += dot8_bf16(av, b4_1[i]);
+        }
+    } else {
+        for (uint32_t i = lane; i < k8; i += 32u) {
+            uint4 av = a4[i];
+            sum0 += dot8_f16(av, b4_0[i]);
+            if (has1) sum1 += dot8_f16(av, b4_1[i]);
+        }
+    }
+    sum0 = warp_reduce_sum(sum0);
+    sum1 = warp_reduce_sum(sum1);
+    if (lane == 0u) {
+        store_elem(C, n0, out_dtype, sum0);
+        if (has1) store_elem(C, n0 + 1u, out_dtype, sum1);
+    }
+}
+
+extern "C" __global__ void gemv_vec8_batched_splitk(
+    const uint8_t* A,
+    const uint8_t* B,
+    uint8_t* C,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    int a_dtype,
+    int b_dtype,
+    int out_dtype
+) {
+    (void)b_dtype;
+    uint32_t n = blockIdx.x;
+    if (n >= N) return;
+    uint32_t lane = threadIdx.x;
+    uint32_t wid = threadIdx.y;
+    uint32_t k8 = K >> 3;
+    uint32_t m_cap = (M < 8u) ? M : 8u;
+    const uint4* a4 = reinterpret_cast<const uint4*>(A);
+    const uint4* b4 = reinterpret_cast<const uint4*>(B) + (size_t)n * k8;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (a_dtype == DTYPE_BF16) {
+        for (uint32_t i = wid * 32u + lane; i < k8; i += 128u) {
+            uint4 bv = b4[i];
+            for (uint32_t m = 0u; m < m_cap; m++) {
+                acc[m] += dot8_bf16(a4[(size_t)m * k8 + i], bv);
+            }
+        }
+    } else {
+        for (uint32_t i = wid * 32u + lane; i < k8; i += 128u) {
+            uint4 bv = b4[i];
+            for (uint32_t m = 0u; m < m_cap; m++) {
+                acc[m] += dot8_f16(a4[(size_t)m * k8 + i], bv);
+            }
+        }
+    }
+    __shared__ float s_sum[4][8];
+    for (uint32_t m = 0u; m < m_cap; m++) {
+        float s = warp_reduce_sum(acc[m]);
+        if (lane == 0u) s_sum[wid][m] = s;
+    }
+    __syncthreads();
+    if (wid == 0u && lane < m_cap) {
+        float tot = s_sum[0][lane] + s_sum[1][lane] + s_sum[2][lane] + s_sum[3][lane];
+        store_elem(C, (size_t)lane * N + n, out_dtype, tot);
+    }
+}
+
+extern "C" __global__ void gemv_vec8_batched(
+    const uint8_t* A,
+    const uint8_t* B,
+    uint8_t* C,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    int a_dtype,
+    int b_dtype,
+    int out_dtype
+) {
+    (void)b_dtype;
+    uint32_t n = blockIdx.x * 4u + threadIdx.y;
+    if (n >= N) return;
+    uint32_t lane = threadIdx.x;
+    uint32_t k8 = K >> 3;
+    uint32_t m_cap = (M < 8u) ? M : 8u;
+    const uint4* a4 = reinterpret_cast<const uint4*>(A);
+    const uint4* b4 = reinterpret_cast<const uint4*>(B) + (size_t)n * k8;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (a_dtype == DTYPE_BF16) {
+        for (uint32_t i = lane; i < k8; i += 32u) {
+            uint4 bv = b4[i];
+            for (uint32_t m = 0u; m < m_cap; m++) {
+                acc[m] += dot8_bf16(a4[(size_t)m * k8 + i], bv);
+            }
+        }
+    } else {
+        for (uint32_t i = lane; i < k8; i += 32u) {
+            uint4 bv = b4[i];
+            for (uint32_t m = 0u; m < m_cap; m++) {
+                acc[m] += dot8_f16(a4[(size_t)m * k8 + i], bv);
+            }
+        }
+    }
+    for (uint32_t m = 0u; m < m_cap; m++) {
+        float s = warp_reduce_sum(acc[m]);
+        if (lane == 0u) {
+            store_elem(C, (size_t)m * N + n, out_dtype, s);
+        }
+    }
+}
+
+// ============================================================================
 // Q4_0: 18 bytes / 32 weights
 // ============================================================================
 extern "C" __global__ void quant_matmul_q4_0_m1(

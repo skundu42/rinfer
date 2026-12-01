@@ -243,7 +243,9 @@ extern "C" __global__ void paged_attention_v2_reduce(
 
     int raw_ctx = context_lens[seq];
     uint32_t ctx_len = raw_ctx > 0 ? (uint32_t)raw_ctx : 0u;
-    uint32_t num_parts = min((ctx_len + partition_size - 1u) / partition_size, max_num_partitions);
+    uint32_t num_parts = (partition_size == 0u)
+        ? max_num_partitions
+        : min((ctx_len + partition_size - 1u) / partition_size, max_num_partitions);
 
     uint32_t meta_base = (seq * num_q_heads + qh) * max_num_partitions;
     float global_max = -1e38f;
@@ -756,6 +758,7 @@ extern "C" __global__ void paged_attention_v1_vec(
     uint32_t qh = blockIdx.x;
     uint32_t seq = blockIdx.y;
     uint32_t lane = threadIdx.x;
+    uint32_t wid = threadIdx.y;
     if (qh >= num_q_heads || seq >= num_seqs) return;
 
     uint32_t group_lanes = head_dim >> 3;
@@ -785,8 +788,9 @@ extern "C" __global__ void paged_attention_v1_vec(
     float max_logit = -1e38f;
     float exp_sum = 0.0f;
     const int* seq_bt = block_tables + seq * max_num_blocks;
+    uint32_t step_stride = 4u * tokens_per_step;
 
-    for (uint32_t kv_base = kv_start; kv_base < ctx_len; kv_base += tokens_per_step) {
+    for (uint32_t kv_base = kv_start + wid * tokens_per_step; kv_base < ctx_len; kv_base += step_stride) {
         uint32_t kv_pos = kv_base + sub_id;
         if (kv_pos < ctx_len) {
             uint32_t phys_blk = (uint32_t)seq_bt[kv_pos / block_size];
@@ -831,10 +835,32 @@ extern "C" __global__ void paged_attention_v1_vec(
         }
     }
 
+    __shared__ float s_max[4];
+    __shared__ float s_sum[4];
+    __shared__ float s_acc[4][256];
+    if (lane == 0u) {
+        s_max[wid] = max_logit;
+        s_sum[wid] = exp_sum;
+    }
     if (lane < group_lanes) {
-        float inv = (exp_sum > 0.0f) ? (1.0f / exp_sum) : 0.0f;
         for (uint32_t i = 0u; i < 8u; i++) {
-            store_elem(Out, q_base + i, out_dtype, acc[i] * inv);
+            s_acc[wid][d_base + i] = acc[i];
+        }
+    }
+    __syncthreads();
+
+    if (wid == 0u && lane < group_lanes) {
+        float g_max = fmaxf(fmaxf(s_max[0], s_max[1]), fmaxf(s_max[2], s_max[3]));
+        float w0 = (s_max[0] > -1e37f) ? expf(s_max[0] - g_max) : 0.0f;
+        float w1 = (s_max[1] > -1e37f) ? expf(s_max[1] - g_max) : 0.0f;
+        float w2 = (s_max[2] > -1e37f) ? expf(s_max[2] - g_max) : 0.0f;
+        float w3 = (s_max[3] > -1e37f) ? expf(s_max[3] - g_max) : 0.0f;
+        float g_sum = s_sum[0] * w0 + s_sum[1] * w1 + s_sum[2] * w2 + s_sum[3] * w3;
+        float inv = (g_sum > 0.0f) ? (1.0f / g_sum) : 0.0f;
+        for (uint32_t i = 0u; i < 8u; i++) {
+            uint32_t d = d_base + i;
+            float v = s_acc[0][d] * w0 + s_acc[1][d] * w1 + s_acc[2][d] * w2 + s_acc[3][d] * w3;
+            store_elem(Out, q_base + i, out_dtype, v * inv);
         }
     }
 }
@@ -868,17 +894,26 @@ extern "C" __global__ void paged_attention_v2_vec(
     uint32_t seq = blockIdx.y;
     uint32_t part = blockIdx.z;
     uint32_t lane = threadIdx.x;
+    uint32_t wid = threadIdx.y;
     if (qh >= num_q_heads || seq >= num_seqs || part >= max_num_partitions) return;
 
     int raw_ctx = context_lens[seq];
     uint32_t ctx_len = raw_ctx > 0 ? (uint32_t)raw_ctx : 0u;
     uint32_t kv_start_global = (sliding_window > 0u && ctx_len > sliding_window) ? (ctx_len - sliding_window) : 0u;
-    uint32_t part_start = max(part * partition_size, kv_start_global);
-    uint32_t part_end = min((part + 1u) * partition_size, ctx_len);
+    uint32_t part_start;
+    uint32_t part_end;
+    if (partition_size == 0u) {
+        uint32_t len = (ctx_len > kv_start_global) ? (ctx_len - kv_start_global) : 0u;
+        part_start = kv_start_global + (uint32_t)(((uint64_t)len * part) / max_num_partitions);
+        part_end = kv_start_global + (uint32_t)(((uint64_t)len * (part + 1u)) / max_num_partitions);
+    } else {
+        part_start = max(part * partition_size, kv_start_global);
+        part_end = min((part + 1u) * partition_size, ctx_len);
+    }
 
     uint32_t meta_idx = (seq * num_q_heads + qh) * max_num_partitions + part;
     if (part_start >= part_end) {
-        if (lane == 0u) {
+        if (wid == 0u && lane == 0u) {
             tmp_max[meta_idx] = -1e38f;
             tmp_sum[meta_idx] = 0.0f;
         }
@@ -909,8 +944,9 @@ extern "C" __global__ void paged_attention_v2_vec(
     float max_logit = -1e38f;
     float exp_sum = 0.0f;
     const int* seq_bt = block_tables + seq * max_num_blocks;
+    uint32_t step_stride = 4u * tokens_per_step;
 
-    for (uint32_t kv_base = part_start; kv_base < part_end; kv_base += tokens_per_step) {
+    for (uint32_t kv_base = part_start + wid * tokens_per_step; kv_base < part_end; kv_base += step_stride) {
         uint32_t kv_pos = kv_base + sub_id;
         if (kv_pos < part_end) {
             uint32_t phys_blk = (uint32_t)seq_bt[kv_pos / block_size];
@@ -955,14 +991,40 @@ extern "C" __global__ void paged_attention_v2_vec(
         }
     }
 
+    __shared__ float s_max[4];
+    __shared__ float s_sum[4];
+    __shared__ float s_acc[4][256];
     if (lane == 0u) {
-        tmp_max[meta_idx] = max_logit;
-        tmp_sum[meta_idx] = exp_sum;
+        s_max[wid] = max_logit;
+        s_sum[wid] = exp_sum;
     }
     if (lane < group_lanes) {
-        uint32_t out_base = meta_idx * head_dim + d_base;
-        float inv = (exp_sum > 0.0f) ? (1.0f / exp_sum) : 0.0f;
-        for (uint32_t i = 0u; i < 8u; i++) tmp_out[out_base + i] = acc[i] * inv;
+        for (uint32_t i = 0u; i < 8u; i++) {
+            s_acc[wid][d_base + i] = acc[i];
+        }
+    }
+    __syncthreads();
+
+    if (wid == 0u) {
+        float g_max = fmaxf(fmaxf(s_max[0], s_max[1]), fmaxf(s_max[2], s_max[3]));
+        float w0 = (s_max[0] > -1e37f) ? expf(s_max[0] - g_max) : 0.0f;
+        float w1 = (s_max[1] > -1e37f) ? expf(s_max[1] - g_max) : 0.0f;
+        float w2 = (s_max[2] > -1e37f) ? expf(s_max[2] - g_max) : 0.0f;
+        float w3 = (s_max[3] > -1e37f) ? expf(s_max[3] - g_max) : 0.0f;
+        float g_sum = s_sum[0] * w0 + s_sum[1] * w1 + s_sum[2] * w2 + s_sum[3] * w3;
+        if (lane == 0u) {
+            tmp_max[meta_idx] = g_max;
+            tmp_sum[meta_idx] = g_sum;
+        }
+        if (lane < group_lanes) {
+            uint32_t out_base = meta_idx * head_dim + d_base;
+            float inv = (g_sum > 0.0f) ? (1.0f / g_sum) : 0.0f;
+            for (uint32_t i = 0u; i < 8u; i++) {
+                uint32_t d = d_base + i;
+                float v = s_acc[0][d] * w0 + s_acc[1][d] * w1 + s_acc[2][d] * w2 + s_acc[3][d] * w3;
+                tmp_out[out_base + i] = v * inv;
+            }
+        }
     }
 }
 

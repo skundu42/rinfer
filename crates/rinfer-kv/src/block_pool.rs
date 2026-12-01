@@ -241,8 +241,20 @@ impl KvBlockPool {
         if bytes_per_block == 0 {
             return max_blocks_cap.unwrap_or(256).max(16);
         }
+        let total = backend.total_memory_bytes();
         let free = backend.free_memory_bytes();
-        let budget = ((free as f64) * (gpu_memory_utilization as f64).clamp(0.05, 0.95)) as usize;
+        let util = (gpu_memory_utilization as f64).clamp(0.05, 0.95);
+        let budget = if total > 0 && free <= total {
+            let used = total - free;
+            let target_total = (total as f64 * util) as usize;
+            let headroom = (total / 12).clamp(512 * 1024 * 1024, 2 * 1024 * 1024 * 1024);
+            target_total
+                .saturating_sub(used)
+                .saturating_sub(headroom)
+                .min(free.saturating_sub(headroom))
+        } else {
+            ((free as f64) * util) as usize
+        };
         let auto_blocks = (budget / bytes_per_block).max(16);
         match max_blocks_cap {
             Some(cap) => auto_blocks.min(cap).max(1),

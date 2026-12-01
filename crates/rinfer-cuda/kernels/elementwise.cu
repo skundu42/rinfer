@@ -22,6 +22,45 @@ extern "C" __global__ void embedding_gather_kernel(
     store_elem(Out, t * hidden + d, out_dtype, load_elem(Table, tid * hidden + d, tbl_dtype));
 }
 
+__device__ __forceinline__ void load_vec8_norm(const uint8_t* ptr, int dt, float* out) {
+    uint4 raw = *reinterpret_cast<const uint4*>(ptr);
+    if (dt == DTYPE_BF16) {
+        out[0] = __uint_as_float(raw.x << 16);
+        out[1] = __uint_as_float(raw.x & 0xFFFF0000u);
+        out[2] = __uint_as_float(raw.y << 16);
+        out[3] = __uint_as_float(raw.y & 0xFFFF0000u);
+        out[4] = __uint_as_float(raw.z << 16);
+        out[5] = __uint_as_float(raw.z & 0xFFFF0000u);
+        out[6] = __uint_as_float(raw.w << 16);
+        out[7] = __uint_as_float(raw.w & 0xFFFF0000u);
+    } else {
+        out[0] = f16_bits_to_f32((uint16_t)(raw.x & 0xFFFFu));
+        out[1] = f16_bits_to_f32((uint16_t)(raw.x >> 16));
+        out[2] = f16_bits_to_f32((uint16_t)(raw.y & 0xFFFFu));
+        out[3] = f16_bits_to_f32((uint16_t)(raw.y >> 16));
+        out[4] = f16_bits_to_f32((uint16_t)(raw.z & 0xFFFFu));
+        out[5] = f16_bits_to_f32((uint16_t)(raw.z >> 16));
+        out[6] = f16_bits_to_f32((uint16_t)(raw.w & 0xFFFFu));
+        out[7] = f16_bits_to_f32((uint16_t)(raw.w >> 16));
+    }
+}
+
+__device__ __forceinline__ void store_vec8_norm(uint8_t* ptr, int dt, const float* v) {
+    uint4 raw;
+    if (dt == DTYPE_BF16) {
+        raw.x = (uint32_t)f32_to_bf16_bits(v[0]) | ((uint32_t)f32_to_bf16_bits(v[1]) << 16);
+        raw.y = (uint32_t)f32_to_bf16_bits(v[2]) | ((uint32_t)f32_to_bf16_bits(v[3]) << 16);
+        raw.z = (uint32_t)f32_to_bf16_bits(v[4]) | ((uint32_t)f32_to_bf16_bits(v[5]) << 16);
+        raw.w = (uint32_t)f32_to_bf16_bits(v[6]) | ((uint32_t)f32_to_bf16_bits(v[7]) << 16);
+    } else {
+        raw.x = (uint32_t)f32_to_f16_bits(v[0]) | ((uint32_t)f32_to_f16_bits(v[1]) << 16);
+        raw.y = (uint32_t)f32_to_f16_bits(v[2]) | ((uint32_t)f32_to_f16_bits(v[3]) << 16);
+        raw.z = (uint32_t)f32_to_f16_bits(v[4]) | ((uint32_t)f32_to_f16_bits(v[5]) << 16);
+        raw.w = (uint32_t)f32_to_f16_bits(v[6]) | ((uint32_t)f32_to_f16_bits(v[7]) << 16);
+    }
+    *reinterpret_cast<uint4*>(ptr) = raw;
+}
+
 extern "C" __global__ void rmsnorm_kernel(
     const uint8_t* X,
     const uint8_t* W,
@@ -38,7 +77,43 @@ extern "C" __global__ void rmsnorm_kernel(
     uint32_t tid = threadIdx.x;
     if (r >= rows) return;
     __shared__ float shared[32];
-    uint32_t base = r * hidden;
+    size_t base = (size_t)r * hidden;
+
+    bool vec_ok = (x_dtype == out_dtype) && (w_dtype == x_dtype)
+        && (x_dtype == DTYPE_F16 || x_dtype == DTYPE_BF16)
+        && ((hidden & 7u) == 0u)
+        && ((((size_t)X | (size_t)W | (size_t)Out) & 15u) == 0u);
+
+    if (vec_ok) {
+        uint32_t h8 = hidden >> 3;
+        const uint8_t* x_row = X + base * 2u;
+        uint8_t* o_row = Out + base * 2u;
+        float ss = 0.0f;
+        for (uint32_t i8 = tid; i8 < h8; i8 += blockDim.x) {
+            float xv[8];
+            load_vec8_norm(x_row + (size_t)i8 * 16u, x_dtype, xv);
+            for (uint32_t j = 0u; j < 8u; j++) ss += xv[j] * xv[j];
+        }
+        ss = warp_reduce_sum(ss);
+        if ((tid & 31u) == 0u) shared[tid >> 5] = ss;
+        __syncthreads();
+        if (tid < 32u) {
+            float v = (tid < (blockDim.x >> 5)) ? shared[tid] : 0.0f;
+            v = warp_reduce_sum(v);
+            if (tid == 0u) shared[0] = rsqrtf(v / (float)hidden + eps);
+        }
+        __syncthreads();
+        float inv_rms = shared[0];
+        for (uint32_t i8 = tid; i8 < h8; i8 += blockDim.x) {
+            float xv[8];
+            float wv[8];
+            load_vec8_norm(x_row + (size_t)i8 * 16u, x_dtype, xv);
+            load_vec8_norm(W + (size_t)i8 * 16u, w_dtype, wv);
+            for (uint32_t j = 0u; j < 8u; j++) xv[j] = xv[j] * inv_rms * (wv[j] + offset);
+            store_vec8_norm(o_row + (size_t)i8 * 16u, out_dtype, xv);
+        }
+        return;
+    }
 
     float ss = 0.0f;
     for (uint32_t i = tid; i < hidden; i += blockDim.x) {
@@ -81,7 +156,81 @@ extern "C" __global__ void add_rmsnorm_kernel(
     uint32_t tid = threadIdx.x;
     if (r >= rows) return;
     __shared__ float shared[32];
-    uint32_t base = r * hidden;
+    size_t base = (size_t)r * hidden;
+
+    bool vec_ok = (x_dtype == r_dtype) && (x_dtype == w_dtype) && (x_dtype == out_dtype)
+        && (x_dtype == DTYPE_F16 || x_dtype == DTYPE_BF16)
+        && ((hidden & 7u) == 0u)
+        && ((((size_t)X | (size_t)R | (size_t)W | (size_t)NormOut) & 15u) == 0u);
+
+    if (vec_ok) {
+        uint32_t h8 = hidden >> 3;
+        uint8_t* x_row = X + base * 2u;
+        const uint8_t* r_row = R + base * 2u;
+        uint8_t* o_row = NormOut + base * 2u;
+        float ss = 0.0f;
+        if (h8 <= blockDim.x * 4u) {
+            float reg[4][8];
+            uint32_t c = 0u;
+            for (uint32_t i8 = tid; i8 < h8; i8 += blockDim.x, c++) {
+                float xv[8], rv[8];
+                load_vec8_norm(x_row + (size_t)i8 * 16u, x_dtype, xv);
+                load_vec8_norm(r_row + (size_t)i8 * 16u, r_dtype, rv);
+                for (uint32_t j = 0u; j < 8u; j++) {
+                    float s = xv[j] + rv[j];
+                    reg[c][j] = s;
+                    ss += s * s;
+                }
+                store_vec8_norm(x_row + (size_t)i8 * 16u, x_dtype, reg[c]);
+            }
+            ss = warp_reduce_sum(ss);
+            if ((tid & 31u) == 0u) shared[tid >> 5] = ss;
+            __syncthreads();
+            if (tid < 32u) {
+                float v = (tid < (blockDim.x >> 5)) ? shared[tid] : 0.0f;
+                v = warp_reduce_sum(v);
+                if (tid == 0u) shared[0] = rsqrtf(v / (float)hidden + eps);
+            }
+            __syncthreads();
+            float inv_rms = shared[0];
+            c = 0u;
+            for (uint32_t i8 = tid; i8 < h8; i8 += blockDim.x, c++) {
+                float wv[8], ov[8];
+                load_vec8_norm(W + (size_t)i8 * 16u, w_dtype, wv);
+                for (uint32_t j = 0u; j < 8u; j++) ov[j] = reg[c][j] * inv_rms * (wv[j] + offset);
+                store_vec8_norm(o_row + (size_t)i8 * 16u, out_dtype, ov);
+            }
+        } else {
+            for (uint32_t i8 = tid; i8 < h8; i8 += blockDim.x) {
+                float xv[8], rv[8];
+                load_vec8_norm(x_row + (size_t)i8 * 16u, x_dtype, xv);
+                load_vec8_norm(r_row + (size_t)i8 * 16u, r_dtype, rv);
+                for (uint32_t j = 0u; j < 8u; j++) {
+                    xv[j] += rv[j];
+                    ss += xv[j] * xv[j];
+                }
+                store_vec8_norm(x_row + (size_t)i8 * 16u, x_dtype, xv);
+            }
+            ss = warp_reduce_sum(ss);
+            if ((tid & 31u) == 0u) shared[tid >> 5] = ss;
+            __syncthreads();
+            if (tid < 32u) {
+                float v = (tid < (blockDim.x >> 5)) ? shared[tid] : 0.0f;
+                v = warp_reduce_sum(v);
+                if (tid == 0u) shared[0] = rsqrtf(v / (float)hidden + eps);
+            }
+            __syncthreads();
+            float inv_rms = shared[0];
+            for (uint32_t i8 = tid; i8 < h8; i8 += blockDim.x) {
+                float xv[8], wv[8];
+                load_vec8_norm(x_row + (size_t)i8 * 16u, x_dtype, xv);
+                load_vec8_norm(W + (size_t)i8 * 16u, w_dtype, wv);
+                for (uint32_t j = 0u; j < 8u; j++) xv[j] = xv[j] * inv_rms * (wv[j] + offset);
+                store_vec8_norm(o_row + (size_t)i8 * 16u, out_dtype, xv);
+            }
+        }
+        return;
+    }
 
     float ss = 0.0f;
     for (uint32_t i = tid; i < hidden; i += blockDim.x) {
@@ -432,6 +581,30 @@ extern "C" __global__ void silu_mul_kernel(
     store_elem(Out, r * inter + i, out_dtype, (g / (1.0f + expf(-g))) * u);
 }
 
+extern "C" __global__ void silu_mul_vec8_kernel(
+    const uint8_t* In,
+    uint8_t* Out,
+    uint32_t rows,
+    uint32_t inter,
+    int dt
+) {
+    uint32_t i8 = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t r = blockIdx.y;
+    uint32_t inter8 = inter >> 3;
+    if (r >= rows || i8 >= inter8) return;
+    size_t in_g_off = ((size_t)r * (inter * 2u) + (size_t)i8 * 8u) * 2u;
+    size_t in_u_off = in_g_off + (size_t)inter * 2u;
+    size_t out_off = ((size_t)r * inter + (size_t)i8 * 8u) * 2u;
+    float gv[8], uv[8];
+    load_vec8_norm(In + in_g_off, dt, gv);
+    load_vec8_norm(In + in_u_off, dt, uv);
+    for (uint32_t j = 0u; j < 8u; j++) {
+        float g = gv[j];
+        gv[j] = (g / (1.0f + expf(-g))) * uv[j];
+    }
+    store_vec8_norm(Out + out_off, dt, gv);
+}
+
 extern "C" __global__ void gelu_mul_kernel(
     const uint8_t* In,
     uint8_t* Out,
@@ -748,16 +921,37 @@ extern "C" __global__ void argmax_rows_kernel(
 ) {
     uint32_t r = blockIdx.x;
     if (r >= rows) return;
-    __shared__ float s_val[8];
-    __shared__ uint32_t s_idx[8];
+    __shared__ float s_val[32];
+    __shared__ uint32_t s_idx[32];
     uint32_t tid = threadIdx.x;
     size_t base = (size_t)r * cols;
     float best_v = -3.402823466e+38f;
     uint32_t best_i = 0u;
-    for (uint32_t c = tid; c < cols; c += blockDim.x) {
-        float v = load_elem(Logits, base + c, logits_dt);
-        if (v > best_v) { best_v = v; best_i = c; }
+
+    if ((logits_dt == DTYPE_F16 || logits_dt == DTYPE_BF16) && ((((size_t)Logits + base * 2u) & 15u) == 0u)) {
+        uint32_t c8_end = cols >> 3;
+        const uint8_t* row_p = Logits + base * 2u;
+        for (uint32_t c8 = tid; c8 < c8_end; c8 += blockDim.x) {
+            float vv[8];
+            load_vec8_norm(row_p + (size_t)c8 * 16u, logits_dt, vv);
+            uint32_t base_c = c8 << 3;
+            for (uint32_t j = 0u; j < 8u; j++) {
+                float v = vv[j];
+                uint32_t ci = base_c + j;
+                if (v > best_v || (v == best_v && ci < best_i)) { best_v = v; best_i = ci; }
+            }
+        }
+        for (uint32_t c = (c8_end << 3) + tid; c < cols; c += blockDim.x) {
+            float v = load_elem(Logits, base + c, logits_dt);
+            if (v > best_v || (v == best_v && c < best_i)) { best_v = v; best_i = c; }
+        }
+    } else {
+        for (uint32_t c = tid; c < cols; c += blockDim.x) {
+            float v = load_elem(Logits, base + c, logits_dt);
+            if (v > best_v) { best_v = v; best_i = c; }
+        }
     }
+
     for (int off = 16; off > 0; off >>= 1) {
         float ov = __shfl_xor_sync(0xffffffff, best_v, off);
         uint32_t oi = __shfl_xor_sync(0xffffffff, best_i, off);

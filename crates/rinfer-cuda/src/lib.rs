@@ -13,7 +13,9 @@ compile_error!(
 
 #[cfg(feature = "cuda-runtime")]
 mod cuda_backend {
-    use crate::context::{cuda_alloc_id, cuda_buf, cuda_ptr, CudaBuffer, CudaRuntime};
+    use crate::context::{
+        cuda_alloc_id, cuda_buf, cuda_ptr, CachedLtGemmPlan, CudaBuffer, CudaRuntime,
+    };
     use cudarc::cublas::{result as cublas_res, sys as cublas_sys};
     use cudarc::cublaslt::{result as lt_res, sys as lt_sys};
     use cudarc::driver::{CudaEvent, DevicePtr, LaunchConfig, PushKernelArg};
@@ -429,6 +431,141 @@ mod cuda_backend {
             }
             Ok(())
         }
+
+        fn try_cublaslt_dense_matmul(
+            &self,
+            a: &Tensor,
+            b_t: &Tensor,
+            out: &mut Tensor,
+            m: usize,
+            n: usize,
+            k: usize,
+        ) -> Result<bool> {
+            let (lt_dt, dt_key) = match a.dtype {
+                DType::F32 => (lt_sys::cudaDataType_t::CUDA_R_32F, 0i32),
+                DType::F16 => (lt_sys::cudaDataType_t::CUDA_R_16F, 1i32),
+                DType::BF16 => (lt_sys::cudaDataType_t::CUDA_R_16BF, 2i32),
+                _ => return Ok(false),
+            };
+            self.rt
+                .ctx
+                .bind_to_thread()
+                .map_err(|e| RinferError::BackendError(format!("cuda bind_to_thread: {e:?}")))?;
+
+            let key = (dt_key, m, n, k);
+            let ws_guard = self.rt.cublaslt_workspace.lock();
+            let ws_size = ws_guard.len();
+            let (desc, layout_a, layout_b, layout_c, algo) = {
+                let mut cache = self.rt.lt_gemm_cache.lock();
+                if let Some(plan) = cache.get(&key) {
+                    (plan.desc, plan.layout_a, plan.layout_b, plan.layout_c, plan.algo)
+                } else {
+                    let desc_w = LtMatmulDesc(
+                        lt_res::create_matmul_desc(
+                            lt_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                            lt_sys::cudaDataType_t::CUDA_R_32F,
+                        )
+                        .map_err(|e| RinferError::BackendError(format!("cublasLt dense desc: {e:?}")))?,
+                    );
+                    let trans_t: i32 = 1;
+                    let trans_n: i32 = 0;
+                    unsafe {
+                        let _ = lt_res::set_matmul_desc_attribute(
+                            desc_w.0,
+                            lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSA,
+                            &trans_t as *const _ as *const _,
+                            std::mem::size_of::<u32>(),
+                        );
+                        let _ = lt_res::set_matmul_desc_attribute(
+                            desc_w.0,
+                            lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSB,
+                            &trans_n as *const _ as *const _,
+                            std::mem::size_of::<u32>(),
+                        );
+                    }
+                    let la_w = LtLayout(
+                        lt_res::create_matrix_layout(lt_dt, k as u64, n as u64, k as i64)
+                            .map_err(|e| RinferError::BackendError(format!("cublasLt layout A: {e:?}")))?,
+                    );
+                    let lb_w = LtLayout(
+                        lt_res::create_matrix_layout(lt_dt, k as u64, m as u64, k as i64)
+                            .map_err(|e| RinferError::BackendError(format!("cublasLt layout B: {e:?}")))?,
+                    );
+                    let lc_w = LtLayout(
+                        lt_res::create_matrix_layout(lt_dt, n as u64, m as u64, n as i64)
+                            .map_err(|e| RinferError::BackendError(format!("cublasLt layout C: {e:?}")))?,
+                    );
+                    let pref = LtPref(
+                        lt_res::create_matmul_pref()
+                            .map_err(|e| RinferError::BackendError(format!("cublasLt pref: {e:?}")))?,
+                    );
+                    unsafe {
+                        let _ = lt_res::set_matmul_pref_attribute(
+                            pref.0,
+                            lt_sys::cublasLtMatmulPreferenceAttributes_t::CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                            &ws_size as *const usize as *const _,
+                            std::mem::size_of::<usize>(),
+                        );
+                    }
+                    let Ok(heur) = (unsafe {
+                        lt_res::get_matmul_algo_heuristic(
+                            self.rt.cublaslt_handle,
+                            desc_w.0,
+                            la_w.0,
+                            lb_w.0,
+                            lc_w.0,
+                            lc_w.0,
+                            pref.0,
+                        )
+                    }) else {
+                        return Ok(false);
+                    };
+                    let plan = CachedLtGemmPlan {
+                        desc: desc_w.0,
+                        layout_a: la_w.0,
+                        layout_b: lb_w.0,
+                        layout_c: lc_w.0,
+                        algo: heur.algo,
+                    };
+                    std::mem::forget(desc_w);
+                    std::mem::forget(la_w);
+                    std::mem::forget(lb_w);
+                    std::mem::forget(lc_w);
+                    cache.insert(key, plan);
+                    let p = cache.get(&key).unwrap();
+                    (p.desc, p.layout_a, p.layout_b, p.layout_c, p.algo)
+                }
+            };
+
+            let a_p = cuda_ptr(a)?;
+            let b_p = cuda_ptr(b_t)?;
+            let c_p = cuda_ptr(out)?;
+            let alpha: f32 = 1.0;
+            let beta: f32 = 0.0;
+            let cu_stream = self.rt.stream.cu_stream() as *mut lt_sys::CUstream_st;
+            let (ws_ptr, _ws_sync) = ws_guard.device_ptr(&self.rt.stream);
+            let res = unsafe {
+                lt_res::matmul(
+                    self.rt.cublaslt_handle,
+                    desc,
+                    &alpha as *const f32 as *const _,
+                    &beta as *const f32 as *const _,
+                    b_p as *const _,
+                    layout_a,
+                    a_p as *const _,
+                    layout_b,
+                    c_p as *const _,
+                    layout_c,
+                    c_p as *mut _,
+                    layout_c,
+                    &algo,
+                    ws_ptr as *mut _,
+                    ws_size,
+                    cu_stream,
+                )
+            };
+            Ok(res.is_ok())
+        }
     }
 
     impl ComputeBackend for CudaBackend {
@@ -719,10 +856,6 @@ mod cuda_backend {
                 return Ok(());
             }
             if m <= 8 || a.dtype != b_t.dtype || a.dtype != out.dtype {
-                let is_batched = (2..=8).contains(&m);
-                let func = self
-                    .rt
-                    .func(if is_batched { "gemv_batched" } else { "gemv_generic" })?;
                 let a_p = cuda_ptr(a)?;
                 let b_p = cuda_ptr(b_t)?;
                 let c_p = cuda_ptr(out)?;
@@ -732,11 +865,63 @@ mod cuda_backend {
                     dtype_code(b_t.dtype)?,
                     dtype_code(out.dtype)?,
                 );
-                let cfg = LaunchConfig {
-                    grid_dim: (nu.div_ceil(4), if is_batched { 1 } else { mu }, 1),
-                    block_dim: (32, 4, 1),
-                    shared_mem_bytes: 0,
+                let vec_ok = a.dtype == b_t.dtype
+                    && a.dtype == out.dtype
+                    && matches!(a.dtype, DType::F16 | DType::BF16)
+                    && (k & 7) == 0
+                    && ((a_p | b_p) & 15) == 0;
+                let (kname, cfg) = if vec_ok && m == 1 {
+                    if n <= 4096 && k >= 512 {
+                        (
+                            "gemv_vec8_m1_splitk",
+                            LaunchConfig {
+                                grid_dim: (nu, 1, 1),
+                                block_dim: (32, 4, 1),
+                                shared_mem_bytes: 0,
+                            },
+                        )
+                    } else {
+                        (
+                            "gemv_vec8_m1_r2",
+                            LaunchConfig {
+                                grid_dim: (nu.div_ceil(8), 1, 1),
+                                block_dim: (32, 4, 1),
+                                shared_mem_bytes: 0,
+                            },
+                        )
+                    }
+                } else if vec_ok && (2..=8).contains(&m) {
+                    if n <= 4096 && k >= 512 {
+                        (
+                            "gemv_vec8_batched_splitk",
+                            LaunchConfig {
+                                grid_dim: (nu, 1, 1),
+                                block_dim: (32, 4, 1),
+                                shared_mem_bytes: 0,
+                            },
+                        )
+                    } else {
+                        (
+                            "gemv_vec8_batched",
+                            LaunchConfig {
+                                grid_dim: (nu.div_ceil(4), 1, 1),
+                                block_dim: (32, 4, 1),
+                                shared_mem_bytes: 0,
+                            },
+                        )
+                    }
+                } else {
+                    let is_batched = (2..=8).contains(&m);
+                    (
+                        if is_batched { "gemv_batched" } else { "gemv_generic" },
+                        LaunchConfig {
+                            grid_dim: (nu.div_ceil(4), if is_batched { 1 } else { mu }, 1),
+                            block_dim: (32, 4, 1),
+                            shared_mem_bytes: 0,
+                        },
+                    )
                 };
+                let func = self.rt.func(kname)?;
                 unsafe {
                     self.rt
                         .stream
@@ -752,11 +937,15 @@ mod cuda_backend {
                         .arg(&odt)
                         .launch(cfg)
                 }
-                .map_err(|e| RinferError::BackendError(format!("gemv: {e:?}")))?;
+                .map_err(|e| RinferError::BackendError(format!("gemv({kname}): {e:?}")))?;
                 return Ok(());
             }
 
-            // cuBLAS Tensor Core GemmEx for prefill (M > 8)
+            if self.try_cublaslt_dense_matmul(a, b_t, out, m, n, k)? {
+                return Ok(());
+            }
+
+            // Fallback to cuBLAS Tensor Core GemmEx for prefill / M > 8
             self.rt
                 .ctx
                 .bind_to_thread()
@@ -1754,9 +1943,35 @@ mod cuda_backend {
             if rows == 0 || inter == 0 {
                 return Ok(());
             }
-            let f = self.rt.func("silu_mul_kernel")?;
             let (ip, op) = (cuda_ptr(gate_up)?, cuda_ptr(out)?);
             let (idt, odt) = (dtype_code(gate_up.dtype)?, dtype_code(out.dtype)?);
+            if gate_up.dtype == out.dtype
+                && matches!(out.dtype, DType::F16 | DType::BF16)
+                && (inter & 7) == 0
+                && ((ip | op) & 15) == 0
+            {
+                let f = self.rt.func("silu_mul_vec8_kernel")?;
+                let inter8 = inter >> 3;
+                let cfg = LaunchConfig {
+                    grid_dim: (inter8.div_ceil(256), rows, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                unsafe {
+                    self.rt
+                        .stream
+                        .launch_builder(&f)
+                        .arg(&ip)
+                        .arg(&op)
+                        .arg(&rows)
+                        .arg(&inter)
+                        .arg(&odt)
+                        .launch(cfg)
+                }
+                .map_err(|e| RinferError::BackendError(format!("cuda silu_mul_vec8: {e:?}")))?;
+                return Ok(());
+            }
+            let f = self.rt.func("silu_mul_kernel")?;
             let cfg = LaunchConfig {
                 grid_dim: (inter.div_ceil(16), rows.div_ceil(16), 1),
                 block_dim: (16, 16, 1),
@@ -2026,7 +2241,7 @@ mod cuda_backend {
             let ldt = dtype_code(logits.dtype)?;
             let cfg = LaunchConfig {
                 grid_dim: (rows, 1, 1),
-                block_dim: (256, 1, 1),
+                block_dim: (1024, 1, 1),
                 shared_mem_bytes: 0,
             };
             unsafe {
@@ -2126,7 +2341,8 @@ mod cuda_backend {
             let sw = sliding_window.unwrap_or(0) as u32;
             let cap = logit_softcap.unwrap_or(0.0);
             let (ks, vs) = kv_scale.unwrap_or((1.0, 1.0));
-            let max_ctx = if self.rt.is_capturing() {
+            let capturing = self.rt.is_capturing();
+            let max_ctx = if capturing {
                 0usize
             } else if let Some(m) = self.rt.step_attn_hints.lock().decode_max_ctx {
                 m
@@ -2154,7 +2370,132 @@ mod cuda_backend {
             let use_vec = matches!(k_cache.dtype, DType::F16 | DType::BF16 | DType::F8E4M3)
                 && matches!(head_dim, 64 | 128 | 256);
 
-            if max_ctx <= partition_size || self.rt.is_capturing() {
+            if use_vec {
+                let total_heads = (num_seqs as usize) * (num_q_heads as usize);
+                let mut num_splits: u32 = if total_heads <= 32 {
+                    4
+                } else if total_heads <= 64 {
+                    2
+                } else {
+                    1
+                };
+                if !capturing && max_ctx > partition_size {
+                    num_splits = num_splits.max((max_ctx.div_ceil(partition_size).min(8)) as u32);
+                }
+                let needed_out = total_heads * (num_splits as usize) * (head_dim as usize);
+                let needed_meta = total_heads * (num_splits as usize);
+                let fits_static = needed_out <= self.rt.attn_split_out_cap
+                    && needed_meta <= self.rt.attn_split_meta_cap;
+
+                if num_splits > 1 && fits_static {
+                    let out_g = self.rt.attn_split_out.lock();
+                    let max_g = self.rt.attn_split_max.lock();
+                    let sum_g = self.rt.attn_split_sum.lock();
+                    let (top, _) = out_g.device_ptr(&self.rt.stream);
+                    let (tmp, _) = max_g.device_ptr(&self.rt.stream);
+                    let (tsp, _) = sum_g.device_ptr(&self.rt.stream);
+                    let part_u = 0u32;
+                    let f2 = self.rt.func("paged_attention_v2_vec")?;
+                    let cfg2 = LaunchConfig {
+                        grid_dim: (num_q_heads, num_seqs, num_splits),
+                        block_dim: (32, 4, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    unsafe {
+                        self.rt
+                            .stream
+                            .launch_builder(&f2)
+                            .arg(&qp)
+                            .arg(&kcp)
+                            .arg(&vcp)
+                            .arg(&btp)
+                            .arg(&clp)
+                            .arg(&top)
+                            .arg(&tmp)
+                            .arg(&tsp)
+                            .arg(&num_seqs)
+                            .arg(&num_q_heads)
+                            .arg(&num_kv_heads)
+                            .arg(&head_dim)
+                            .arg(&block_size)
+                            .arg(&max_num_blocks)
+                            .arg(&sw)
+                            .arg(&scale)
+                            .arg(&cap)
+                            .arg(&ks)
+                            .arg(&vs)
+                            .arg(&qdt)
+                            .arg(&kvdt)
+                            .arg(&part_u)
+                            .arg(&num_splits)
+                            .launch(cfg2)
+                    }
+                    .map_err(|e| RinferError::BackendError(format!("cuda paged_attention_v2_vec: {e:?}")))?;
+
+                    let f_red = self.rt.func("paged_attention_v2_reduce")?;
+                    let cfg_r = LaunchConfig {
+                        grid_dim: (num_q_heads, num_seqs, 1),
+                        block_dim: (32, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    unsafe {
+                        self.rt
+                            .stream
+                            .launch_builder(&f_red)
+                            .arg(&top)
+                            .arg(&tmp)
+                            .arg(&tsp)
+                            .arg(&clp)
+                            .arg(&op)
+                            .arg(&num_seqs)
+                            .arg(&num_q_heads)
+                            .arg(&head_dim)
+                            .arg(&odt)
+                            .arg(&part_u)
+                            .arg(&num_splits)
+                            .launch(cfg_r)
+                    }
+                    .map_err(|e| RinferError::BackendError(format!("cuda paged_attention_v2_reduce: {e:?}")))?;
+                    return Ok(());
+                } else if num_splits == 1 || capturing {
+                    let f = self.rt.func("paged_attention_v1_vec")?;
+                    let cfg = LaunchConfig {
+                        grid_dim: (num_q_heads, num_seqs, 1),
+                        block_dim: (32, 4, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    unsafe {
+                        self.rt
+                            .stream
+                            .launch_builder(&f)
+                            .arg(&qp)
+                            .arg(&kcp)
+                            .arg(&vcp)
+                            .arg(&btp)
+                            .arg(&clp)
+                            .arg(&op)
+                            .arg(&num_seqs)
+                            .arg(&num_q_heads)
+                            .arg(&num_kv_heads)
+                            .arg(&head_dim)
+                            .arg(&block_size)
+                            .arg(&max_num_blocks)
+                            .arg(&sw)
+                            .arg(&scale)
+                            .arg(&cap)
+                            .arg(&ks)
+                            .arg(&vs)
+                            .arg(&qdt)
+                            .arg(&kvdt)
+                            .arg(&odt)
+                            .launch(cfg)
+                    }
+                    .map_err(|e| RinferError::BackendError(format!("cuda paged_attention_v1_vec: {e:?}")))?;
+                    return Ok(());
+                }
+            }
+
+            if max_ctx <= partition_size || capturing {
                 let kname = if use_vec {
                     "paged_attention_v1_vec"
                 } else {
@@ -2163,7 +2504,7 @@ mod cuda_backend {
                 let f = self.rt.func(kname)?;
                 let cfg = LaunchConfig {
                     grid_dim: (num_q_heads, num_seqs, 1),
-                    block_dim: (32, 1, 1),
+                    block_dim: if use_vec { (32, 4, 1) } else { (32, 1, 1) },
                     shared_mem_bytes: 0,
                 };
                 unsafe {
@@ -2218,7 +2559,7 @@ mod cuda_backend {
                 let f2 = self.rt.func(kname)?;
                 let cfg2 = LaunchConfig {
                     grid_dim: (num_q_heads, num_seqs, max_p_u),
-                    block_dim: (32, 1, 1),
+                    block_dim: if use_vec { (32, 4, 1) } else { (32, 1, 1) },
                     shared_mem_bytes: 0,
                 };
                 unsafe {

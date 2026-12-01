@@ -133,6 +133,36 @@ mod cuda_ctx {
         }
     }
 
+    pub struct CachedLtGemmPlan {
+        pub desc: cublaslt::sys::cublasLtMatmulDesc_t,
+        pub layout_a: cublaslt::sys::cublasLtMatrixLayout_t,
+        pub layout_b: cublaslt::sys::cublasLtMatrixLayout_t,
+        pub layout_c: cublaslt::sys::cublasLtMatrixLayout_t,
+        pub algo: cublaslt::sys::cublasLtMatmulAlgo_t,
+    }
+
+    unsafe impl Send for CachedLtGemmPlan {}
+    unsafe impl Sync for CachedLtGemmPlan {}
+
+    impl Drop for CachedLtGemmPlan {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.layout_c.is_null() {
+                    let _ = cublaslt::result::destroy_matrix_layout(self.layout_c);
+                }
+                if !self.layout_b.is_null() {
+                    let _ = cublaslt::result::destroy_matrix_layout(self.layout_b);
+                }
+                if !self.layout_a.is_null() {
+                    let _ = cublaslt::result::destroy_matrix_layout(self.layout_a);
+                }
+                if !self.desc.is_null() {
+                    let _ = cublaslt::result::destroy_matmul_desc(self.desc);
+                }
+            }
+        }
+    }
+
     pub struct CudaRuntime {
         pub device_id: DeviceId,
         pub sm_version: i32,
@@ -140,8 +170,14 @@ mod cuda_ctx {
         pub stream: Arc<CudaStream>,
         pub d2h_stream: Arc<CudaStream>,
         pub blas: CudaBlas,
+        pub lt_gemm_cache: Mutex<HashMap<(i32, usize, usize, usize), CachedLtGemmPlan>>,
         pub cublaslt_handle: cublaslt::sys::cublasLtHandle_t,
         pub cublaslt_workspace: Mutex<CudaSlice<u8>>,
+        pub attn_split_out: Mutex<CudaSlice<u8>>,
+        pub attn_split_max: Mutex<CudaSlice<u8>>,
+        pub attn_split_sum: Mutex<CudaSlice<u8>>,
+        pub attn_split_out_cap: usize,
+        pub attn_split_meta_cap: usize,
         pub pool: Arc<BufferPool<CudaRawAlloc>>,
         pub decode_graphs: DecodeGraphCache,
         pub marlin_cache: crate::marlin::MarlinWeightCache,
@@ -156,6 +192,7 @@ mod cuda_ctx {
 
     impl Drop for CudaRuntime {
         fn drop(&mut self) {
+            self.lt_gemm_cache.lock().clear();
             if !self.cublaslt_handle.is_null() {
                 let h = std::mem::replace(&mut self.cublaslt_handle, std::ptr::null_mut());
                 unsafe {
@@ -235,10 +272,22 @@ mod cuda_ctx {
                 .map_err(|e| RinferError::BackendError(format!("CudaBlas::new: {e:?}")))?;
             let cublaslt_handle = cublaslt::result::create_handle()
                 .map_err(|e| RinferError::BackendError(format!("cublasLtCreate: {e:?}")))?;
-            let ws_bytes = if major >= 9 { 33_554_432 } else { 4_194_304 };
+            let ws_bytes = if major >= 8 { 33_554_432 } else { 4_194_304 };
             let cublaslt_workspace = stream
                 .alloc_zeros::<u8>(ws_bytes)
                 .map_err(|e| RinferError::OutOfMemory(format!("CUDA lt workspace: {e:?}")))?;
+
+            let attn_split_out_cap: usize = 4 * 1024 * 1024;
+            let attn_split_meta_cap: usize = 65_536;
+            let attn_split_out = stream
+                .alloc_zeros::<u8>(attn_split_out_cap * std::mem::size_of::<f32>())
+                .map_err(|e| RinferError::OutOfMemory(format!("CUDA attn_split_out: {e:?}")))?;
+            let attn_split_max = stream
+                .alloc_zeros::<u8>(attn_split_meta_cap * std::mem::size_of::<f32>())
+                .map_err(|e| RinferError::OutOfMemory(format!("CUDA attn_split_max: {e:?}")))?;
+            let attn_split_sum = stream
+                .alloc_zeros::<u8>(attn_split_meta_cap * std::mem::size_of::<f32>())
+                .map_err(|e| RinferError::OutOfMemory(format!("CUDA attn_split_sum: {e:?}")))?;
 
             let modules = vec![
                 compile_or_load_ptx(&ctx, GEMV_QUANT_CU, sm_version)?,
@@ -256,8 +305,14 @@ mod cuda_ctx {
                 stream,
                 d2h_stream,
                 blas,
+                lt_gemm_cache: Mutex::new(HashMap::new()),
                 cublaslt_handle,
                 cublaslt_workspace: Mutex::new(cublaslt_workspace),
+                attn_split_out: Mutex::new(attn_split_out),
+                attn_split_max: Mutex::new(attn_split_max),
+                attn_split_sum: Mutex::new(attn_split_sum),
+                attn_split_out_cap,
+                attn_split_meta_cap,
                 pool: Arc::new(BufferPool::new(pool_budget)),
                 decode_graphs: DecodeGraphCache::default(),
                 marlin_cache: crate::marlin::MarlinWeightCache::default(),

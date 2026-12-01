@@ -49,6 +49,7 @@ impl ScratchPool {
 
 struct StepScratchpad {
     cap_t: usize,
+    cap_out: usize,
     max_blocks_cap: usize,
     h: usize,
     q_dim: usize,
@@ -92,6 +93,7 @@ impl StepScratchpad {
     fn new(
         b: &dyn ComputeBackend,
         cap_t: usize,
+        cap_out: usize,
         max_blocks_cap: usize,
         h: usize,
         q_dim: usize,
@@ -105,8 +107,10 @@ impl StepScratchpad {
         let il = inter_local.max(1);
         let mb = max_blocks_cap.max(1);
         let vs = vocab_size.max(1);
+        let co = cap_out.max(1);
         Ok(Self {
             cap_t,
+            cap_out: co,
             max_blocks_cap: mb,
             h,
             q_dim,
@@ -123,13 +127,13 @@ impl StepScratchpad {
             prefill_bt_buf: b.alloc(Shape::new(&[cap_t * mb])?, DType::I32)?,
             decode_ctx_lens_buf: b.alloc(Shape::new(&[cap_t])?, DType::I32)?,
             decode_bt_buf: b.alloc(Shape::new(&[cap_t * mb])?, DType::I32)?,
-            select_idx_buf: b.alloc(Shape::new(&[cap_t])?, DType::U32)?,
-            argmax_ids_buf: b.alloc(Shape::new(&[cap_t])?, DType::U32)?,
-            sample_temps_buf: b.alloc(Shape::new(&[cap_t])?, DType::F32)?,
-            sample_top_ks_buf: b.alloc(Shape::new(&[cap_t])?, DType::U32)?,
-            sample_top_ps_buf: b.alloc(Shape::new(&[cap_t])?, DType::F32)?,
-            sample_min_ps_buf: b.alloc(Shape::new(&[cap_t])?, DType::F32)?,
-            sample_seeds_buf: b.alloc(Shape::new(&[cap_t])?, DType::I64)?,
+            select_idx_buf: b.alloc(Shape::new(&[co])?, DType::U32)?,
+            argmax_ids_buf: b.alloc(Shape::new(&[co])?, DType::U32)?,
+            sample_temps_buf: b.alloc(Shape::new(&[co])?, DType::F32)?,
+            sample_top_ks_buf: b.alloc(Shape::new(&[co])?, DType::U32)?,
+            sample_top_ps_buf: b.alloc(Shape::new(&[co])?, DType::F32)?,
+            sample_min_ps_buf: b.alloc(Shape::new(&[co])?, DType::F32)?,
+            sample_seeds_buf: b.alloc(Shape::new(&[co])?, DType::I64)?,
             norm_buf: b.alloc(Shape::new(&[cap_t, h])?, dt)?,
             qkv_buf: b.alloc(Shape::new(&[cap_t, qd + 2 * kvd])?, dt)?,
             q_buf: b.alloc(Shape::new(&[cap_t, qd])?, dt)?,
@@ -141,8 +145,8 @@ impl StepScratchpad {
             gate_tmp: b.alloc(Shape::new(&[cap_t, il])?, dt)?,
             up_tmp: b.alloc(Shape::new(&[cap_t, il])?, dt)?,
             mlp_act: b.alloc(Shape::new(&[cap_t, il])?, dt)?,
-            final_norm_buf: b.alloc(Shape::new(&[cap_t, h])?, dt)?,
-            logits_buf: b.alloc(Shape::new(&[cap_t, vs])?, dt)?,
+            final_norm_buf: b.alloc(Shape::new(&[co, h])?, dt)?,
+            logits_buf: b.alloc(Shape::new(&[co, vs])?, dt)?,
         })
     }
 
@@ -150,6 +154,7 @@ impl StepScratchpad {
     fn matches(
         &self,
         t: usize,
+        req_out: usize,
         req_blocks: usize,
         h: usize,
         q_dim: usize,
@@ -159,6 +164,7 @@ impl StepScratchpad {
         dt: DType,
     ) -> bool {
         self.cap_t >= t
+            && self.cap_out >= req_out
             && self.max_blocks_cap >= req_blocks
             && self.h == h
             && self.q_dim >= q_dim
@@ -1885,6 +1891,7 @@ fn run_dense_mlp(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ForwardOutMode {
     Logits,
+    GreedyIds,
     LogitsAndHidden,
     LogitsAndTapHidden { tap_layers: [usize; 3] },
     AllHiddenF32,
@@ -1954,6 +1961,7 @@ impl DecoderTransformer {
         let d_seqs = batch.num_decode_seqs;
         let d_max_blocks = batch.decode_max_blocks.max(1);
         let req_blocks = d_max_blocks.max(batch.prefill_max_blocks).max(1);
+        let req_out = batch.last_token_indices.len().max(d_seqs).max(1);
         let inter_local = (self.config.intermediate_size / self.tp_comm.world_size()).max(1);
 
         let mut scratch_guard = self.scratch.lock().map_err(|_| {
@@ -1964,6 +1972,7 @@ impl DecoderTransformer {
         let need_realloc = match scratch_guard.slots[slot].as_ref() {
             Some(s) => !s.matches(
                 t,
+                req_out,
                 req_blocks,
                 h,
                 self.max_q_dim,
@@ -1979,10 +1988,12 @@ impl DecoderTransformer {
                 b.clear_captured_graphs();
             }
             let cap_t = t.max(16);
+            let cap_out = req_out.max(16);
             let mb_cap = req_blocks.max(16);
             scratch_guard.slots[slot] = Some(StepScratchpad::new(
                 b,
                 cap_t,
+                cap_out,
                 mb_cap,
                 h,
                 self.max_q_dim,
@@ -2080,13 +2091,18 @@ impl DecoderTransformer {
             None
         };
 
-        let use_graph = mode == ForwardOutMode::Logits && self.is_cuda_graph_eligible(batch);
+        let use_graph = matches!(mode, ForwardOutMode::Logits | ForwardOutMode::GreedyIds)
+            && self.is_cuda_graph_eligible(batch);
         let graph_key = if use_graph {
             let mut k = (d_seqs as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
             k ^= (d_max_blocks as u64).wrapping_shl(16);
+            k ^= (sp.cap_out as u64).wrapping_shl(32);
             k ^= (kv_pool.dtype as u64).wrapping_shl(40);
             k ^= (sp.cap_t as u64).wrapping_shl(48);
             k ^= (slot as u64).wrapping_shl(56);
+            if mode == ForwardOutMode::GreedyIds {
+                k ^= 1u64 << 63;
+            }
             Some(k)
         } else {
             None
@@ -2095,8 +2111,12 @@ impl DecoderTransformer {
         if let Some(gk) = graph_key {
             if b.has_captured_graph(gk) {
                 b.replay_graph(gk)?;
-                let logits_out = sp.logits_buf.slice_outer(0, d_seqs)?;
-                return Ok((Some(logits_out), None, slot));
+                let out_t = if mode == ForwardOutMode::GreedyIds {
+                    sp.argmax_ids_buf.slice_outer(0, d_seqs)?
+                } else {
+                    sp.logits_buf.slice_outer(0, d_seqs)?
+                };
+                return Ok((Some(out_t), None, slot));
             }
             b.begin_graph_capture()?;
         }
@@ -2488,6 +2508,17 @@ impl DecoderTransformer {
         let mut logits_dt = sp.logits_buf.slice_outer(0, num_out)?;
         lm_head.forward(b, self.tp_comm.as_ref(), &normed_last, &mut logits_dt)?;
 
+        if mode == ForwardOutMode::GreedyIds {
+            let mut out_ids = sp.argmax_ids_buf.slice_outer(0, num_out)?;
+            b.argmax_rows(&logits_dt, &mut out_ids)?;
+            if let Some(gk) = graph_key {
+                if b.end_graph_capture(gk)? {
+                    b.replay_graph(gk)?;
+                }
+            }
+            return Ok((Some(out_ids), None, slot));
+        }
+
         if let Some(gk) = graph_key {
             if b.end_graph_capture(gk)? {
                 b.replay_graph(gk)?;
@@ -2636,17 +2667,25 @@ impl DecoderTransformer {
 
     /// Greedy-fast forward pass computing on-device `argmax_rows` without F32 cast or full-vocab host transfer.
     pub fn forward_greedy(&self, batch: &ForwardBatch, kv_pool: &mut KvBlockPool) -> Result<Vec<u32>> {
+        let b = self.backend.as_ref();
+        if self.config.logit_softcap.is_none_or(|c| c <= 0.0) {
+            let (Some(out_ids), _, _) = self.forward_core_dt(batch, kv_pool, ForwardOutMode::GreedyIds)? else {
+                return Ok(Vec::new());
+            };
+            b.end_step_and_sync()?;
+            let bytes = b.copy_to_host(&out_ids)?;
+            return Ok(bytemuck::cast_slice(&bytes).to_vec());
+        }
         let (Some(logits_dt), slot) = self.forward_logits_dt(batch, kv_pool)? else {
             return Ok(Vec::new());
         };
-        let b = self.backend.as_ref();
         let num_out = logits_dt.shape.dim(0)?;
         let mut out_ids = {
             let guard = self.scratch.lock().map_err(|_| {
                 RinferError::BackendError("transformer scratchpad mutex poisoned".into())
             })?;
             match guard.slots[slot].as_ref() {
-                Some(sp) if sp.cap_t >= num_out => sp.argmax_ids_buf.slice_outer(0, num_out)?,
+                Some(sp) if sp.cap_out >= num_out => sp.argmax_ids_buf.slice_outer(0, num_out)?,
                 _ => b.alloc(Shape::new(&[num_out])?, DType::U32)?,
             }
         };
@@ -2664,6 +2703,15 @@ impl DecoderTransformer {
         sample_req: &GpuSampleRequest,
     ) -> Result<(Option<Tensor>, Box<dyn StepHandle>)> {
         let b = self.backend.as_ref();
+        let is_pure_greedy = !sample_req.apply_penalties
+            && sample_req.bitmask.is_none()
+            && sample_req.temperatures.iter().all(|&t| t <= 0.0)
+            && self.config.logit_softcap.is_none_or(|c| c <= 0.0);
+        if is_pure_greedy {
+            let (ids_opt, _, _) = self.forward_core_dt(batch, kv_pool, ForwardOutMode::GreedyIds)?;
+            let h = b.commit_step_async()?;
+            return Ok((ids_opt, h));
+        }
         let (logits_opt, slot) = self.forward_logits_dt(batch, kv_pool)?;
         let Some(mut logits_dt) = logits_opt else {
             let h = b.commit_step_async()?;
@@ -2714,7 +2762,7 @@ impl DecoderTransformer {
                 RinferError::BackendError("transformer scratchpad mutex poisoned".into())
             })?;
             match guard.slots[slot].as_ref() {
-                Some(sp) if sp.cap_t >= num_out => (
+                Some(sp) if sp.cap_out >= num_out => (
                     sp.sample_temps_buf.slice_outer(0, num_out)?,
                     sp.sample_top_ks_buf.slice_outer(0, num_out)?,
                     sp.sample_top_ps_buf.slice_outer(0, num_out)?,
