@@ -2497,6 +2497,94 @@ mod cuda_parity {
     }
 
     #[test]
+    fn parity_cuda_fp8_b128_qwen38_shapes() {
+        let cpu = CpuBackend::new();
+        let gpu = CudaBackend::new(0).unwrap();
+        let k = 5120usize;
+        let sc_cols = k / 128;
+
+        for n in [5120usize, 16384usize] {
+            let sc_rows = n / 128;
+            let w_fp8: Vec<u8> = (0..n * k)
+                .map(|i| rinfer_core::f32_to_e4m3((((i * 13 + 3) % 23) as f32 - 11.0) * 0.25))
+                .collect();
+            let scales: Vec<f32> = (0..sc_rows * sc_cols)
+                .map(|i| 0.002f32 + 0.001f32 * ((i % 4) as f32))
+                .collect();
+
+            let cw = QuantizedTensor::Fp8E4M3 {
+                weight: cpu.from_host_bytes(&w_fp8, Shape::from_dims(&[n, k]), DType::F8E4M3).unwrap(),
+                scale_inv: upload_f32_as(&cpu, &scales, &[sc_rows, sc_cols], DType::BF16),
+                block_size: [128, 128],
+                out_features: n,
+                in_features: k,
+            };
+            let gw = QuantizedTensor::Fp8E4M3 {
+                weight: gpu.from_host_bytes(&w_fp8, Shape::from_dims(&[n, k]), DType::F8E4M3).unwrap(),
+                scale_inv: upload_f32_as(&gpu, &scales, &[sc_rows, sc_cols], DType::BF16),
+                block_size: [128, 128],
+                out_features: n,
+                in_features: k,
+            };
+
+            for dt in [DType::BF16, DType::F16] {
+                for m in [1usize, 4, 16, 64, 135] {
+                    let a_v: Vec<f32> = (0..m * k)
+                        .map(|i| (((i * 17 + 5) % 41) as f32 - 20.0) * 0.015)
+                        .collect();
+                    let ca = upload_f32_as(&cpu, &a_v, &[m, k], dt);
+                    let ga = upload_f32_as(&gpu, &a_v, &[m, k], dt);
+                    let mut co = cpu.alloc_zeros(Shape::from_dims(&[m, n]), dt).unwrap();
+                    let mut go = gpu.alloc_zeros(Shape::from_dims(&[m, n]), dt).unwrap();
+                    cpu.quant_matmul(&ca, &cw, &mut co).unwrap();
+                    gpu.quant_matmul(&ga, &gw, &mut go).unwrap();
+                    let diff = max_abs_diff(&cpu, &gpu, &co, &go);
+                    assert!(diff < 5e-2, "fp8 b128 qwen38 dt={dt} n={n} m={m} diff={diff}");
+                }
+            }
+        }
+
+        // Cover N > 16384 path (quant_matmul_fp8_vec_m_b128_1w and SK=1 small_m)
+        let n_big = 16512usize;
+        let k_sm = 256usize;
+        let w_big: Vec<u8> = (0..n_big * k_sm)
+            .map(|i| rinfer_core::f32_to_e4m3((((i * 13 + 3) % 23) as f32 - 11.0) * 0.25))
+            .collect();
+        let sc_big: Vec<f32> = (0..(n_big / 128) * (k_sm / 128))
+            .map(|i| 0.01f32 + 0.002f32 * ((i % 4) as f32))
+            .collect();
+        let cw_big = QuantizedTensor::Fp8E4M3 {
+            weight: cpu.from_host_bytes(&w_big, Shape::from_dims(&[n_big, k_sm]), DType::F8E4M3).unwrap(),
+            scale_inv: upload_f32_as(&cpu, &sc_big, &[n_big / 128, k_sm / 128], DType::BF16),
+            block_size: [128, 128],
+            out_features: n_big,
+            in_features: k_sm,
+        };
+        let gw_big = QuantizedTensor::Fp8E4M3 {
+            weight: gpu.from_host_bytes(&w_big, Shape::from_dims(&[n_big, k_sm]), DType::F8E4M3).unwrap(),
+            scale_inv: upload_f32_as(&gpu, &sc_big, &[n_big / 128, k_sm / 128], DType::BF16),
+            block_size: [128, 128],
+            out_features: n_big,
+            in_features: k_sm,
+        };
+        for dt in [DType::BF16, DType::F16] {
+            for m in [4usize, 12] {
+                let a_v: Vec<f32> = (0..m * k_sm)
+                    .map(|i| (((i * 17 + 5) % 41) as f32 - 20.0) * 0.03)
+                    .collect();
+                let ca = upload_f32_as(&cpu, &a_v, &[m, k_sm], dt);
+                let ga = upload_f32_as(&gpu, &a_v, &[m, k_sm], dt);
+                let mut co = cpu.alloc_zeros(Shape::from_dims(&[m, n_big]), dt).unwrap();
+                let mut go = gpu.alloc_zeros(Shape::from_dims(&[m, n_big]), dt).unwrap();
+                cpu.quant_matmul(&ca, &cw_big, &mut co).unwrap();
+                gpu.quant_matmul(&ga, &gw_big, &mut go).unwrap();
+                let diff = max_abs_diff(&cpu, &gpu, &co, &go);
+                assert!(diff < 5e-2, "fp8 b128 big_n dt={dt} m={m} diff={diff}");
+            }
+        }
+    }
+
+    #[test]
     fn parity_cuda_gated_deltanet_batched_d128() {
         let cpu = CpuBackend::new();
         let gpu = CudaBackend::new(0).unwrap();
