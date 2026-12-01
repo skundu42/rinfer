@@ -211,6 +211,12 @@ mod cuda_ctx {
         pub fn new(ordinal: usize) -> Result<Self> {
             let ctx = DriverCtx::new(ordinal)
                 .map_err(|e| RinferError::BackendError(format!("CudaContext::new({ordinal}): {e:?}")))?;
+            // All compute ops run strictly in-order on `stream` (and `d2h_stream` syncs via explicit events);
+            // disabling cudarc's implicit per-slice event tracking avoids CUDA_ERROR_STREAM_CAPTURE_ISOLATION
+            // during CUDA Graph capture and eliminates per-launch event overhead.
+            unsafe {
+                ctx.disable_event_tracking();
+            }
             let major = ctx
                 .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
                 .unwrap_or(8);
