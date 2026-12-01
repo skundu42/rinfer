@@ -5518,14 +5518,113 @@ mod cuda_backend {
             let sw = sliding_window.unwrap_or(0) as u32;
             let (ks, vs) = kv_scale.unwrap_or((1.0, 1.0));
 
-            let meta = self.alloc(Shape::from_dims(&[total_q, 2]), DType::U32)?;
+            let mut meta_guard = self.rt.ink2_prefill_meta.lock();
+            if !self.rt.is_capturing() {
+                let need = total_q.max(1024);
+                let cur = meta_guard.as_ref().map(|m| m.1).unwrap_or(0);
+                if cur < total_q {
+                    let buf = self
+                        .rt
+                        .stream
+                        .alloc_zeros::<u8>(need * 2 * std::mem::size_of::<u32>())
+                        .map_err(|e| RinferError::OutOfMemory(format!("ink2 prefill meta: {e:?}")))?;
+                    *meta_guard = Some((buf, need));
+                }
+            }
+            let mp = if let Some((ref slice, cap)) = *meta_guard {
+                if cap >= total_q {
+                    slice.device_ptr(&self.rt.stream).0
+                } else {
+                    drop(meta_guard);
+                    let meta = self.alloc(Shape::from_dims(&[total_q, 2]), DType::U32)?;
+                    let p = cuda_ptr(&meta)?;
+                    if num_seqs > 0 {
+                        let f_meta = self.rt.func("build_prefill_tok_seq_pos_kernel")?;
+                        let (qsp, slp) = (cuda_ptr(query_start_loc)?, cuda_ptr(seq_lens)?);
+                        let cfg_meta = LaunchConfig {
+                            grid_dim: (num_seqs, 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        };
+                        unsafe {
+                            self.rt
+                                .stream
+                                .launch_builder(&f_meta)
+                                .arg(&qsp)
+                                .arg(&slp)
+                                .arg(&p)
+                                .arg(&num_seqs)
+                                .arg(&total_qu)
+                                .launch(cfg_meta)
+                        }
+                        .map_err(|e| RinferError::BackendError(format!("cuda inkling2_pa_prefill meta: {e:?}")))?;
+                    }
+                    let (qp, kcp, vcp, btp, rsp, rpp, skp, op) = (
+                        cuda_ptr(q)?,
+                        cuda_ptr(k_cache)?,
+                        cuda_ptr(v_cache)?,
+                        cuda_ptr(block_tables)?,
+                        cuda_ptr(rel_states)?,
+                        cuda_ptr(rel_proj_t)?,
+                        cuda_ptr(sinks)?,
+                        cuda_ptr(out)?,
+                    );
+                    let (qdt, kvdt, rdt, skdt, odt) = (
+                        dtype_code(q.dtype)?,
+                        dtype_code(k_cache.dtype)?,
+                        dtype_code(rel_states.dtype)?,
+                        dtype_code(sinks.dtype)?,
+                        dtype_code(out.dtype)?,
+                    );
+                    let f = self.rt.func("inkling2_paged_attention_prefill_kernel")?;
+                    let cfg = LaunchConfig {
+                        grid_dim: (num_q_heads, total_qu, 1),
+                        block_dim: (32, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    unsafe {
+                        self.rt
+                            .stream
+                            .launch_builder(&f)
+                            .arg(&qp)
+                            .arg(&kcp)
+                            .arg(&vcp)
+                            .arg(&btp)
+                            .arg(&p)
+                            .arg(&rsp)
+                            .arg(&rpp)
+                            .arg(&skp)
+                            .arg(&op)
+                            .arg(&total_qu)
+                            .arg(&num_q_heads)
+                            .arg(&num_kv_heads)
+                            .arg(&head_dim)
+                            .arg(&block_size)
+                            .arg(&max_num_blocks)
+                            .arg(&sw)
+                            .arg(&d_rel)
+                            .arg(&rel_extent)
+                            .arg(&scale)
+                            .arg(&ks)
+                            .arg(&vs)
+                            .arg(&qdt)
+                            .arg(&kvdt)
+                            .arg(&rdt)
+                            .arg(&skdt)
+                            .arg(&odt)
+                            .launch(cfg)
+                    }
+                    .map_err(|e| RinferError::BackendError(format!("cuda inkling2_pa_prefill: {e:?}")))?;
+                    return Ok(());
+                }
+            } else {
+                drop(meta_guard);
+                return Err(RinferError::BackendError("ink2_prefill_meta unavailable during capture".into()));
+            };
+
             if num_seqs > 0 {
                 let f_meta = self.rt.func("build_prefill_tok_seq_pos_kernel")?;
-                let (qsp, slp, mp) = (
-                    cuda_ptr(query_start_loc)?,
-                    cuda_ptr(seq_lens)?,
-                    cuda_ptr(&meta)?,
-                );
+                let (qsp, slp) = (cuda_ptr(query_start_loc)?, cuda_ptr(seq_lens)?);
                 let cfg_meta = LaunchConfig {
                     grid_dim: (num_seqs, 1, 1),
                     block_dim: (256, 1, 1),
@@ -5545,12 +5644,11 @@ mod cuda_backend {
                 .map_err(|e| RinferError::BackendError(format!("cuda inkling2_pa_prefill meta: {e:?}")))?;
             }
 
-            let (qp, kcp, vcp, btp, mp, rsp, rpp, skp, op) = (
+            let (qp, kcp, vcp, btp, rsp, rpp, skp, op) = (
                 cuda_ptr(q)?,
                 cuda_ptr(k_cache)?,
                 cuda_ptr(v_cache)?,
                 cuda_ptr(block_tables)?,
-                cuda_ptr(&meta)?,
                 cuda_ptr(rel_states)?,
                 cuda_ptr(rel_proj_t)?,
                 cuda_ptr(sinks)?,
@@ -5563,45 +5661,90 @@ mod cuda_backend {
                 dtype_code(sinks.dtype)?,
                 dtype_code(out.dtype)?,
             );
-            let f = self.rt.func("inkling2_paged_attention_prefill_kernel")?;
-            let cfg = LaunchConfig {
-                grid_dim: (num_q_heads, total_qu, 1),
-                block_dim: (32, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            unsafe {
-                self.rt
-                    .stream
-                    .launch_builder(&f)
-                    .arg(&qp)
-                    .arg(&kcp)
-                    .arg(&vcp)
-                    .arg(&btp)
-                    .arg(&mp)
-                    .arg(&rsp)
-                    .arg(&rpp)
-                    .arg(&skp)
-                    .arg(&op)
-                    .arg(&total_qu)
-                    .arg(&num_q_heads)
-                    .arg(&num_kv_heads)
-                    .arg(&head_dim)
-                    .arg(&block_size)
-                    .arg(&max_num_blocks)
-                    .arg(&sw)
-                    .arg(&d_rel)
-                    .arg(&rel_extent)
-                    .arg(&scale)
-                    .arg(&ks)
-                    .arg(&vs)
-                    .arg(&qdt)
-                    .arg(&kvdt)
-                    .arg(&rdt)
-                    .arg(&skdt)
-                    .arg(&odt)
-                    .launch(cfg)
+            let use_vec = head_dim == 128
+                && d_rel == 16
+                && matches!(k_cache.dtype, DType::BF16 | DType::F16 | DType::F8E4M3)
+                && (kcp & 15) == 0
+                && (vcp & 15) == 0;
+            if use_vec {
+                let f = self.rt.func("inkling2_paged_attention_prefill_d128_vec")?;
+                let cfg = LaunchConfig {
+                    grid_dim: (num_q_heads, total_qu, 1),
+                    block_dim: (32, 4, 1),
+                    shared_mem_bytes: 0,
+                };
+                unsafe {
+                    self.rt
+                        .stream
+                        .launch_builder(&f)
+                        .arg(&qp)
+                        .arg(&kcp)
+                        .arg(&vcp)
+                        .arg(&btp)
+                        .arg(&mp)
+                        .arg(&rsp)
+                        .arg(&rpp)
+                        .arg(&skp)
+                        .arg(&op)
+                        .arg(&total_qu)
+                        .arg(&num_q_heads)
+                        .arg(&num_kv_heads)
+                        .arg(&block_size)
+                        .arg(&max_num_blocks)
+                        .arg(&sw)
+                        .arg(&rel_extent)
+                        .arg(&scale)
+                        .arg(&ks)
+                        .arg(&vs)
+                        .arg(&qdt)
+                        .arg(&kvdt)
+                        .arg(&rdt)
+                        .arg(&skdt)
+                        .arg(&odt)
+                        .launch(cfg)
+                }
+                .map_err(|e| RinferError::BackendError(format!("cuda inkling2_pa_prefill_vec: {e:?}")))?;
+            } else {
+                let f = self.rt.func("inkling2_paged_attention_prefill_kernel")?;
+                let cfg = LaunchConfig {
+                    grid_dim: (num_q_heads, total_qu, 1),
+                    block_dim: (32, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                unsafe {
+                    self.rt
+                        .stream
+                        .launch_builder(&f)
+                        .arg(&qp)
+                        .arg(&kcp)
+                        .arg(&vcp)
+                        .arg(&btp)
+                        .arg(&mp)
+                        .arg(&rsp)
+                        .arg(&rpp)
+                        .arg(&skp)
+                        .arg(&op)
+                        .arg(&total_qu)
+                        .arg(&num_q_heads)
+                        .arg(&num_kv_heads)
+                        .arg(&head_dim)
+                        .arg(&block_size)
+                        .arg(&max_num_blocks)
+                        .arg(&sw)
+                        .arg(&d_rel)
+                        .arg(&rel_extent)
+                        .arg(&scale)
+                        .arg(&ks)
+                        .arg(&vs)
+                        .arg(&qdt)
+                        .arg(&kvdt)
+                        .arg(&rdt)
+                        .arg(&skdt)
+                        .arg(&odt)
+                        .launch(cfg)
+                }
+                .map_err(|e| RinferError::BackendError(format!("cuda inkling2_pa_prefill: {e:?}")))?;
             }
-            .map_err(|e| RinferError::BackendError(format!("cuda inkling2_pa_prefill: {e:?}")))?;
             Ok(())
         }
 
@@ -5623,6 +5766,7 @@ mod cuda_backend {
         ) -> Result<()> {
             let t = x.shape.dim(0)? as u32;
             let hidden = x.shape.dim(1)? as u32;
+            let num_experts = w13_qdata.shape.dim(0)? as u32;
             let top_k = expert_ids.shape.dim(1)? as u32;
             let inter = inter_buf.shape.dim(1)? as u32;
             let total_slots = t * top_k;
@@ -5647,6 +5791,98 @@ mod cuda_backend {
                 dtype_code(inter_buf.dtype)?,
                 dtype_code(out.dtype)?,
             );
+
+            let aligned_fast = (hidden & 15) == 0 && (inter & 15) == 0 && (w13q & 7) == 0 && (w2q & 7) == 0;
+            if t >= 3 && self.rt.sm_version >= 80 && num_experts <= 256 && (hidden & 31) == 0 && (inter & 31) == 0 && (w13q & 3) == 0 && (w2q & 3) == 0 {
+                let need_slots = total_slots as usize;
+                let need_out = (t as usize) * (hidden as usize);
+                let ws_guard = self.rt.ensure_ink2_moe_ws(need_slots, need_out)?;
+                if let Some(ref ws) = *ws_guard {
+                    if ws.slots_cap >= need_slots && ws.out_f32_cap >= need_out {
+                        let tep = ws.tile_expert.device_ptr(&self.rt.stream).0;
+                        let tmsp = ws.tile_m_start.device_ptr(&self.rt.stream).0;
+                        let tmcp = ws.tile_m_count.device_ptr(&self.rt.stream).0;
+                        let ttp = ws.total_tiles.device_ptr(&self.rt.stream).0;
+                        let ssp = ws.sorted_slots.device_ptr(&self.rt.stream).0;
+                        let ofp = ws.out_f32.device_ptr(&self.rt.stream).0;
+                        let bm = 16u32;
+                        let act_max = num_experts.min(total_slots);
+                        let max_m_tiles = (act_max + (total_slots - act_max) / 16).max(1);
+
+                        let fg = self.rt.func("inkling2_moe_group_tokens_kernel")?;
+                        unsafe {
+                            self.rt.stream.launch_builder(&fg)
+                                .arg(&eidp).arg(&tep).arg(&tmsp).arg(&tmcp).arg(&ttp).arg(&ssp)
+                                .arg(&total_slots).arg(&num_experts).arg(&bm)
+                                .launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                        }.map_err(|e| RinferError::BackendError(format!("cuda ink2_moe_group: {e:?}")))?;
+
+                        let f1 = self.rt.func("inkling2_moe_nvfp4_gate_up_grouped_tc_kernel")?;
+                        unsafe {
+                            self.rt.stream.launch_builder(&f1)
+                                .arg(&xp).arg(&w13q).arg(&w13s).arg(&w13e)
+                                .arg(&tep).arg(&tmsp).arg(&tmcp).arg(&ttp).arg(&ssp).arg(&ip)
+                                .arg(&top_k).arg(&inter).arg(&hidden).arg(&gate_softcap).arg(&up_softcap).arg(&xdt).arg(&idt)
+                                .launch(LaunchConfig { grid_dim: (inter.div_ceil(16), max_m_tiles, 1), block_dim: (32, 4, 1), shared_mem_bytes: 0 })
+                        }.map_err(|e| RinferError::BackendError(format!("cuda ink2_moe_nvfp4_tc s1: {e:?}")))?;
+
+                        let out_n = t * hidden;
+                        let fz = self.rt.func("inkling2_zero_f32_kernel")?;
+                        unsafe {
+                            self.rt.stream.launch_builder(&fz)
+                                .arg(&ofp).arg(&out_n)
+                                .launch(LaunchConfig { grid_dim: (out_n.div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                        }.map_err(|e| RinferError::BackendError(format!("cuda ink2_moe_zero: {e:?}")))?;
+
+                        let f2 = self.rt.func("inkling2_moe_nvfp4_down_grouped_tc_kernel")?;
+                        unsafe {
+                            self.rt.stream.launch_builder(&f2)
+                                .arg(&ip).arg(&w2q).arg(&w2s).arg(&w2e).arg(&wtp)
+                                .arg(&tep).arg(&tmsp).arg(&tmcp).arg(&ttp).arg(&ssp).arg(&ofp)
+                                .arg(&top_k).arg(&hidden).arg(&inter).arg(&idt)
+                                .launch(LaunchConfig { grid_dim: (hidden.div_ceil(32), max_m_tiles, 1), block_dim: (32, 4, 1), shared_mem_bytes: 0 })
+                        }.map_err(|e| RinferError::BackendError(format!("cuda ink2_moe_nvfp4_tc s2: {e:?}")))?;
+
+                        let fc = self.rt.func("inkling2_cast_f32_to_out_kernel")?;
+                        unsafe {
+                            self.rt.stream.launch_builder(&fc)
+                                .arg(&ofp).arg(&op).arg(&out_n).arg(&odt)
+                                .launch(LaunchConfig { grid_dim: (out_n.div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                        }.map_err(|e| RinferError::BackendError(format!("cuda ink2_moe_cast: {e:?}")))?;
+                        return Ok(());
+                    }
+                }
+            }
+
+            if aligned_fast && hidden <= 4096 && inter <= 2048 {
+                let f1 = self.rt.func("inkling2_moe_nvfp4_gate_up_swiglu_fast")?;
+                let cfg1 = LaunchConfig {
+                    grid_dim: (inter.div_ceil(8), total_slots, 1),
+                    block_dim: (32, 8, 1),
+                    shared_mem_bytes: hidden * 4,
+                };
+                unsafe {
+                    self.rt.stream.launch_builder(&f1)
+                        .arg(&xp).arg(&w13q).arg(&w13s).arg(&w13e).arg(&eidp).arg(&ip)
+                        .arg(&t).arg(&top_k).arg(&inter).arg(&hidden).arg(&gate_softcap).arg(&up_softcap).arg(&xdt).arg(&idt)
+                        .launch(cfg1)
+                }.map_err(|e| RinferError::BackendError(format!("cuda inkling2_moe_nvfp4_fast s1: {e:?}")))?;
+
+                let f2 = self.rt.func("inkling2_moe_nvfp4_down_reduce_fast")?;
+                let cfg2 = LaunchConfig {
+                    grid_dim: (hidden.div_ceil(4), t, 1),
+                    block_dim: (32, 4, 1),
+                    shared_mem_bytes: inter * 4,
+                };
+                unsafe {
+                    self.rt.stream.launch_builder(&f2)
+                        .arg(&ip).arg(&w2q).arg(&w2s).arg(&w2e).arg(&eidp).arg(&wtp).arg(&op)
+                        .arg(&t).arg(&top_k).arg(&hidden).arg(&inter).arg(&idt).arg(&odt)
+                        .launch(cfg2)
+                }.map_err(|e| RinferError::BackendError(format!("cuda inkling2_moe_nvfp4_fast s2: {e:?}")))?;
+                return Ok(());
+            }
+
             let f1 = self.rt.func("inkling2_moe_nvfp4_gate_up_swiglu_kernel")?;
             let cfg1 = LaunchConfig {
                 grid_dim: (inter.div_ceil(4), total_slots, 1),
@@ -5720,6 +5956,7 @@ mod cuda_backend {
         ) -> Result<()> {
             let t = x.shape.dim(0)? as u32;
             let hidden = x.shape.dim(1)? as u32;
+            let num_experts = w13_fp8.shape.dim(0)? as u32;
             let top_k = expert_ids.shape.dim(1)? as u32;
             let inter = inter_buf.shape.dim(1)? as u32;
             let total_slots = t * top_k;
@@ -5742,6 +5979,97 @@ mod cuda_backend {
                 dtype_code(inter_buf.dtype)?,
                 dtype_code(out.dtype)?,
             );
+
+            if t >= 3 && self.rt.sm_version >= 80 && num_experts <= 256 && (hidden & 31) == 0 && (inter & 31) == 0 && (w13f & 7) == 0 && (w2f & 7) == 0 {
+                let need_slots = total_slots as usize;
+                let need_out = (t as usize) * (hidden as usize);
+                let ws_guard = self.rt.ensure_ink2_moe_ws(need_slots, need_out)?;
+                if let Some(ref ws) = *ws_guard {
+                    if ws.slots_cap >= need_slots && ws.out_f32_cap >= need_out {
+                        let tep = ws.tile_expert.device_ptr(&self.rt.stream).0;
+                        let tmsp = ws.tile_m_start.device_ptr(&self.rt.stream).0;
+                        let tmcp = ws.tile_m_count.device_ptr(&self.rt.stream).0;
+                        let ttp = ws.total_tiles.device_ptr(&self.rt.stream).0;
+                        let ssp = ws.sorted_slots.device_ptr(&self.rt.stream).0;
+                        let ofp = ws.out_f32.device_ptr(&self.rt.stream).0;
+                        let bm = 16u32;
+                        let act_max = num_experts.min(total_slots);
+                        let max_m_tiles = (act_max + (total_slots - act_max) / 16).max(1);
+
+                        let fg = self.rt.func("inkling2_moe_group_tokens_kernel")?;
+                        unsafe {
+                            self.rt.stream.launch_builder(&fg)
+                                .arg(&eidp).arg(&tep).arg(&tmsp).arg(&tmcp).arg(&ttp).arg(&ssp)
+                                .arg(&total_slots).arg(&num_experts).arg(&bm)
+                                .launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                        }.map_err(|e| RinferError::BackendError(format!("cuda ink2_moe_group: {e:?}")))?;
+
+                        let f1 = self.rt.func("inkling2_moe_mxfp8_gate_up_grouped_tc_kernel")?;
+                        unsafe {
+                            self.rt.stream.launch_builder(&f1)
+                                .arg(&xp).arg(&w13f).arg(&w13s)
+                                .arg(&tep).arg(&tmsp).arg(&tmcp).arg(&ttp).arg(&ssp).arg(&ip)
+                                .arg(&top_k).arg(&inter).arg(&hidden).arg(&gate_softcap).arg(&up_softcap).arg(&xdt).arg(&idt)
+                                .launch(LaunchConfig { grid_dim: (inter.div_ceil(16), max_m_tiles, 1), block_dim: (32, 4, 1), shared_mem_bytes: 0 })
+                        }.map_err(|e| RinferError::BackendError(format!("cuda ink2_moe_mxfp8_tc s1: {e:?}")))?;
+
+                        let out_n = t * hidden;
+                        let fz = self.rt.func("inkling2_zero_f32_kernel")?;
+                        unsafe {
+                            self.rt.stream.launch_builder(&fz)
+                                .arg(&ofp).arg(&out_n)
+                                .launch(LaunchConfig { grid_dim: (out_n.div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                        }.map_err(|e| RinferError::BackendError(format!("cuda ink2_moe_zero: {e:?}")))?;
+
+                        let f2 = self.rt.func("inkling2_moe_mxfp8_down_grouped_tc_kernel")?;
+                        unsafe {
+                            self.rt.stream.launch_builder(&f2)
+                                .arg(&ip).arg(&w2f).arg(&w2s).arg(&wtp)
+                                .arg(&tep).arg(&tmsp).arg(&tmcp).arg(&ttp).arg(&ssp).arg(&ofp)
+                                .arg(&top_k).arg(&hidden).arg(&inter).arg(&idt)
+                                .launch(LaunchConfig { grid_dim: (hidden.div_ceil(32), max_m_tiles, 1), block_dim: (32, 4, 1), shared_mem_bytes: 0 })
+                        }.map_err(|e| RinferError::BackendError(format!("cuda ink2_moe_mxfp8_tc s2: {e:?}")))?;
+
+                        let fc = self.rt.func("inkling2_cast_f32_to_out_kernel")?;
+                        unsafe {
+                            self.rt.stream.launch_builder(&fc)
+                                .arg(&ofp).arg(&op).arg(&out_n).arg(&odt)
+                                .launch(LaunchConfig { grid_dim: (out_n.div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                        }.map_err(|e| RinferError::BackendError(format!("cuda ink2_moe_cast: {e:?}")))?;
+                        return Ok(());
+                    }
+                }
+            }
+
+            if (hidden & 31) == 0 && (inter & 31) == 0 && hidden <= 4096 && inter <= 2048 && (w13f & 15) == 0 && (w2f & 15) == 0 {
+                let f1 = self.rt.func("inkling2_moe_mxfp8_gate_up_swiglu_fast")?;
+                let cfg1 = LaunchConfig {
+                    grid_dim: (inter.div_ceil(8), total_slots, 1),
+                    block_dim: (32, 8, 1),
+                    shared_mem_bytes: hidden * 4,
+                };
+                unsafe {
+                    self.rt.stream.launch_builder(&f1)
+                        .arg(&xp).arg(&w13f).arg(&w13s).arg(&eidp).arg(&ip)
+                        .arg(&t).arg(&top_k).arg(&inter).arg(&hidden).arg(&gate_softcap).arg(&up_softcap).arg(&xdt).arg(&idt)
+                        .launch(cfg1)
+                }.map_err(|e| RinferError::BackendError(format!("cuda inkling2_moe_mxfp8_fast s1: {e:?}")))?;
+
+                let f2 = self.rt.func("inkling2_moe_mxfp8_down_reduce_fast")?;
+                let cfg2 = LaunchConfig {
+                    grid_dim: (hidden.div_ceil(4), t, 1),
+                    block_dim: (32, 4, 1),
+                    shared_mem_bytes: inter * 4,
+                };
+                unsafe {
+                    self.rt.stream.launch_builder(&f2)
+                        .arg(&ip).arg(&w2f).arg(&w2s).arg(&eidp).arg(&wtp).arg(&op)
+                        .arg(&t).arg(&top_k).arg(&hidden).arg(&inter).arg(&idt).arg(&odt)
+                        .launch(cfg2)
+                }.map_err(|e| RinferError::BackendError(format!("cuda inkling2_moe_mxfp8_fast s2: {e:?}")))?;
+                return Ok(());
+            }
+
             let f1 = self.rt.func("inkling2_moe_mxfp8_gate_up_swiglu_kernel")?;
             let cfg1 = LaunchConfig {
                 grid_dim: (inter.div_ceil(4), total_slots, 1),

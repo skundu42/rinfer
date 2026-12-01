@@ -164,6 +164,17 @@ mod cuda_ctx {
         }
     }
 
+    pub struct Inkling2MoeWorkspace {
+        pub tile_expert: CudaSlice<u8>,
+        pub tile_m_start: CudaSlice<u8>,
+        pub tile_m_count: CudaSlice<u8>,
+        pub total_tiles: CudaSlice<u8>,
+        pub sorted_slots: CudaSlice<u8>,
+        pub out_f32: CudaSlice<u8>,
+        pub slots_cap: usize,
+        pub out_f32_cap: usize,
+    }
+
     pub struct CudaRuntime {
         pub device_id: DeviceId,
         pub sm_version: i32,
@@ -179,6 +190,8 @@ mod cuda_ctx {
         pub attn_split_sum: Mutex<CudaSlice<u8>>,
         pub attn_split_out_cap: usize,
         pub attn_split_meta_cap: usize,
+        pub ink2_moe_ws: Mutex<Option<Inkling2MoeWorkspace>>,
+        pub ink2_prefill_meta: Mutex<Option<(CudaSlice<u8>, usize)>>,
         pub pool: Arc<BufferPool<CudaRawAlloc>>,
         pub decode_graphs: DecodeGraphCache,
         pub marlin_cache: crate::marlin::MarlinWeightCache,
@@ -315,6 +328,8 @@ mod cuda_ctx {
                 attn_split_sum: Mutex::new(attn_split_sum),
                 attn_split_out_cap,
                 attn_split_meta_cap,
+                ink2_moe_ws: Mutex::new(None),
+                ink2_prefill_meta: Mutex::new(None),
                 pool: Arc::new(BufferPool::new(pool_budget)),
                 decode_graphs: DecodeGraphCache::default(),
                 marlin_cache: crate::marlin::MarlinWeightCache::default(),
@@ -423,6 +438,38 @@ mod cuda_ctx {
             } else {
                 Ok(false)
             }
+        }
+
+        pub fn ensure_ink2_moe_ws(
+            &self,
+            need_slots: usize,
+            need_out: usize,
+        ) -> Result<parking_lot::MutexGuard<'_, Option<Inkling2MoeWorkspace>>> {
+            let mut ws_guard = self.ink2_moe_ws.lock();
+            let ok_existing = ws_guard
+                .as_ref()
+                .map(|ws| ws.slots_cap >= need_slots && ws.out_f32_cap >= need_out)
+                .unwrap_or(false);
+            if !ok_existing && !self.is_capturing() {
+                let s_cap = need_slots.max(16_384);
+                let o_cap = need_out.max(2048 * 2560);
+                let alloc = |bytes: usize| -> Result<CudaSlice<u8>> {
+                    self.stream
+                        .alloc_zeros::<u8>(bytes)
+                        .map_err(|e| RinferError::OutOfMemory(format!("ink2 moe ws: {e:?}")))
+                };
+                *ws_guard = Some(Inkling2MoeWorkspace {
+                    tile_expert: alloc(s_cap * 4)?,
+                    tile_m_start: alloc(s_cap * 4)?,
+                    tile_m_count: alloc(s_cap * 4)?,
+                    total_tiles: alloc(4)?,
+                    sorted_slots: alloc(s_cap * 4)?,
+                    out_f32: alloc(o_cap * 4)?,
+                    slots_cap: s_cap,
+                    out_f32_cap: o_cap,
+                });
+            }
+            Ok(ws_guard)
         }
     }
 

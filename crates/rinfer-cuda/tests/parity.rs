@@ -2217,6 +2217,63 @@ mod cuda_parity {
                 &geids, &gwts, 4.0, 25.0, &mut gint, &mut gout,
             ).unwrap();
             assert!(max_abs_diff(&cpu, &gpu, &cout, &gout) < 2e-2);
+
+            // T=8 grouped Tensor-Core path for both NVFP4 & MXFP8
+            let t8 = 8usize;
+            let x8_v: Vec<f32> = (0..t8 * h).map(|i| ((i % 19) as f32 - 9.0) * 0.08).collect();
+            let eids8: Vec<u32> = (0..t8 * top_k).map(|i| ((i * 3 + 1) % e) as u32).collect();
+            let wts8: Vec<f32> = (0..t8 * top_k).map(|i| 1.5 + (i % 4) as f32).collect();
+            let cx8 = upload_f32_as(&cpu, &x8_v, &[t8, h], DType::BF16);
+            let ceids8 = cpu.from_host_bytes(bytemuck::cast_slice(&eids8), Shape::from_dims(&[t8, top_k]), DType::U32).unwrap();
+            let cwts8 = cpu.from_host_bytes(bytemuck::cast_slice(&wts8), Shape::from_dims(&[t8, top_k]), DType::F32).unwrap();
+            let mut cint8 = cpu.alloc_zeros(Shape::from_dims(&[t8 * top_k, inter]), DType::F32).unwrap();
+            let mut cout8 = cpu.alloc_zeros(Shape::from_dims(&[t8, h]), DType::BF16).unwrap();
+
+            let gx8 = upload_f32_as(&gpu, &x8_v, &[t8, h], DType::BF16);
+            let geids8 = gpu.from_host_bytes(bytemuck::cast_slice(&eids8), Shape::from_dims(&[t8, top_k]), DType::U32).unwrap();
+            let gwts8 = gpu.from_host_bytes(bytemuck::cast_slice(&wts8), Shape::from_dims(&[t8, top_k]), DType::F32).unwrap();
+            let mut gint8 = gpu.alloc_zeros(Shape::from_dims(&[t8 * top_k, inter]), DType::F32).unwrap();
+            let mut gout8 = gpu.alloc_zeros(Shape::from_dims(&[t8, h]), DType::BF16).unwrap();
+
+            cpu.inkling2_moe_nvfp4(
+                &cx8,
+                &cpu.from_host_bytes(&w13_qd, Shape::from_dims(&[e, 2 * inter, h / 2]), DType::U8).unwrap(),
+                &cpu.from_host_bytes(&w13_sc, Shape::from_dims(&[e, 2 * inter, h / 16]), DType::F8E4M3).unwrap(),
+                &cpu.from_host_bytes(bytemuck::cast_slice(&w13_es), Shape::from_dims(&[e]), DType::F32).unwrap(),
+                &cpu.from_host_bytes(&w2_qd, Shape::from_dims(&[e, h, inter / 2]), DType::U8).unwrap(),
+                &cpu.from_host_bytes(&w2_sc, Shape::from_dims(&[e, h, inter / 16]), DType::F8E4M3).unwrap(),
+                &cpu.from_host_bytes(bytemuck::cast_slice(&w2_es), Shape::from_dims(&[e]), DType::F32).unwrap(),
+                &ceids8, &cwts8, 4.0, 25.0, &mut cint8, &mut cout8,
+            ).unwrap();
+            gpu.inkling2_moe_nvfp4(
+                &gx8,
+                &gpu.from_host_bytes(&w13_qd, Shape::from_dims(&[e, 2 * inter, h / 2]), DType::U8).unwrap(),
+                &gpu.from_host_bytes(&w13_sc, Shape::from_dims(&[e, 2 * inter, h / 16]), DType::F8E4M3).unwrap(),
+                &gpu.from_host_bytes(bytemuck::cast_slice(&w13_es), Shape::from_dims(&[e]), DType::F32).unwrap(),
+                &gpu.from_host_bytes(&w2_qd, Shape::from_dims(&[e, h, inter / 2]), DType::U8).unwrap(),
+                &gpu.from_host_bytes(&w2_sc, Shape::from_dims(&[e, h, inter / 16]), DType::F8E4M3).unwrap(),
+                &gpu.from_host_bytes(bytemuck::cast_slice(&w2_es), Shape::from_dims(&[e]), DType::F32).unwrap(),
+                &geids8, &gwts8, 4.0, 25.0, &mut gint8, &mut gout8,
+            ).unwrap();
+            assert!(max_abs_diff(&cpu, &gpu, &cout8, &gout8) < 5e-2);
+
+            cpu.inkling2_moe_mxfp8(
+                &cx8,
+                &cpu.from_host_bytes(&w13_f, Shape::from_dims(&[e, 2 * inter, h]), DType::F8E4M3).unwrap(),
+                &cpu.from_host_bytes(&w13_ms, Shape::from_dims(&[e, 2 * inter, h / 32]), DType::U8).unwrap(),
+                &cpu.from_host_bytes(&w2_f, Shape::from_dims(&[e, h, inter]), DType::F8E4M3).unwrap(),
+                &cpu.from_host_bytes(&w2_ms, Shape::from_dims(&[e, h, inter / 32]), DType::U8).unwrap(),
+                &ceids8, &cwts8, 4.0, 25.0, &mut cint8, &mut cout8,
+            ).unwrap();
+            gpu.inkling2_moe_mxfp8(
+                &gx8,
+                &gpu.from_host_bytes(&w13_f, Shape::from_dims(&[e, 2 * inter, h]), DType::F8E4M3).unwrap(),
+                &gpu.from_host_bytes(&w13_ms, Shape::from_dims(&[e, 2 * inter, h / 32]), DType::U8).unwrap(),
+                &gpu.from_host_bytes(&w2_f, Shape::from_dims(&[e, h, inter]), DType::F8E4M3).unwrap(),
+                &gpu.from_host_bytes(&w2_ms, Shape::from_dims(&[e, h, inter / 32]), DType::U8).unwrap(),
+                &geids8, &gwts8, 4.0, 25.0, &mut gint8, &mut gout8,
+            ).unwrap();
+            assert!(max_abs_diff(&cpu, &gpu, &cout8, &gout8) < 5e-2);
         }
     }
 }
