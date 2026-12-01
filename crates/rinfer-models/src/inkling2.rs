@@ -419,8 +419,8 @@ impl Inkling2Scratchpad {
             q_res_dt: backend.alloc(Shape::new(&[cap_t, h])?, dt)?,
             k_res_dt: backend.alloc(Shape::new(&[cap_t, h])?, dt)?,
             v_res_dt: backend.alloc(Shape::new(&[cap_t, h])?, dt)?,
-            mg_cat: backend.alloc(Shape::new(&[cap_t, 2 * h])?, dt)?,
-            mg_down: backend.alloc(Shape::new(&[cap_t, ic.loop_gate_rank])?, dt)?,
+            mg_cat: backend.alloc(Shape::new(&[3 * cap_t, 2 * h])?, DType::F32)?,
+            mg_down: backend.alloc(Shape::new(&[3 * cap_t, ic.loop_gate_rank])?, DType::F32)?,
             q_in: backend.alloc(Shape::new(&[cap_t, h])?, dt)?,
             k_in: backend.alloc(Shape::new(&[cap_t, h])?, dt)?,
             v_in: backend.alloc(Shape::new(&[cap_t, h])?, dt)?,
@@ -1248,11 +1248,10 @@ impl Inkling2LoopModel {
         mg_down: &mut Tensor,
         out_f32: &mut Tensor,
     ) -> Result<()> {
-        let _ = gate.down_weight.shape.dim(0)?;
         let mut cat = mg_cat.slice_outer(0, t)?;
         let mut down = mg_down.slice_outer(0, t)?;
         backend.inkling2_dual_rmsnorm_concat(h_f32, msg_f32, eps, &mut cat)?;
-        backend.matmul(&cat, &gate.down_weight, &mut down)?;
+        backend.inkling2_message_gate_down(&cat, &gate.down_weight, &mut down)?;
         backend.inkling2_fused_fg_message_gate(
             h_f32,
             msg_f32,
@@ -1260,6 +1259,36 @@ impl Inkling2LoopModel {
             &gate.forget_weight,
             &gate.gain_weight,
             out_f32,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_message_gate_3(
+        backend: &dyn ComputeBackend,
+        hs: [&Tensor; 3],
+        msgs: [&Tensor; 3],
+        gates: [&Inkling2MessageGateWeights; 3],
+        t: usize,
+        eps: f32,
+        mg_cat: &mut Tensor,
+        mg_down: &mut Tensor,
+        outs: &mut [&mut Tensor; 3],
+    ) -> Result<()> {
+        let mut cat = mg_cat.slice_outer(0, 3 * t)?;
+        let mut down = mg_down.slice_outer(0, 3 * t)?;
+        backend.inkling2_dual_rmsnorm_concat_3(hs, msgs, eps, &mut cat)?;
+        backend.inkling2_message_gate_down_3(
+            &cat,
+            [&gates[0].down_weight, &gates[1].down_weight, &gates[2].down_weight],
+            &mut down,
+        )?;
+        backend.inkling2_fused_fg_message_gate_3(
+            hs,
+            msgs,
+            &down,
+            [&gates[0].forget_weight, &gates[1].forget_weight, &gates[2].forget_weight],
+            [&gates[0].gain_weight, &gates[1].gain_weight, &gates[2].gain_weight],
+            outs,
         )
     }
 
@@ -1359,21 +1388,24 @@ impl Inkling2LoopModel {
                     let mut qf = sp.k_gate_f32.slice_outer(0, t)?;
                     let mut kf = sp.v_gate_f32.slice_outer(0, t)?;
                     let mut vf = sp.mlp_gate_f32.slice_outer(0, t)?;
-                    Self::apply_message_gate(
-                        b, &res_view, msg_q.as_ref().unwrap(), &ctrls.q_gate, t, eps,
-                        &mut sp.mg_cat, &mut sp.mg_down, &mut qf,
+                    Self::apply_message_gate_3(
+                        b,
+                        [&res_view, &res_view, &res_view],
+                        [msg_q.as_ref().unwrap(), msg_k.as_ref().unwrap(), msg_v.as_ref().unwrap()],
+                        [&ctrls.q_gate, &ctrls.k_gate, &ctrls.v_gate],
+                        t,
+                        eps,
+                        &mut sp.mg_cat,
+                        &mut sp.mg_down,
+                        &mut [&mut qf, &mut kf, &mut vf],
                     )?;
-                    Self::apply_message_gate(
-                        b, &res_view, msg_k.as_ref().unwrap(), &ctrls.k_gate, t, eps,
-                        &mut sp.mg_cat, &mut sp.mg_down, &mut kf,
+                    b.inkling2_rmsnorm_3(
+                        [&qf, &kf, &vf],
+                        [norm_w, norm_w, norm_w],
+                        eps,
+                        0.0,
+                        &mut [&mut q_in_t, &mut k_in_t, &mut v_in_t],
                     )?;
-                    Self::apply_message_gate(
-                        b, &res_view, msg_v.as_ref().unwrap(), &ctrls.v_gate, t, eps,
-                        &mut sp.mg_cat, &mut sp.mg_down, &mut vf,
-                    )?;
-                    b.rmsnorm(&qf, norm_w, eps, 0.0, &mut q_in_t)?;
-                    b.rmsnorm(&kf, norm_w, eps, 0.0, &mut k_in_t)?;
-                    b.rmsnorm(&vf, norm_w, eps, 0.0, &mut v_in_t)?;
                 } else {
                     b.rmsnorm(&res_view, norm_w, eps, 0.0, &mut q_in_t)?;
                 }
@@ -1418,21 +1450,24 @@ impl Inkling2LoopModel {
                     let mut qf = sp.q_gate_f32.slice_outer(0, t)?;
                     let mut kf = sp.k_gate_f32.slice_outer(0, t)?;
                     let mut vf = sp.v_gate_f32.slice_outer(0, t)?;
-                    Self::apply_message_gate(
-                        b, &qh, msg_q.as_ref().unwrap(), &ctrls.q_gate, t, eps,
-                        &mut sp.mg_cat, &mut sp.mg_down, &mut qf,
+                    Self::apply_message_gate_3(
+                        b,
+                        [&qh, &kh, &vh],
+                        [msg_q.as_ref().unwrap(), msg_k.as_ref().unwrap(), msg_v.as_ref().unwrap()],
+                        [&ctrls.q_gate, &ctrls.k_gate, &ctrls.v_gate],
+                        t,
+                        eps,
+                        &mut sp.mg_cat,
+                        &mut sp.mg_down,
+                        &mut [&mut qf, &mut kf, &mut vf],
                     )?;
-                    Self::apply_message_gate(
-                        b, &kh, msg_k.as_ref().unwrap(), &ctrls.k_gate, t, eps,
-                        &mut sp.mg_cat, &mut sp.mg_down, &mut kf,
+                    b.inkling2_rmsnorm_3(
+                        [&qf, &kf, &vf],
+                        [qn, kn, vn],
+                        eps,
+                        0.0,
+                        &mut [&mut q_in_t, &mut k_in_t, &mut v_in_t],
                     )?;
-                    Self::apply_message_gate(
-                        b, &vh, msg_v.as_ref().unwrap(), &ctrls.v_gate, t, eps,
-                        &mut sp.mg_cat, &mut sp.mg_down, &mut vf,
-                    )?;
-                    b.rmsnorm(&qf, qn, eps, 0.0, &mut q_in_t)?;
-                    b.rmsnorm(&kf, kn, eps, 0.0, &mut k_in_t)?;
-                    b.rmsnorm(&vf, vn, eps, 0.0, &mut v_in_t)?;
                 } else {
                     b.rmsnorm(&qh, qn, eps, 0.0, &mut q_in_t)?;
                     b.rmsnorm(&kh, kn, eps, 0.0, &mut k_in_t)?;

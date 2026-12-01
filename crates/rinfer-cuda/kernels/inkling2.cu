@@ -821,6 +821,350 @@ extern "C" __global__ void inkling2_fused_fg_message_gate_kernel(
     }
 }
 
+extern "C" __global__ void inkling2_message_gate_down_kernel(
+    const uint8_t* __restrict__ Cat,
+    const uint8_t* __restrict__ DownW,
+    uint8_t* __restrict__ Out,
+    uint32_t T,
+    uint32_t K2,
+    uint32_t rank,
+    int cat_dt,
+    int dw_dt,
+    int out_dt
+) {
+    uint32_t lane = threadIdx.x;
+    uint32_t wid = threadIdx.y;
+    uint32_t e = blockIdx.x * 4u + wid;
+    uint32_t ti = blockIdx.y;
+    if (ti >= T || e >= rank) return;
+
+    float dot = 0.0f;
+    if (cat_dt == DTYPE_F32 && (dw_dt == DTYPE_BF16 || dw_dt == DTYPE_F16)
+        && (K2 & 7u) == 0u && (((uint64_t)Cat & 15u) == 0u) && (((uint64_t)DownW & 15u) == 0u)) {
+        const float4* c4 = (const float4*)(Cat + (size_t)ti * K2 * 4u);
+        const uint4* w4 = (const uint4*)(DownW + (size_t)e * K2 * 2u);
+        uint32_t k8 = K2 >> 3;
+        bool is_bf16 = (dw_dt == DTYPE_BF16);
+        for (uint32_t i = lane; i < k8; i += 32u) {
+            uint4 raw = w4[i];
+            const uint16_t* wp = (const uint16_t*)&raw;
+            float4 a0 = c4[i * 2u];
+            float4 a1 = c4[i * 2u + 1u];
+            if (is_bf16) {
+                dot += a0.x * bf16_bits_to_f32(wp[0]) + a0.y * bf16_bits_to_f32(wp[1])
+                     + a0.z * bf16_bits_to_f32(wp[2]) + a0.w * bf16_bits_to_f32(wp[3])
+                     + a1.x * bf16_bits_to_f32(wp[4]) + a1.y * bf16_bits_to_f32(wp[5])
+                     + a1.z * bf16_bits_to_f32(wp[6]) + a1.w * bf16_bits_to_f32(wp[7]);
+            } else {
+                dot += a0.x * f16_bits_to_f32(wp[0]) + a0.y * f16_bits_to_f32(wp[1])
+                     + a0.z * f16_bits_to_f32(wp[2]) + a0.w * f16_bits_to_f32(wp[3])
+                     + a1.x * f16_bits_to_f32(wp[4]) + a1.y * f16_bits_to_f32(wp[5])
+                     + a1.z * f16_bits_to_f32(wp[6]) + a1.w * f16_bits_to_f32(wp[7]);
+            }
+        }
+    } else {
+        size_t c_base = (size_t)ti * K2;
+        size_t w_base = (size_t)e * K2;
+        for (uint32_t c = lane; c < K2; c += 32u) {
+            dot += load_elem(Cat, c_base + c, cat_dt) * load_elem(DownW, w_base + c, dw_dt);
+        }
+    }
+    dot = warp_reduce_sum(dot);
+    if (lane == 0u) store_elem(Out, (size_t)ti * rank + e, out_dt, dot);
+}
+
+extern "C" __global__ void inkling2_dual_rmsnorm_concat_3_kernel(
+    const uint8_t* H0,
+    const uint8_t* H1,
+    const uint8_t* H2,
+    const uint8_t* M0,
+    const uint8_t* M1,
+    const uint8_t* M2,
+    uint8_t* OutCat,
+    uint32_t T,
+    uint32_t H,
+    float eps,
+    int h_dt,
+    int m_dt,
+    int out_dt
+) {
+    uint32_t ti = blockIdx.x;
+    uint32_t g = blockIdx.y;
+    uint32_t tid = threadIdx.x;
+    if (ti >= T || g >= 3u) return;
+
+    const uint8_t* H_in = (g == 0u) ? H0 : ((g == 1u) ? H1 : H2);
+    const uint8_t* M_in = (g == 0u) ? M0 : ((g == 1u) ? M1 : M2);
+    size_t row = (size_t)ti * H;
+    size_t out_row = ((size_t)g * T + ti) * (2u * H);
+
+    float h_sq = 0.0f;
+    float m_sq = 0.0f;
+    bool vec_f32 = (h_dt == DTYPE_F32 && m_dt == DTYPE_F32 && out_dt == DTYPE_F32 && ((H & 3u) == 0u));
+    if (vec_f32) {
+        uint32_t h4 = H >> 2;
+        const float4* hf = (const float4*)(H_in + row * 4u);
+        const float4* mf = (const float4*)(M_in + row * 4u);
+        for (uint32_t i = tid; i < h4; i += 256u) {
+            float4 hv = hf[i];
+            float4 mv = mf[i];
+            h_sq += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
+            m_sq += mv.x * mv.x + mv.y * mv.y + mv.z * mv.z + mv.w * mv.w;
+        }
+    } else {
+        for (uint32_t c = tid; c < H; c += 256u) {
+            float hv = load_elem(H_in, row + c, h_dt);
+            float mv = load_elem(M_in, row + c, m_dt);
+            h_sq += hv * hv;
+            m_sq += mv * mv;
+        }
+    }
+    __shared__ float s_h[8], s_m[8];
+    float wh = warp_reduce_sum(h_sq);
+    float wm = warp_reduce_sum(m_sq);
+    if ((tid & 31u) == 0u) {
+        s_h[tid >> 5] = wh;
+        s_m[tid >> 5] = wm;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        float th = 0.0f, tm = 0.0f;
+        for (int w = 0; w < 8; w++) { th += s_h[w]; tm += s_m[w]; }
+        s_h[0] = rsqrtf(th / (float)H + eps);
+        s_m[0] = rsqrtf(tm / (float)H + eps);
+    }
+    __syncthreads();
+    float ih = s_h[0], im = s_m[0];
+    if (vec_f32) {
+        uint32_t h4 = H >> 2;
+        const float4* hf = (const float4*)(H_in + row * 4u);
+        const float4* mf = (const float4*)(M_in + row * 4u);
+        float4* oh = (float4*)(OutCat + out_row * 4u);
+        float4* om = (float4*)(OutCat + (out_row + H) * 4u);
+        for (uint32_t i = tid; i < h4; i += 256u) {
+            float4 hv = hf[i];
+            float4 mv = mf[i];
+            oh[i] = make_float4(hv.x * ih, hv.y * ih, hv.z * ih, hv.w * ih);
+            om[i] = make_float4(mv.x * im, mv.y * im, mv.z * im, mv.w * im);
+        }
+    } else {
+        for (uint32_t c = tid; c < H; c += 256u) {
+            store_elem(OutCat, out_row + c, out_dt, load_elem(H_in, row + c, h_dt) * ih);
+            store_elem(OutCat, out_row + H + c, out_dt, load_elem(M_in, row + c, m_dt) * im);
+        }
+    }
+}
+
+extern "C" __global__ void inkling2_message_gate_down_3_kernel(
+    const uint8_t* __restrict__ Cat,
+    const uint8_t* __restrict__ Dw0,
+    const uint8_t* __restrict__ Dw1,
+    const uint8_t* __restrict__ Dw2,
+    uint8_t* __restrict__ OutDown,
+    uint32_t T,
+    uint32_t K2,
+    uint32_t rank,
+    int cat_dt,
+    int dw_dt,
+    int out_dt
+) {
+    uint32_t lane = threadIdx.x;
+    uint32_t wid = threadIdx.y;
+    uint32_t e = blockIdx.x * 4u + wid;
+    uint32_t ti = blockIdx.y;
+    uint32_t g = blockIdx.z;
+    if (ti >= T || e >= rank || g >= 3u) return;
+
+    const uint8_t* DownW = (g == 0u) ? Dw0 : ((g == 1u) ? Dw1 : Dw2);
+    size_t cat_tok = (size_t)g * T + ti;
+    float dot = 0.0f;
+    if (cat_dt == DTYPE_F32 && (dw_dt == DTYPE_BF16 || dw_dt == DTYPE_F16)
+        && (K2 & 7u) == 0u && (((uint64_t)Cat & 15u) == 0u) && (((uint64_t)DownW & 15u) == 0u)) {
+        const float4* c4 = (const float4*)(Cat + cat_tok * K2 * 4u);
+        const uint4* w4 = (const uint4*)(DownW + (size_t)e * K2 * 2u);
+        uint32_t k8 = K2 >> 3;
+        bool is_bf16 = (dw_dt == DTYPE_BF16);
+        for (uint32_t i = lane; i < k8; i += 32u) {
+            uint4 raw = w4[i];
+            const uint16_t* wp = (const uint16_t*)&raw;
+            float4 a0 = c4[i * 2u];
+            float4 a1 = c4[i * 2u + 1u];
+            if (is_bf16) {
+                dot += a0.x * bf16_bits_to_f32(wp[0]) + a0.y * bf16_bits_to_f32(wp[1])
+                     + a0.z * bf16_bits_to_f32(wp[2]) + a0.w * bf16_bits_to_f32(wp[3])
+                     + a1.x * bf16_bits_to_f32(wp[4]) + a1.y * bf16_bits_to_f32(wp[5])
+                     + a1.z * bf16_bits_to_f32(wp[6]) + a1.w * bf16_bits_to_f32(wp[7]);
+            } else {
+                dot += a0.x * f16_bits_to_f32(wp[0]) + a0.y * f16_bits_to_f32(wp[1])
+                     + a0.z * f16_bits_to_f32(wp[2]) + a0.w * f16_bits_to_f32(wp[3])
+                     + a1.x * f16_bits_to_f32(wp[4]) + a1.y * f16_bits_to_f32(wp[5])
+                     + a1.z * f16_bits_to_f32(wp[6]) + a1.w * f16_bits_to_f32(wp[7]);
+            }
+        }
+    } else {
+        size_t c_base = cat_tok * K2;
+        size_t w_base = (size_t)e * K2;
+        for (uint32_t c = lane; c < K2; c += 32u) {
+            dot += load_elem(Cat, c_base + c, cat_dt) * load_elem(DownW, w_base + c, dw_dt);
+        }
+    }
+    dot = warp_reduce_sum(dot);
+    if (lane == 0u) store_elem(OutDown, cat_tok * rank + e, out_dt, dot);
+}
+
+extern "C" __global__ void inkling2_fused_fg_message_gate_3_kernel(
+    const uint8_t* H0,
+    const uint8_t* H1,
+    const uint8_t* H2,
+    const uint8_t* M0,
+    const uint8_t* M1,
+    const uint8_t* M2,
+    const uint8_t* Down,
+    const uint8_t* Fw0,
+    const uint8_t* Fw1,
+    const uint8_t* Fw2,
+    const uint8_t* Gw0,
+    const uint8_t* Gw1,
+    const uint8_t* Gw2,
+    uint8_t* Out0,
+    uint8_t* Out1,
+    uint8_t* Out2,
+    uint32_t T,
+    uint32_t H,
+    uint32_t rank,
+    int h_dt,
+    int m_dt,
+    int d_dt,
+    int fw_dt,
+    int gw_dt,
+    int out_dt
+) {
+    uint32_t lane = threadIdx.x;
+    uint32_t wid = threadIdx.y;
+    uint32_t tid = wid * 32u + lane;
+    uint32_t n = blockIdx.x * 4u + wid;
+    uint32_t ti = blockIdx.y;
+    uint32_t g = blockIdx.z;
+    if (ti >= T || g >= 3u) return;
+
+    __shared__ float s_down[256];
+    size_t down_row = ((size_t)g * T + ti) * rank;
+    for (uint32_t r = tid; r < rank; r += 128u) {
+        s_down[r] = load_elem(Down, down_row + r, d_dt);
+    }
+    __syncthreads();
+    if (n >= H) return;
+
+    const uint8_t* H_in = (g == 0u) ? H0 : ((g == 1u) ? H1 : H2);
+    const uint8_t* M_in = (g == 0u) ? M0 : ((g == 1u) ? M1 : M2);
+    const uint8_t* ForgetW = (g == 0u) ? Fw0 : ((g == 1u) ? Fw1 : Fw2);
+    const uint8_t* GainW = (g == 0u) ? Gw0 : ((g == 1u) ? Gw1 : Gw2);
+    uint8_t* Out = (g == 0u) ? Out0 : ((g == 1u) ? Out1 : Out2);
+
+    size_t w_base = (size_t)n * rank;
+    float fg = 0.0f, gn = 0.0f;
+    if ((fw_dt == DTYPE_BF16 || fw_dt == DTYPE_F16) && gw_dt == fw_dt && (rank & 7u) == 0u
+        && (((uint64_t)ForgetW & 15u) == 0u) && (((uint64_t)GainW & 15u) == 0u)) {
+        const uint4* f4 = (const uint4*)(ForgetW + w_base * 2u);
+        const uint4* g4 = (const uint4*)(GainW + w_base * 2u);
+        const float4* d4 = (const float4*)s_down;
+        uint32_t r8 = rank >> 3;
+        bool is_bf16 = (fw_dt == DTYPE_BF16);
+        for (uint32_t i = lane; i < r8; i += 32u) {
+            uint4 fv = f4[i], gv = g4[i];
+            float4 dv0 = d4[i * 2u], dv1 = d4[i * 2u + 1u];
+            const uint16_t* fp = (const uint16_t*)&fv;
+            const uint16_t* gp = (const uint16_t*)&gv;
+            float d_arr[8] = { dv0.x, dv0.y, dv0.z, dv0.w, dv1.x, dv1.y, dv1.z, dv1.w };
+            if (is_bf16) {
+                for (int l = 0; l < 8; l++) {
+                    fg += d_arr[l] * bf16_bits_to_f32(fp[l]);
+                    gn += d_arr[l] * bf16_bits_to_f32(gp[l]);
+                }
+            } else {
+                for (int l = 0; l < 8; l++) {
+                    fg += d_arr[l] * f16_bits_to_f32(fp[l]);
+                    gn += d_arr[l] * f16_bits_to_f32(gp[l]);
+                }
+            }
+        }
+    } else {
+        for (uint32_t r = lane; r < rank; r += 32u) {
+            float dv = s_down[r];
+            fg += dv * load_elem(ForgetW, w_base + r, fw_dt);
+            gn += dv * load_elem(GainW, w_base + r, gw_dt);
+        }
+    }
+    fg = warp_reduce_sum(fg);
+    gn = warp_reduce_sum(gn);
+    if (lane == 0u) {
+        size_t idx = (size_t)ti * H + n;
+        float hv = load_elem(H_in, idx, h_dt);
+        float mv = load_elem(M_in, idx, m_dt);
+        store_elem(Out, idx, out_dt, (1.0f - tanhf(fg)) * hv + tanhf(gn) * mv);
+    }
+}
+
+extern "C" __global__ void inkling2_rmsnorm_3_kernel(
+    const uint8_t* X0,
+    const uint8_t* X1,
+    const uint8_t* X2,
+    const uint8_t* W0,
+    const uint8_t* W1,
+    const uint8_t* W2,
+    uint8_t* Out0,
+    uint8_t* Out1,
+    uint8_t* Out2,
+    uint32_t T,
+    uint32_t H,
+    float eps,
+    float offset,
+    int x_dt,
+    int w_dt,
+    int out_dt
+) {
+    uint32_t ti = blockIdx.x;
+    uint32_t g = blockIdx.y;
+    uint32_t tid = threadIdx.x;
+    if (ti >= T || g >= 3u) return;
+
+    const uint8_t* X = (g == 0u) ? X0 : ((g == 1u) ? X1 : X2);
+    const uint8_t* W = (g == 0u) ? W0 : ((g == 1u) ? W1 : W2);
+    uint8_t* Out = (g == 0u) ? Out0 : ((g == 1u) ? Out1 : Out2);
+    size_t row = (size_t)ti * H;
+
+    float sq = 0.0f;
+    if (x_dt == DTYPE_F32 && (H & 3u) == 0u) {
+        const float4* xf = (const float4*)(X + row * 4u);
+        uint32_t h4 = H >> 2;
+        for (uint32_t i = tid; i < h4; i += 256u) {
+            float4 v = xf[i];
+            sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+    } else {
+        for (uint32_t c = tid; c < H; c += 256u) {
+            float v = load_elem(X, row + c, x_dt);
+            sq += v * v;
+        }
+    }
+    __shared__ float s_sq[8];
+    float w_sq = warp_reduce_sum(sq);
+    if ((tid & 31u) == 0u) s_sq[tid >> 5] = w_sq;
+    __syncthreads();
+    if (tid == 0u) {
+        float tot = 0.0f;
+        for (int w = 0; w < 8; w++) tot += s_sq[w];
+        s_sq[0] = rsqrtf(tot / (float)H + eps);
+    }
+    __syncthreads();
+    float rms = s_sq[0];
+    for (uint32_t c = tid; c < H; c += 256u) {
+        float xv = load_elem(X, row + c, x_dt);
+        float wv = load_elem(W, c, w_dt) + offset;
+        store_elem(Out, row + c, out_dt, (xv * rms) * wv);
+    }
+}
+
 extern "C" __global__ void inkling2_split_qgrs_l2_clip_kernel(
     const uint8_t* QGRS,
     const uint8_t* QScale,
@@ -3850,6 +4194,22 @@ extern "C" __global__ void inkling2_moe_nvfp4_marlin_gate_up_grouped(
     marlin_load_a_tile16x64(As, X, s_toks, tile_m, 0u, 0u, tid, K, x_dt);
     if (use_async) asm volatile("cp.async.commit_group;\n");
 
+    uint4 q0v = make_uint4(0u, 0u, 0u, 0u);
+    uint4 q1v = make_uint4(0u, 0u, 0u, 0u);
+    uint32_t sc0_pack = 0u, sc1_pack = 0u, sc2_pack = 0u, sc3_pack = 0u;
+    if (k64 && K > 0u && nb0_valid) {
+        q0v = ew4[(size_t)nb0 * kb4_tiles * 32u + lane];
+        size_t sc_off0 = (size_t)nb0 * kb4_tiles * 16u + grp;
+        sc0_pack = es4[sc_off0];
+        sc1_pack = es4[sc_off0 + 8u];
+        if (nb1_valid) {
+            q1v = ew4[(size_t)(nb0 + 1u) * kb4_tiles * 32u + lane];
+            size_t sc_off1 = (size_t)(nb0 + 1u) * kb4_tiles * 16u + grp;
+            sc2_pack = es4[sc_off1];
+            sc3_pack = es4[sc_off1 + 8u];
+        }
+    }
+
     uint32_t stage = 0u;
     for (uint32_t k0 = 0u; k0 < K; k0 += 64u) {
         uint32_t next_stage = stage ^ 1u;
@@ -3864,19 +4224,21 @@ extern "C" __global__ void inkling2_moe_nvfp4_marlin_gate_up_grouped(
 
         if (k64) {
             uint32_t kb4 = k0 >> 6;
-            uint4 q0v = make_uint4(0u, 0u, 0u, 0u);
-            uint4 q1v = make_uint4(0u, 0u, 0u, 0u);
-            uint32_t sc0_pack = 0u, sc1_pack = 0u, sc2_pack = 0u, sc3_pack = 0u;
-            if (nb0_valid) {
-                q0v = ew4[((size_t)nb0 * kb4_tiles + kb4) * 32u + lane];
-                size_t sc_off0 = ((size_t)nb0 * kb4_tiles + kb4) * 16u + grp;
-                sc0_pack = es4[sc_off0];
-                sc1_pack = es4[sc_off0 + 8u];
+            bool has_next = (k0 + 64u < K);
+            uint4 next_q0v = make_uint4(0u, 0u, 0u, 0u);
+            uint4 next_q1v = make_uint4(0u, 0u, 0u, 0u);
+            uint32_t next_sc0 = 0u, next_sc1 = 0u, next_sc2 = 0u, next_sc3 = 0u;
+            if (has_next && nb0_valid) {
+                uint32_t kb4_next = kb4 + 1u;
+                next_q0v = ew4[((size_t)nb0 * kb4_tiles + kb4_next) * 32u + lane];
+                size_t sc_off0 = ((size_t)nb0 * kb4_tiles + kb4_next) * 16u + grp;
+                next_sc0 = es4[sc_off0];
+                next_sc1 = es4[sc_off0 + 8u];
                 if (nb1_valid) {
-                    q1v = ew4[((size_t)(nb0 + 1u) * kb4_tiles + kb4) * 32u + lane];
-                    size_t sc_off1 = ((size_t)(nb0 + 1u) * kb4_tiles + kb4) * 16u + grp;
-                    sc2_pack = es4[sc_off1];
-                    sc3_pack = es4[sc_off1 + 8u];
+                    next_q1v = ew4[((size_t)(nb0 + 1u) * kb4_tiles + kb4_next) * 32u + lane];
+                    size_t sc_off1 = ((size_t)(nb0 + 1u) * kb4_tiles + kb4_next) * 16u + grp;
+                    next_sc2 = es4[sc_off1];
+                    next_sc3 = es4[sc_off1 + 8u];
                 }
             }
             uint32_t q0_arr[4] = { q0v.x, q0v.y, q0v.z, q0v.w };
@@ -3898,6 +4260,14 @@ extern "C" __global__ void inkling2_moe_nvfp4_marlin_gate_up_grouped(
                         marlin_mma_nb_tile(q1_arr[ks_i], sc1_0, sc1_1, a0, a1, a2, a3, acc[2], acc[3]);
                     }
                 }
+            }
+            if (has_next) {
+                q0v = next_q0v;
+                q1v = next_q1v;
+                sc0_pack = next_sc0;
+                sc1_pack = next_sc1;
+                sc2_pack = next_sc2;
+                sc3_pack = next_sc3;
             }
         } else {
             uint32_t kb_base = k0 >> 4;
@@ -4044,6 +4414,22 @@ extern "C" __global__ void inkling2_moe_nvfp4_marlin_down_grouped(
     marlin_load_a_tile16x64(As, InterIn, s_slots, tile_m, 0u, 0u, tid, I, inter_dt);
     if (use_async) asm volatile("cp.async.commit_group;\n");
 
+    uint4 d_q0v = make_uint4(0u, 0u, 0u, 0u);
+    uint4 d_q1v = make_uint4(0u, 0u, 0u, 0u);
+    uint32_t d_sc0_pack = 0u, d_sc1_pack = 0u, d_sc2_pack = 0u, d_sc3_pack = 0u;
+    if (k64 && I > 0u && nb0_valid) {
+        d_q0v = ew4[(size_t)nb0 * kb4_tiles * 32u + lane];
+        size_t sc_off0 = (size_t)nb0 * kb4_tiles * 16u + grp;
+        d_sc0_pack = es4[sc_off0];
+        d_sc1_pack = es4[sc_off0 + 8u];
+        if (nb1_valid) {
+            d_q1v = ew4[(size_t)(nb0 + 1u) * kb4_tiles * 32u + lane];
+            size_t sc_off1 = (size_t)(nb0 + 1u) * kb4_tiles * 16u + grp;
+            d_sc2_pack = es4[sc_off1];
+            d_sc3_pack = es4[sc_off1 + 8u];
+        }
+    }
+
     uint32_t stage = 0u;
     for (uint32_t k0 = 0u; k0 < I; k0 += 64u) {
         uint32_t next_stage = stage ^ 1u;
@@ -4058,23 +4444,25 @@ extern "C" __global__ void inkling2_moe_nvfp4_marlin_down_grouped(
 
         if (k64) {
             uint32_t kb4 = k0 >> 6;
-            uint4 q0v = make_uint4(0u, 0u, 0u, 0u);
-            uint4 q1v = make_uint4(0u, 0u, 0u, 0u);
-            uint32_t sc0_pack = 0u, sc1_pack = 0u, sc2_pack = 0u, sc3_pack = 0u;
-            if (nb0_valid) {
-                q0v = ew4[((size_t)nb0 * kb4_tiles + kb4) * 32u + lane];
-                size_t sc_off0 = ((size_t)nb0 * kb4_tiles + kb4) * 16u + grp;
-                sc0_pack = es4[sc_off0];
-                sc1_pack = es4[sc_off0 + 8u];
+            bool has_next = (k0 + 64u < I);
+            uint4 next_q0v = make_uint4(0u, 0u, 0u, 0u);
+            uint4 next_q1v = make_uint4(0u, 0u, 0u, 0u);
+            uint32_t next_sc0 = 0u, next_sc1 = 0u, next_sc2 = 0u, next_sc3 = 0u;
+            if (has_next && nb0_valid) {
+                uint32_t kb4_next = kb4 + 1u;
+                next_q0v = ew4[((size_t)nb0 * kb4_tiles + kb4_next) * 32u + lane];
+                size_t sc_off0 = ((size_t)nb0 * kb4_tiles + kb4_next) * 16u + grp;
+                next_sc0 = es4[sc_off0];
+                next_sc1 = es4[sc_off0 + 8u];
                 if (nb1_valid) {
-                    q1v = ew4[((size_t)(nb0 + 1u) * kb4_tiles + kb4) * 32u + lane];
-                    size_t sc_off1 = ((size_t)(nb0 + 1u) * kb4_tiles + kb4) * 16u + grp;
-                    sc2_pack = es4[sc_off1];
-                    sc3_pack = es4[sc_off1 + 8u];
+                    next_q1v = ew4[((size_t)(nb0 + 1u) * kb4_tiles + kb4_next) * 32u + lane];
+                    size_t sc_off1 = ((size_t)(nb0 + 1u) * kb4_tiles + kb4_next) * 16u + grp;
+                    next_sc2 = es4[sc_off1];
+                    next_sc3 = es4[sc_off1 + 8u];
                 }
             }
-            uint32_t q0_arr[4] = { q0v.x, q0v.y, q0v.z, q0v.w };
-            uint32_t q1_arr[4] = { q1v.x, q1v.y, q1v.z, q1v.w };
+            uint32_t q0_arr[4] = { d_q0v.x, d_q0v.y, d_q0v.z, d_q0v.w };
+            uint32_t q1_arr[4] = { d_q1v.x, d_q1v.y, d_q1v.z, d_q1v.w };
             #pragma unroll
             for (uint32_t ks_i = 0u; ks_i < 4u; ks_i++) {
                 uint32_t ko = ks_i * 16u;
@@ -4083,15 +4471,23 @@ extern "C" __global__ void inkling2_moe_nvfp4_marlin_down_grouped(
                 uint32_t a2 = *(const uint32_t*)&As[stage][grp][ko + t4 * 2u + 8u];
                 uint32_t a3 = (tile_m > 8u) ? *(const uint32_t*)&As[stage][grp + 8u][ko + t4 * 2u + 8u] : 0u;
                 if (nb0_valid) {
-                    uint32_t sc0_0 = ink2_fp8_to_half2_splat((uint8_t)((sc0_pack >> (ks_i * 8u)) & 0xFFu));
-                    uint32_t sc0_1 = ink2_fp8_to_half2_splat((uint8_t)((sc1_pack >> (ks_i * 8u)) & 0xFFu));
+                    uint32_t sc0_0 = ink2_fp8_to_half2_splat((uint8_t)((d_sc0_pack >> (ks_i * 8u)) & 0xFFu));
+                    uint32_t sc0_1 = ink2_fp8_to_half2_splat((uint8_t)((d_sc1_pack >> (ks_i * 8u)) & 0xFFu));
                     marlin_mma_nb_tile(q0_arr[ks_i], sc0_0, sc0_1, a0, a1, a2, a3, acc[0], acc[1]);
                     if (nb1_valid) {
-                        uint32_t sc1_0 = ink2_fp8_to_half2_splat((uint8_t)((sc2_pack >> (ks_i * 8u)) & 0xFFu));
-                        uint32_t sc1_1 = ink2_fp8_to_half2_splat((uint8_t)((sc3_pack >> (ks_i * 8u)) & 0xFFu));
+                        uint32_t sc1_0 = ink2_fp8_to_half2_splat((uint8_t)((d_sc2_pack >> (ks_i * 8u)) & 0xFFu));
+                        uint32_t sc1_1 = ink2_fp8_to_half2_splat((uint8_t)((d_sc3_pack >> (ks_i * 8u)) & 0xFFu));
                         marlin_mma_nb_tile(q1_arr[ks_i], sc1_0, sc1_1, a0, a1, a2, a3, acc[2], acc[3]);
                     }
                 }
+            }
+            if (has_next) {
+                d_q0v = next_q0v;
+                d_q1v = next_q1v;
+                d_sc0_pack = next_sc0;
+                d_sc1_pack = next_sc1;
+                d_sc2_pack = next_sc2;
+                d_sc3_pack = next_sc3;
             }
         } else {
             uint32_t kb_base = k0 >> 4;
@@ -4178,52 +4574,47 @@ extern "C" __global__ void inkling2_router_gemv_kernel(
     int x_dt,
     int gw_dt
 ) {
-    extern __shared__ float s_x[];
     uint32_t lane = threadIdx.x;
     uint32_t wid = threadIdx.y;
     uint32_t tid = wid * 32u + lane;
-    uint32_t e = blockIdx.x * 4u + wid;
+    uint32_t e = blockIdx.x;
     uint32_t ti = blockIdx.y;
-    if (ti >= T) return;
+    if (ti >= T || e >= E) return;
 
     size_t x_eb = (x_dt == DTYPE_F32) ? 4u : ((x_dt == DTYPE_F16 || x_dt == DTYPE_BF16) ? 2u : 1u);
+    size_t gw_eb = (gw_dt == DTYPE_F32) ? 4u : ((gw_dt == DTYPE_F16 || gw_dt == DTYPE_BF16) ? 2u : 1u);
     const uint8_t* xr = X + (size_t)ti * H * x_eb;
-    if ((x_dt == DTYPE_BF16 || x_dt == DTYPE_F16) && (H & 7u) == 0u && (((uint64_t)xr & 15u) == 0u)) {
-        uint32_t h8 = H >> 3;
-        const uint4* x4 = (const uint4*)xr;
-        for (uint32_t i = tid; i < h8; i += 128u) {
-            uint4 raw = x4[i];
-            const uint16_t* hp = (const uint16_t*)&raw;
-            uint32_t base = i * 8u;
-            if (x_dt == DTYPE_BF16) {
-                for (uint32_t j = 0u; j < 8u; j++) s_x[base + j] = bf16_bits_to_f32(hp[j]);
-            } else {
-                for (uint32_t j = 0u; j < 8u; j++) s_x[base + j] = f16_bits_to_f32(hp[j]);
-            }
-        }
-    } else if (x_dt == DTYPE_F32 && (H & 3u) == 0u && (((uint64_t)xr & 15u) == 0u)) {
-        uint32_t h4 = H >> 2;
-        const float4* x4 = (const float4*)xr;
-        float4* sx4 = (float4*)s_x;
-        for (uint32_t i = tid; i < h4; i += 128u) sx4[i] = x4[i];
-    } else {
-        for (uint32_t c = tid; c < H; c += 128u) s_x[c] = load_elem(xr, c, x_dt);
-    }
-    __syncthreads();
-    if (e >= E) return;
+    const uint8_t* gwr = GateW + (size_t)e * H * gw_eb;
 
     float dot = 0.0f;
-    if ((gw_dt == DTYPE_BF16 || gw_dt == DTYPE_F16) && (H & 7u) == 0u && (((uint64_t)GateW & 15u) == 0u)) {
+    bool vec_w = (gw_dt == DTYPE_BF16 || gw_dt == DTYPE_F16) && (H & 7u) == 0u && (((uint64_t)gwr & 15u) == 0u);
+    if (vec_w && (x_dt == DTYPE_BF16 || x_dt == DTYPE_F16) && (((uint64_t)xr & 15u) == 0u)) {
         uint32_t h8 = H >> 3;
-        const uint4* gwp = (const uint4*)(GateW + (size_t)e * H * 2u);
-        const float4* sx4 = (const float4*)s_x;
-        bool is_bf16 = (gw_dt == DTYPE_BF16);
-        for (uint32_t i = lane; i < h8; i += 32u) {
-            uint4 raw = gwp[i];
-            const uint16_t* wp = (const uint16_t*)&raw;
-            float4 a0 = sx4[i * 2u];
-            float4 a1 = sx4[i * 2u + 1u];
-            if (is_bf16) {
+        const uint4* x4 = (const uint4*)xr;
+        const uint4* w4 = (const uint4*)gwr;
+        bool x_bf16 = (x_dt == DTYPE_BF16);
+        bool w_bf16 = (gw_dt == DTYPE_BF16);
+        for (uint32_t i = tid; i < h8; i += 128u) {
+            uint4 xv = x4[i], wv = w4[i];
+            const uint16_t* xp = (const uint16_t*)&xv;
+            const uint16_t* wp = (const uint16_t*)&wv;
+            for (int j = 0; j < 8; j++) {
+                float xf = x_bf16 ? bf16_bits_to_f32(xp[j]) : f16_bits_to_f32(xp[j]);
+                float wf = w_bf16 ? bf16_bits_to_f32(wp[j]) : f16_bits_to_f32(wp[j]);
+                dot += xf * wf;
+            }
+        }
+    } else if (vec_w && x_dt == DTYPE_F32 && (((uint64_t)xr & 15u) == 0u)) {
+        uint32_t h8 = H >> 3;
+        const float4* x4 = (const float4*)xr;
+        const uint4* w4 = (const uint4*)gwr;
+        bool w_bf16 = (gw_dt == DTYPE_BF16);
+        for (uint32_t i = tid; i < h8; i += 128u) {
+            uint4 wv = w4[i];
+            const uint16_t* wp = (const uint16_t*)&wv;
+            float4 a0 = x4[i * 2u];
+            float4 a1 = x4[i * 2u + 1u];
+            if (w_bf16) {
                 dot += a0.x * bf16_bits_to_f32(wp[0]) + a0.y * bf16_bits_to_f32(wp[1])
                      + a0.z * bf16_bits_to_f32(wp[2]) + a0.w * bf16_bits_to_f32(wp[3])
                      + a1.x * bf16_bits_to_f32(wp[4]) + a1.y * bf16_bits_to_f32(wp[5])
@@ -4235,21 +4626,28 @@ extern "C" __global__ void inkling2_router_gemv_kernel(
                      + a1.z * f16_bits_to_f32(wp[6]) + a1.w * f16_bits_to_f32(wp[7]);
             }
         }
-    } else if (gw_dt == DTYPE_F32 && (H & 3u) == 0u && (((uint64_t)GateW & 15u) == 0u)) {
+    } else if (x_dt == DTYPE_F32 && gw_dt == DTYPE_F32 && (H & 3u) == 0u
+               && (((uint64_t)xr & 15u) == 0u) && (((uint64_t)gwr & 15u) == 0u)) {
         uint32_t h4 = H >> 2;
-        const float4* gwp = (const float4*)((const float*)GateW + (size_t)e * H);
-        const float4* sx4 = (const float4*)s_x;
-        for (uint32_t i = lane; i < h4; i += 32u) {
-            float4 w = gwp[i], a = sx4[i];
-            dot += w.x * a.x + w.y * a.y + w.z * a.z + w.w * a.w;
+        const float4* x4 = (const float4*)xr;
+        const float4* w4 = (const float4*)gwr;
+        for (uint32_t i = tid; i < h4; i += 128u) {
+            float4 a = x4[i], w = w4[i];
+            dot += a.x * w.x + a.y * w.y + a.z * w.z + a.w * w.w;
         }
     } else {
-        size_t gw_eb = (gw_dt == DTYPE_F32) ? 4u : ((gw_dt == DTYPE_F16 || gw_dt == DTYPE_BF16) ? 2u : 1u);
-        const uint8_t* gwr = GateW + (size_t)e * H * gw_eb;
-        for (uint32_t c = lane; c < H; c += 32u) dot += load_elem(gwr, c, gw_dt) * s_x[c];
+        for (uint32_t c = tid; c < H; c += 128u) {
+            dot += load_elem(xr, c, x_dt) * load_elem(gwr, c, gw_dt);
+        }
     }
+
     dot = warp_reduce_sum(dot);
-    if (lane == 0u) OutLogits[(size_t)ti * E + e] = dot;
+    __shared__ float s_sum[4];
+    if (lane == 0u) s_sum[wid] = dot;
+    __syncthreads();
+    if (wid == 0u && lane == 0u) {
+        OutLogits[(size_t)ti * E + e] = s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3];
+    }
 }
 
 extern "C" __global__ void inkling2_router_topk_fused_kernel(

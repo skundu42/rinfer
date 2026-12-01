@@ -903,7 +903,7 @@ mod cuda_backend {
                         (
                             "gemv_vec8_m1_splitk",
                             LaunchConfig {
-                                grid_dim: (nu.div_ceil(2), 1, 1),
+                                grid_dim: (nu, 1, 1),
                                 block_dim: (32, 4, 1),
                                 shared_mem_bytes: 0,
                             },
@@ -1339,8 +1339,8 @@ mod cuda_backend {
                         None
                     };
                     if m == 1 && b128_ok {
-                        let (kname, grid_x) = if self.rt.sm_version >= 89 && (n & 3) == 0 && n >= 4096 {
-                            ("quant_matmul_fp8_vec1_b128_r4", n.div_ceil(16))
+                        let (kname, grid_x) = if self.rt.sm_version >= 89 && (n & 1) == 0 && n >= 4096 {
+                            ("quant_matmul_fp8_vec1_b128_1w_r2", n.div_ceil(8))
                         } else if self.rt.sm_version >= 89 {
                             ("quant_matmul_fp8_vec1_b128_4w_r2", n.div_ceil(2))
                         } else if n <= 16384 {
@@ -1413,7 +1413,7 @@ mod cuda_backend {
                                 sk.min(sc_cols).max(1),
                                 4u32,
                             )
-                        } else if m >= 64 {
+                        } else if m >= 256 {
                             let n_tiles = n.div_ceil(128);
                             let m_tiles = m.div_ceil(128);
                             let total_tiles = n_tiles * m_tiles;
@@ -4906,7 +4906,7 @@ mod cuda_backend {
                         if cap >= need_elems {
                             let ofp = o_buf.device_ptr(&self.rt.stream).0;
                             let tu = t as u32;
-                            let fv = self.rt.func("gdn_recurrent_batched_d128_warp_v_kernel")?;
+                            let fv = self.rt.func("gdn_recurrent_batched_d128_vtiled_kernel")?;
                             unsafe {
                                 self.rt
                                     .stream
@@ -4926,14 +4926,14 @@ mod cuda_backend {
                                     .arg(&has_qsl)
                                     .arg(&abdt)
                                     .launch(LaunchConfig {
-                                        grid_dim: (nvh * 16, nsu, 1),
-                                        block_dim: (32, 8, 1),
+                                        grid_dim: (nvh * 4, nsu, 1),
+                                        block_dim: (128, 1, 1),
                                         shared_mem_bytes: 0,
                                     })
                             }
                             .map_err(|e| {
                                 RinferError::BackendError(format!(
-                                    "cuda gdn_recurrent_batched_d128_warp_v: {e:?}"
+                                    "cuda gdn_recurrent_batched_d128_vtiled: {e:?}"
                                 ))
                             })?;
 
@@ -6897,7 +6897,7 @@ mod cuda_backend {
                 dtype_code(out.dtype)?,
             );
 
-            if t >= 3 && self.rt.sm_version >= 80 && num_experts <= 256 && (hidden & 63) == 0 && (inter & 63) == 0 {
+            if t >= 5 && self.rt.sm_version >= 80 && num_experts <= 256 && (hidden & 63) == 0 && (inter & 63) == 0 {
                 let need_slots = total_slots as usize;
                 let need_out = (t as usize) * (hidden as usize);
                 let ws_guard = self.rt.ensure_ink2_moe_ws(need_slots, if direct_f32 { 0 } else { need_out })?;
@@ -7070,6 +7070,315 @@ mod cuda_backend {
                     .arg(&hp).arg(&mp).arg(&op).arg(&t).arg(&hs).arg(&eps).arg(&hdt).arg(&mdt).arg(&odt)
                     .launch(LaunchConfig { grid_dim: (t, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
             }.map_err(|e| RinferError::BackendError(format!("cuda ink2_dual_rmsnorm_concat: {e:?}")))?;
+            Ok(())
+        }
+
+        fn inkling2_message_gate_down(
+            &self,
+            cat: &Tensor,
+            down_w: &Tensor,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let t = cat.shape.dim(0)? as u32;
+            let k2 = cat.shape.dim(1)? as u32;
+            let rank = down_w.shape.dim(0)? as u32;
+            if t == 0 || rank == 0 {
+                return Ok(());
+            }
+            let (cp, dwp, op) = (cuda_ptr(cat)?, cuda_ptr(down_w)?, cuda_ptr(out)?);
+            let (cdt, dwdt, odt) = (
+                dtype_code(cat.dtype)?,
+                dtype_code(down_w.dtype)?,
+                dtype_code(out.dtype)?,
+            );
+            let f = self.rt.func("inkling2_message_gate_down_kernel")?;
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&cp)
+                    .arg(&dwp)
+                    .arg(&op)
+                    .arg(&t)
+                    .arg(&k2)
+                    .arg(&rank)
+                    .arg(&cdt)
+                    .arg(&dwdt)
+                    .arg(&odt)
+                    .launch(LaunchConfig {
+                        grid_dim: (rank.div_ceil(4), t, 1),
+                        block_dim: (32, 4, 1),
+                        shared_mem_bytes: 0,
+                    })
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda ink2_message_gate_down: {e:?}")))?;
+            Ok(())
+        }
+
+        fn inkling2_dual_rmsnorm_concat_3(
+            &self,
+            hs: [&Tensor; 3],
+            ms: [&Tensor; 3],
+            eps: f32,
+            out_cat: &mut Tensor,
+        ) -> Result<()> {
+            let t = hs[0].shape.dim(0)? as u32;
+            let h = hs[0].shape.dim(1)? as u32;
+            if t == 0 {
+                return Ok(());
+            }
+            if hs[1].dtype != hs[0].dtype
+                || hs[2].dtype != hs[0].dtype
+                || ms[1].dtype != ms[0].dtype
+                || ms[2].dtype != ms[0].dtype
+            {
+                for i in 0..3 {
+                    let mut sub = out_cat.slice_outer(i * t as usize, (i + 1) * t as usize)?;
+                    self.inkling2_dual_rmsnorm_concat(hs[i], ms[i], eps, &mut sub)?;
+                }
+                return Ok(());
+            }
+            let (h0p, h1p, h2p) = (cuda_ptr(hs[0])?, cuda_ptr(hs[1])?, cuda_ptr(hs[2])?);
+            let (m0p, m1p, m2p) = (cuda_ptr(ms[0])?, cuda_ptr(ms[1])?, cuda_ptr(ms[2])?);
+            let op = cuda_ptr(out_cat)?;
+            let (hdt, mdt, odt) = (
+                dtype_code(hs[0].dtype)?,
+                dtype_code(ms[0].dtype)?,
+                dtype_code(out_cat.dtype)?,
+            );
+            let f = self.rt.func("inkling2_dual_rmsnorm_concat_3_kernel")?;
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&h0p)
+                    .arg(&h1p)
+                    .arg(&h2p)
+                    .arg(&m0p)
+                    .arg(&m1p)
+                    .arg(&m2p)
+                    .arg(&op)
+                    .arg(&t)
+                    .arg(&h)
+                    .arg(&eps)
+                    .arg(&hdt)
+                    .arg(&mdt)
+                    .arg(&odt)
+                    .launch(LaunchConfig {
+                        grid_dim: (t, 3, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda ink2_dual_rmsnorm_concat_3: {e:?}")))?;
+            Ok(())
+        }
+
+        fn inkling2_message_gate_down_3(
+            &self,
+            cat: &Tensor,
+            dws: [&Tensor; 3],
+            out_down: &mut Tensor,
+        ) -> Result<()> {
+            let t = (cat.shape.dim(0)? / 3) as u32;
+            let k2 = cat.shape.dim(1)? as u32;
+            let rank = dws[0].shape.dim(0)? as u32;
+            if t == 0 || rank == 0 {
+                return Ok(());
+            }
+            if dws[1].dtype != dws[0].dtype || dws[2].dtype != dws[0].dtype {
+                for i in 0..3 {
+                    let sub_c = cat.slice_outer(i * t as usize, (i + 1) * t as usize)?;
+                    let mut sub_o = out_down.slice_outer(i * t as usize, (i + 1) * t as usize)?;
+                    self.inkling2_message_gate_down(&sub_c, dws[i], &mut sub_o)?;
+                }
+                return Ok(());
+            }
+            let (cp, dw0, dw1, dw2, op) = (
+                cuda_ptr(cat)?,
+                cuda_ptr(dws[0])?,
+                cuda_ptr(dws[1])?,
+                cuda_ptr(dws[2])?,
+                cuda_ptr(out_down)?,
+            );
+            let (cdt, dwdt, odt) = (
+                dtype_code(cat.dtype)?,
+                dtype_code(dws[0].dtype)?,
+                dtype_code(out_down.dtype)?,
+            );
+            let f = self.rt.func("inkling2_message_gate_down_3_kernel")?;
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&cp)
+                    .arg(&dw0)
+                    .arg(&dw1)
+                    .arg(&dw2)
+                    .arg(&op)
+                    .arg(&t)
+                    .arg(&k2)
+                    .arg(&rank)
+                    .arg(&cdt)
+                    .arg(&dwdt)
+                    .arg(&odt)
+                    .launch(LaunchConfig {
+                        grid_dim: (rank.div_ceil(4), t, 3),
+                        block_dim: (32, 4, 1),
+                        shared_mem_bytes: 0,
+                    })
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda ink2_message_gate_down_3: {e:?}")))?;
+            Ok(())
+        }
+
+        fn inkling2_fused_fg_message_gate_3(
+            &self,
+            hs: [&Tensor; 3],
+            ms: [&Tensor; 3],
+            down: &Tensor,
+            fws: [&Tensor; 3],
+            gws: [&Tensor; 3],
+            outs: &mut [&mut Tensor; 3],
+        ) -> Result<()> {
+            let t = hs[0].shape.dim(0)? as u32;
+            let h = hs[0].shape.dim(1)? as u32;
+            let rank = down.shape.dim(1)? as u32;
+            if t == 0 || h == 0 {
+                return Ok(());
+            }
+            let same_dt = hs[1].dtype == hs[0].dtype
+                && hs[2].dtype == hs[0].dtype
+                && ms[1].dtype == ms[0].dtype
+                && ms[2].dtype == ms[0].dtype
+                && fws[1].dtype == fws[0].dtype
+                && fws[2].dtype == fws[0].dtype
+                && gws[1].dtype == gws[0].dtype
+                && gws[2].dtype == gws[0].dtype
+                && outs[1].dtype == outs[0].dtype
+                && outs[2].dtype == outs[0].dtype;
+            if !same_dt || rank > 256 {
+                for i in 0..3 {
+                    let sub_d = down.slice_outer(i * t as usize, (i + 1) * t as usize)?;
+                    self.inkling2_fused_fg_message_gate(hs[i], ms[i], &sub_d, fws[i], gws[i], outs[i])?;
+                }
+                return Ok(());
+            }
+            let (h0p, h1p, h2p) = (cuda_ptr(hs[0])?, cuda_ptr(hs[1])?, cuda_ptr(hs[2])?);
+            let (m0p, m1p, m2p) = (cuda_ptr(ms[0])?, cuda_ptr(ms[1])?, cuda_ptr(ms[2])?);
+            let dp = cuda_ptr(down)?;
+            let (f0p, f1p, f2p) = (cuda_ptr(fws[0])?, cuda_ptr(fws[1])?, cuda_ptr(fws[2])?);
+            let (g0p, g1p, g2p) = (cuda_ptr(gws[0])?, cuda_ptr(gws[1])?, cuda_ptr(gws[2])?);
+            let (o0p, o1p, o2p) = (cuda_ptr(outs[0])?, cuda_ptr(outs[1])?, cuda_ptr(outs[2])?);
+            let (hdt, mdt, ddt, fdt, gdt, odt) = (
+                dtype_code(hs[0].dtype)?,
+                dtype_code(ms[0].dtype)?,
+                dtype_code(down.dtype)?,
+                dtype_code(fws[0].dtype)?,
+                dtype_code(gws[0].dtype)?,
+                dtype_code(outs[0].dtype)?,
+            );
+            let f = self.rt.func("inkling2_fused_fg_message_gate_3_kernel")?;
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&h0p)
+                    .arg(&h1p)
+                    .arg(&h2p)
+                    .arg(&m0p)
+                    .arg(&m1p)
+                    .arg(&m2p)
+                    .arg(&dp)
+                    .arg(&f0p)
+                    .arg(&f1p)
+                    .arg(&f2p)
+                    .arg(&g0p)
+                    .arg(&g1p)
+                    .arg(&g2p)
+                    .arg(&o0p)
+                    .arg(&o1p)
+                    .arg(&o2p)
+                    .arg(&t)
+                    .arg(&h)
+                    .arg(&rank)
+                    .arg(&hdt)
+                    .arg(&mdt)
+                    .arg(&ddt)
+                    .arg(&fdt)
+                    .arg(&gdt)
+                    .arg(&odt)
+                    .launch(LaunchConfig {
+                        grid_dim: (h.div_ceil(4), t, 3),
+                        block_dim: (32, 4, 1),
+                        shared_mem_bytes: 0,
+                    })
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda ink2_fused_fg_message_gate_3: {e:?}")))?;
+            Ok(())
+        }
+
+        fn inkling2_rmsnorm_3(
+            &self,
+            xs: [&Tensor; 3],
+            ws: [&Tensor; 3],
+            eps: f32,
+            offset: f32,
+            outs: &mut [&mut Tensor; 3],
+        ) -> Result<()> {
+            let t = xs[0].shape.dim(0)? as u32;
+            let h = xs[0].shape.dim(1)? as u32;
+            if t == 0 || h == 0 {
+                return Ok(());
+            }
+            let same_dt = xs[1].dtype == xs[0].dtype
+                && xs[2].dtype == xs[0].dtype
+                && ws[1].dtype == ws[0].dtype
+                && ws[2].dtype == ws[0].dtype
+                && outs[1].dtype == outs[0].dtype
+                && outs[2].dtype == outs[0].dtype;
+            if !same_dt {
+                for i in 0..3 {
+                    self.rmsnorm(xs[i], ws[i], eps, offset, outs[i])?;
+                }
+                return Ok(());
+            }
+            let (x0p, x1p, x2p) = (cuda_ptr(xs[0])?, cuda_ptr(xs[1])?, cuda_ptr(xs[2])?);
+            let (w0p, w1p, w2p) = (cuda_ptr(ws[0])?, cuda_ptr(ws[1])?, cuda_ptr(ws[2])?);
+            let (o0p, o1p, o2p) = (cuda_ptr(outs[0])?, cuda_ptr(outs[1])?, cuda_ptr(outs[2])?);
+            let (xdt, wdt, odt) = (
+                dtype_code(xs[0].dtype)?,
+                dtype_code(ws[0].dtype)?,
+                dtype_code(outs[0].dtype)?,
+            );
+            let f = self.rt.func("inkling2_rmsnorm_3_kernel")?;
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&x0p)
+                    .arg(&x1p)
+                    .arg(&x2p)
+                    .arg(&w0p)
+                    .arg(&w1p)
+                    .arg(&w2p)
+                    .arg(&o0p)
+                    .arg(&o1p)
+                    .arg(&o2p)
+                    .arg(&t)
+                    .arg(&h)
+                    .arg(&eps)
+                    .arg(&offset)
+                    .arg(&xdt)
+                    .arg(&wdt)
+                    .arg(&odt)
+                    .launch(LaunchConfig {
+                        grid_dim: (t, 3, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda ink2_rmsnorm_3: {e:?}")))?;
             Ok(())
         }
 
@@ -7412,9 +7721,9 @@ mod cuda_backend {
                             .arg(&xdt)
                             .arg(&gwdt)
                             .launch(LaunchConfig {
-                                grid_dim: (e_cnt.div_ceil(4), t, 1),
+                                grid_dim: (e_cnt, t, 1),
                                 block_dim: (32, 4, 1),
-                                shared_mem_bytes: h * 4,
+                                shared_mem_bytes: 0,
                             })
                     }
                     .map_err(|e| RinferError::BackendError(format!("cuda ink2_router_gemv: {e:?}")))?;

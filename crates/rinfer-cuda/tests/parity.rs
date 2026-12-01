@@ -2416,7 +2416,7 @@ mod cuda_parity {
         let gw13_es = gpu.from_host_bytes(bytemuck::cast_slice(&w13_es), Shape::from_dims(&[e]), DType::F32).unwrap();
         let gw2_es = gpu.from_host_bytes(bytemuck::cast_slice(&w2_es), Shape::from_dims(&[e]), DType::F32).unwrap();
 
-        for t in [1usize, 2usize, 4usize, 16usize, 64usize] {
+        for t in [1usize, 2usize, 4usize, 5usize, 16usize, 64usize] {
             let x_v: Vec<f32> = (0..t * h).map(|i| ((i % 19) as f32 - 9.0) * 0.08).collect();
             let eids: Vec<u32> = (0..t * top_k).map(|i| ((i * 3 + 1) % e) as u32).collect();
             let wts: Vec<f32> = (0..t * top_k).map(|i| 0.5 + (i % 4) as f32 * 0.25).collect();
@@ -2482,6 +2482,70 @@ mod cuda_parity {
         let mut gfg_out = gpu.alloc_zeros(Shape::from_dims(&[t, h]), DType::F32).unwrap();
         gpu.inkling2_fused_fg_message_gate(&gh, &gm, &gd, &gfw, &ggw, &mut gfg_out).unwrap();
         assert!(max_abs_diff(&cpu, &gpu, &cfg_out, &gfg_out) < 2e-2);
+
+        // 1b. batched 3x F32 message gate (dual_rmsnorm_concat_3 + message_gate_down[_3] + fused_fg_3 + rmsnorm_3)
+        let dw_v: Vec<f32> = (0..rank * 2 * h).map(|i| ((i % 21) as f32 - 10.0) * 0.04).collect();
+        let nw_v: Vec<f32> = (0..h).map(|i| 0.8 + (i % 5) as f32 * 0.05).collect();
+        let cdw = upload_f32_as(&cpu, &dw_v, &[rank, 2 * h], DType::BF16);
+        let cnw = upload_f32_as(&cpu, &nw_v, &[h], DType::BF16);
+        let gdw = upload_f32_as(&gpu, &dw_v, &[rank, 2 * h], DType::BF16);
+        let gnw = upload_f32_as(&gpu, &nw_v, &[h], DType::BF16);
+
+        let mut ccat3 = cpu.alloc_zeros(Shape::from_dims(&[3 * t, 2 * h]), DType::F32).unwrap();
+        let mut cdown3 = cpu.alloc_zeros(Shape::from_dims(&[3 * t, rank]), DType::F32).unwrap();
+        let mut gcat3 = gpu.alloc_zeros(Shape::from_dims(&[3 * t, 2 * h]), DType::F32).unwrap();
+        let mut gdown3 = gpu.alloc_zeros(Shape::from_dims(&[3 * t, rank]), DType::F32).unwrap();
+        cpu.inkling2_dual_rmsnorm_concat_3([&ch, &ch, &ch], [&cm, &cm, &cm], 1e-6, &mut ccat3).unwrap();
+        gpu.inkling2_dual_rmsnorm_concat_3([&gh, &gh, &gh], [&gm, &gm, &gm], 1e-6, &mut gcat3).unwrap();
+        assert!(max_abs_diff(&cpu, &gpu, &ccat3, &gcat3) < 1e-4);
+
+        cpu.inkling2_message_gate_down_3(&ccat3, [&cdw, &cdw, &cdw], &mut cdown3).unwrap();
+        gpu.inkling2_message_gate_down_3(&gcat3, [&gdw, &gdw, &gdw], &mut gdown3).unwrap();
+        assert!(max_abs_diff(&cpu, &gpu, &cdown3, &gdown3) < 2e-2);
+
+        let mut cdown1 = cpu.alloc_zeros(Shape::from_dims(&[t, rank]), DType::F32).unwrap();
+        let mut gdown1 = gpu.alloc_zeros(Shape::from_dims(&[t, rank]), DType::F32).unwrap();
+        cpu.inkling2_message_gate_down(&ccat3.slice_outer(0, t).unwrap(), &cdw, &mut cdown1).unwrap();
+        gpu.inkling2_message_gate_down(&gcat3.slice_outer(0, t).unwrap(), &gdw, &mut gdown1).unwrap();
+        assert!(max_abs_diff(&cpu, &gpu, &cdown1, &gdown1) < 2e-2);
+
+        let mut co0 = cpu.alloc_zeros(Shape::from_dims(&[t, h]), DType::F32).unwrap();
+        let mut co1 = cpu.alloc_zeros(Shape::from_dims(&[t, h]), DType::F32).unwrap();
+        let mut co2 = cpu.alloc_zeros(Shape::from_dims(&[t, h]), DType::F32).unwrap();
+        let mut go0 = gpu.alloc_zeros(Shape::from_dims(&[t, h]), DType::F32).unwrap();
+        let mut go1 = gpu.alloc_zeros(Shape::from_dims(&[t, h]), DType::F32).unwrap();
+        let mut go2 = gpu.alloc_zeros(Shape::from_dims(&[t, h]), DType::F32).unwrap();
+        cpu.inkling2_fused_fg_message_gate_3(
+            [&ch, &ch, &ch],
+            [&cm, &cm, &cm],
+            &cdown3,
+            [&cfw, &cfw, &cfw],
+            [&cgw, &cgw, &cgw],
+            &mut [&mut co0, &mut co1, &mut co2],
+        ).unwrap();
+        gpu.inkling2_fused_fg_message_gate_3(
+            [&gh, &gh, &gh],
+            [&gm, &gm, &gm],
+            &gdown3,
+            [&gfw, &gfw, &gfw],
+            [&ggw, &ggw, &ggw],
+            &mut [&mut go0, &mut go1, &mut go2],
+        ).unwrap();
+        assert!(max_abs_diff(&cpu, &gpu, &co0, &go0) < 2e-2);
+        assert!(max_abs_diff(&cpu, &gpu, &co1, &go1) < 2e-2);
+        assert!(max_abs_diff(&cpu, &gpu, &co2, &go2) < 2e-2);
+
+        let mut crn0 = cpu.alloc_zeros(Shape::from_dims(&[t, h]), DType::BF16).unwrap();
+        let mut crn1 = cpu.alloc_zeros(Shape::from_dims(&[t, h]), DType::BF16).unwrap();
+        let mut crn2 = cpu.alloc_zeros(Shape::from_dims(&[t, h]), DType::BF16).unwrap();
+        let mut grn0 = gpu.alloc_zeros(Shape::from_dims(&[t, h]), DType::BF16).unwrap();
+        let mut grn1 = gpu.alloc_zeros(Shape::from_dims(&[t, h]), DType::BF16).unwrap();
+        let mut grn2 = gpu.alloc_zeros(Shape::from_dims(&[t, h]), DType::BF16).unwrap();
+        cpu.inkling2_rmsnorm_3([&co0, &co1, &co2], [&cnw, &cnw, &cnw], 1e-6, 0.0, &mut [&mut crn0, &mut crn1, &mut crn2]).unwrap();
+        gpu.inkling2_rmsnorm_3([&go0, &go1, &go2], [&gnw, &gnw, &gnw], 1e-6, 0.0, &mut [&mut grn0, &mut grn1, &mut grn2]).unwrap();
+        assert!(max_abs_diff(&cpu, &gpu, &crn0, &grn0) < 2e-2);
+        assert!(max_abs_diff(&cpu, &gpu, &crn1, &grn1) < 2e-2);
+        assert!(max_abs_diff(&cpu, &gpu, &crn2, &grn2) < 2e-2);
 
         // 2. inkling2_split_qgrs_l2_clip
         let nh = 4usize;

@@ -33,6 +33,86 @@ pub struct GpuSampleRequest {
     pub seeds: Vec<u64>,
 }
 
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum QwenStage {
+    Embed = 0,
+    PreNorm = 1,
+    Gdn = 2,
+    Attn = 3,
+    PostAttnNorm = 4,
+    Mlp = 5,
+    Moe = 6,
+    PostFfn = 7,
+    LmHead = 8,
+}
+
+const QWEN_NUM_STAGES: usize = 9;
+
+#[inline]
+fn qwen_profile_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("RINFER_QWEN_PROFILE").as_deref() == Ok("1"))
+}
+
+struct QwenProfiler {
+    events: Vec<(Option<QwenStage>, Box<dyn std::any::Any + Send + Sync>)>,
+}
+
+impl QwenProfiler {
+    fn new(backend: &dyn ComputeBackend) -> Result<Option<Self>> {
+        let Some(ev) = backend.inkling2_record_event()? else {
+            return Ok(None);
+        };
+        let mut events = Vec::with_capacity(512);
+        events.push((None, ev));
+        Ok(Some(Self { events }))
+    }
+
+    fn mark(&mut self, backend: &dyn ComputeBackend, stage: QwenStage) -> Result<()> {
+        if let Some(ev) = backend.inkling2_record_event()? {
+            self.events.push((Some(stage), ev));
+        }
+        Ok(())
+    }
+
+    fn finish_and_print(
+        self,
+        backend: &dyn ComputeBackend,
+        t: usize,
+        p_toks: usize,
+        d_seqs: usize,
+    ) -> Result<()> {
+        backend.end_step_and_sync()?;
+        let mut ms = [0.0f64; QWEN_NUM_STAGES];
+        for w in self.events.windows(2) {
+            if let Some(st) = w[1].0 {
+                if let Some(dt) = backend.inkling2_elapsed_ms(&*w[0].1, &*w[1].1)? {
+                    ms[st as usize] += dt as f64;
+                }
+            }
+        }
+        let total: f64 = ms.iter().sum();
+        let inv_t = 1.0 / (t.max(1) as f64);
+        eprintln!(
+            "[qwen_profile] t={t} prefill={p_toks} decode={d_seqs} total={total:.3}ms ({:.4}ms/tok) | \
+             embed={:.3}ms pre_norm={:.3}ms gdn={:.3}ms attn={:.3}ms post_attn={:.3}ms \
+             mlp={:.3}ms moe={:.3}ms post_ffn={:.3}ms lm_head={:.3}ms",
+            total * inv_t,
+            ms[QwenStage::Embed as usize],
+            ms[QwenStage::PreNorm as usize],
+            ms[QwenStage::Gdn as usize],
+            ms[QwenStage::Attn as usize],
+            ms[QwenStage::PostAttnNorm as usize],
+            ms[QwenStage::Mlp as usize],
+            ms[QwenStage::Moe as usize],
+            ms[QwenStage::PostFfn as usize],
+            ms[QwenStage::LmHead as usize],
+        );
+        Ok(())
+    }
+}
+
 struct ScratchPool {
     slots: [Option<StepScratchpad>; 2],
     next_slot: usize,
@@ -2337,7 +2417,9 @@ impl DecoderTransformer {
             (None, None)
         };
 
-        let use_graph = matches!(mode, ForwardOutMode::Logits | ForwardOutMode::GreedyIds)
+        let prof_enabled = qwen_profile_enabled();
+        let use_graph = !prof_enabled
+            && matches!(mode, ForwardOutMode::Logits | ForwardOutMode::GreedyIds)
             && self.is_cuda_graph_eligible(batch);
         let graph_key = if use_graph {
             let mut k = (d_seqs as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -2366,6 +2448,11 @@ impl DecoderTransformer {
             }
             b.begin_graph_capture()?;
         }
+        let mut prof = if prof_enabled {
+            QwenProfiler::new(b)?
+        } else {
+            None
+        };
 
         if !batch.cow_copies.is_empty() {
             b.copy_blocks(&mut kv_pool.k_caches, &mut kv_pool.v_caches, &batch.cow_copies)?;
@@ -2395,6 +2482,9 @@ impl DecoderTransformer {
             }
         } else {
             self.pp_comm.recv(b, &mut hidden, self.pp_comm.rank() - 1)?;
+        }
+        if let Some(ref mut p) = prof {
+            p.mark(b, QwenStage::Embed)?;
         }
 
         let lora_reg = self
@@ -2450,6 +2540,9 @@ impl DecoderTransformer {
                     self.config.rms_norm_offset,
                     &mut norm_buf,
                 )?;
+            }
+            if let Some(ref mut p) = prof {
+                p.mark(b, QwenStage::PreNorm)?;
             }
 
             match &layer.token_mixer {
@@ -2526,6 +2619,14 @@ impl DecoderTransformer {
                     &mut proj_out,
                 )?,
             }
+            if let Some(ref mut p) = prof {
+                let st = if matches!(&layer.token_mixer, TokenMixer::GatedDeltaNet(_)) {
+                    QwenStage::Gdn
+                } else {
+                    QwenStage::Attn
+                };
+                p.mark(b, st)?;
+            }
 
             b.add_rmsnorm(
                 &mut hidden,
@@ -2545,6 +2646,9 @@ impl DecoderTransformer {
                     self.config.rms_norm_offset,
                     &mut norm_buf,
                 )?;
+            }
+            if let Some(ref mut p) = prof {
+                p.mark(b, QwenStage::PostAttnNorm)?;
             }
 
             match &layer.channel_mixer {
@@ -2621,6 +2725,14 @@ impl DecoderTransformer {
                     b.add_inplace(&mut proj_out, &moe_out)?;
                 }
             }
+            if let Some(ref mut p) = prof {
+                let st = if matches!(&layer.channel_mixer, ChannelMixer::DenseMlp(_)) {
+                    QwenStage::Mlp
+                } else {
+                    QwenStage::Moe
+                };
+                p.mark(b, st)?;
+            }
 
             let has_post = layer.post_feedforward_layernorm.is_some();
             let has_scale = layer
@@ -2658,6 +2770,9 @@ impl DecoderTransformer {
                         b.copy_tensor(&hidden, dst)?;
                     }
                 }
+            }
+            if let Some(ref mut p) = prof {
+                p.mark(b, QwenStage::PostFfn)?;
             }
         }
 
@@ -2779,6 +2894,10 @@ impl DecoderTransformer {
                     b.replay_graph(gk)?;
                 }
             }
+            if let Some(mut p) = prof.take() {
+                p.mark(b, QwenStage::LmHead)?;
+                p.finish_and_print(b, t, p_toks, d_seqs)?;
+            }
             return Ok((Some(out_ids), None, slot));
         }
 
@@ -2852,6 +2971,10 @@ impl DecoderTransformer {
                 }
             }
             return Ok((Some(logits_dt), Some(fused), slot));
+        }
+        if let Some(mut p) = prof.take() {
+            p.mark(b, QwenStage::LmHead)?;
+            p.finish_and_print(b, t, p_toks, d_seqs)?;
         }
         Ok((Some(logits_dt), None, slot))
     }

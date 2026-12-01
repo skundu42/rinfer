@@ -975,6 +975,107 @@ pub trait ComputeBackend: Send + Sync {
         ))
     }
 
+    /// Fused Inkling-2 message gate down projection: `cat @ down_w^T -> out`.
+    fn inkling2_message_gate_down(
+        &self,
+        cat: &Tensor,
+        down_w: &Tensor,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        if cat.dtype == down_w.dtype && down_w.dtype == out.dtype {
+            return self.matmul(cat, down_w, out);
+        }
+        let cat_f = if cat.dtype == DType::F32 {
+            None
+        } else {
+            let mut f = self.alloc(cat.shape, DType::F32)?;
+            self.cast_dtype(cat, &mut f)?;
+            Some(f)
+        };
+        let dw_f = if down_w.dtype == DType::F32 {
+            None
+        } else {
+            let mut f = self.alloc(down_w.shape, DType::F32)?;
+            self.cast_dtype(down_w, &mut f)?;
+            Some(f)
+        };
+        let cat_r = cat_f.as_ref().unwrap_or(cat);
+        let dw_r = dw_f.as_ref().unwrap_or(down_w);
+        if out.dtype == DType::F32 {
+            self.matmul(cat_r, dw_r, out)
+        } else {
+            let mut out_f = self.alloc(out.shape, DType::F32)?;
+            self.matmul(cat_r, dw_r, &mut out_f)?;
+            self.cast_dtype(&out_f, out)
+        }
+    }
+
+    /// Batched 3x dual unweighted RMSNorm + concat for Q/K/V message gates (`out_cat`: `[3*T, 2*H]`).
+    fn inkling2_dual_rmsnorm_concat_3(
+        &self,
+        hs: [&Tensor; 3],
+        ms: [&Tensor; 3],
+        eps: f32,
+        out_cat: &mut Tensor,
+    ) -> Result<()> {
+        let t = hs[0].shape.dim(0)?;
+        for i in 0..3 {
+            let mut sub = out_cat.slice_outer(i * t, (i + 1) * t)?;
+            self.inkling2_dual_rmsnorm_concat(hs[i], ms[i], eps, &mut sub)?;
+        }
+        Ok(())
+    }
+
+    /// Batched 3x message gate down projection (`cat`: `[3*T, 2*H]`, `out_down`: `[3*T, rank]`).
+    fn inkling2_message_gate_down_3(
+        &self,
+        cat: &Tensor,
+        dws: [&Tensor; 3],
+        out_down: &mut Tensor,
+    ) -> Result<()> {
+        let t = cat.shape.dim(0)? / 3;
+        for i in 0..3 {
+            let sub_cat = cat.slice_outer(i * t, (i + 1) * t)?;
+            let mut sub_out = out_down.slice_outer(i * t, (i + 1) * t)?;
+            self.inkling2_message_gate_down(&sub_cat, dws[i], &mut sub_out)?;
+        }
+        Ok(())
+    }
+
+    /// Batched 3x fused `(1 - tanh(fg)) * h + tanh(gn) * m` (`down`: `[3*T, rank]`).
+    #[allow(clippy::too_many_arguments)]
+    fn inkling2_fused_fg_message_gate_3(
+        &self,
+        hs: [&Tensor; 3],
+        ms: [&Tensor; 3],
+        down: &Tensor,
+        fws: [&Tensor; 3],
+        gws: [&Tensor; 3],
+        outs: &mut [&mut Tensor; 3],
+    ) -> Result<()> {
+        let t = hs[0].shape.dim(0)?;
+        for i in 0..3 {
+            let sub_down = down.slice_outer(i * t, (i + 1) * t)?;
+            self.inkling2_fused_fg_message_gate(hs[i], ms[i], &sub_down, fws[i], gws[i], outs[i])?;
+        }
+        Ok(())
+    }
+
+    /// Batched 3x RMSNorm across Q/K/V streams.
+    fn inkling2_rmsnorm_3(
+        &self,
+        xs: [&Tensor; 3],
+        ws: [&Tensor; 3],
+        eps: f32,
+        offset: f32,
+        outs: &mut [&mut Tensor; 3],
+    ) -> Result<()> {
+        for i in 0..3 {
+            self.rmsnorm(xs[i], ws[i], eps, offset, outs[i])?;
+        }
+        Ok(())
+    }
+
     /// Fused `down @ forget_w`, `down @ gain_w`, and `(1 - tanh(fg)) * h + tanh(gn) * m`.
     fn inkling2_fused_fg_message_gate(
         &self,
