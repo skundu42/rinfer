@@ -815,3 +815,363 @@ pub fn softcap_inplace(x: &mut Tensor, cap: f32) -> Result<()> {
     }
     Ok(())
 }
+
+pub fn dual_rmsnorm_concat(h: &Tensor, m: &Tensor, eps: f32, out_cat: &mut Tensor) -> Result<()> {
+    let t = h.shape.dim(0)?;
+    let hs = h.shape.dim(1)?;
+    let (h_dt, m_dt, o_dt) = (h.dtype, m.dtype, out_cat.dtype);
+    let hb = cpu_bytes(h)?;
+    let mb = cpu_bytes(m)?;
+    let ob = cpu_bytes_mut(out_cat)?;
+    for ti in 0..t {
+        let row = ti * hs;
+        let out_row = ti * 2 * hs;
+        let mut h_sq = 0.0f32;
+        let mut m_sq = 0.0f32;
+        for c in 0..hs {
+            let hv = read_f32_elem(hb, row + c, h_dt);
+            let mv = read_f32_elem(mb, row + c, m_dt);
+            h_sq += hv * hv;
+            m_sq += mv * mv;
+        }
+        let h_inv = 1.0f32 / (h_sq / (hs as f32) + eps).sqrt();
+        let m_inv = 1.0f32 / (m_sq / (hs as f32) + eps).sqrt();
+        for c in 0..hs {
+            write_f32_elem(ob, out_row + c, o_dt, read_f32_elem(hb, row + c, h_dt) * h_inv);
+            write_f32_elem(ob, out_row + hs + c, o_dt, read_f32_elem(mb, row + c, m_dt) * m_inv);
+        }
+    }
+    Ok(())
+}
+
+pub fn fused_fg_message_gate(
+    h: &Tensor,
+    m: &Tensor,
+    down: &Tensor,
+    forget_w: &Tensor,
+    gain_w: &Tensor,
+    out: &mut Tensor,
+) -> Result<()> {
+    let t = h.shape.dim(0)?;
+    let hs = h.shape.dim(1)?;
+    let rank = down.shape.dim(1)?;
+    let (h_dt, m_dt, d_dt, f_dt, g_dt, o_dt) = (
+        h.dtype,
+        m.dtype,
+        down.dtype,
+        forget_w.dtype,
+        gain_w.dtype,
+        out.dtype,
+    );
+    let hb = cpu_bytes(h)?;
+    let mb = cpu_bytes(m)?;
+    let db = cpu_bytes(down)?;
+    let fb = cpu_bytes(forget_w)?;
+    let gb = cpu_bytes(gain_w)?;
+    let ob = cpu_bytes_mut(out)?;
+    for ti in 0..t {
+        let d_base = ti * rank;
+        for c in 0..hs {
+            let w_base = c * rank;
+            let mut fg = 0.0f32;
+            let mut gn = 0.0f32;
+            for r in 0..rank {
+                let dv = read_f32_elem(db, d_base + r, d_dt);
+                fg += dv * read_f32_elem(fb, w_base + r, f_dt);
+                gn += dv * read_f32_elem(gb, w_base + r, g_dt);
+            }
+            let idx = ti * hs + c;
+            let hv = read_f32_elem(hb, idx, h_dt);
+            let mv = read_f32_elem(mb, idx, m_dt);
+            write_f32_elem(ob, idx, o_dt, (1.0 - fg.tanh()) * hv + gn.tanh() * mv);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn split_qgrs_l2_clip(
+    qgrs: &Tensor,
+    q_scale: &Tensor,
+    rel_scale: &Tensor,
+    positions: Option<&Tensor>,
+    num_heads: usize,
+    head_dim: usize,
+    d_rel: usize,
+    qk_thresh: f32,
+    rel_thresh: f32,
+    log_alpha: f32,
+    log_n_floor: f32,
+    q_out: &mut Tensor,
+    gate_out: &mut Tensor,
+    rel_out: &mut Tensor,
+    sink_out: &mut Tensor,
+) -> Result<()> {
+    let t = qgrs.shape.dim(0)?;
+    let q_dim = num_heads * head_dim;
+    let r_dim = num_heads * d_rel;
+    let total_cols = 2 * q_dim + r_dim + num_heads;
+    let (in_dt, qs_dt, rs_dt) = (qgrs.dtype, q_scale.dtype, rel_scale.dtype);
+    let (qo_dt, go_dt, ro_dt, so_dt) = (q_out.dtype, gate_out.dtype, rel_out.dtype, sink_out.dtype);
+    let ib = cpu_bytes(qgrs)?;
+    let qsb = cpu_bytes(q_scale)?;
+    let rsb = cpu_bytes(rel_scale)?;
+    let pos_b = positions.map(cpu_bytes).transpose()?;
+    let qob = cpu_bytes_mut(q_out)?;
+    let gob = cpu_bytes_mut(gate_out)?;
+    let rob = cpu_bytes_mut(rel_out)?;
+    let sob = cpu_bytes_mut(sink_out)?;
+
+    for ti in 0..t {
+        let src = ti * total_cols;
+        let log_tau = match pos_b {
+            Some(pb) => {
+                let p = read_i32(pb, ti) as f32;
+                let ratio = ((p + 1.0) / log_n_floor).max(1.0);
+                1.0 + log_alpha * ratio.ln()
+            }
+            None => 1.0,
+        };
+        for hi in 0..num_heads {
+            let mut q_sq = 0.0f32;
+            for d in 0..head_dim {
+                let v = read_f32_elem(ib, src + hi * head_dim + d, in_dt)
+                    * read_f32_elem(qsb, hi * head_dim + d, qs_dt);
+                q_sq += v * v;
+            }
+            let q_clip = (qk_thresh / (q_sq.sqrt() + 1e-6)).min(1.0);
+            for d in 0..head_dim {
+                let v = read_f32_elem(ib, src + hi * head_dim + d, in_dt)
+                    * read_f32_elem(qsb, hi * head_dim + d, qs_dt);
+                write_f32_elem(qob, ti * q_dim + hi * head_dim + d, qo_dt, (v * q_clip) * log_tau);
+            }
+            let mut r_sq = 0.0f32;
+            for rk in 0..d_rel {
+                let v = read_f32_elem(ib, src + 2 * q_dim + hi * d_rel + rk, in_dt)
+                    * read_f32_elem(rsb, hi * d_rel + rk, rs_dt);
+                r_sq += v * v;
+            }
+            let r_clip = (rel_thresh / (r_sq.sqrt() + 1e-6)).min(1.0);
+            for rk in 0..d_rel {
+                let v = read_f32_elem(ib, src + 2 * q_dim + hi * d_rel + rk, in_dt)
+                    * read_f32_elem(rsb, hi * d_rel + rk, rs_dt);
+                write_f32_elem(rob, ti * r_dim + hi * d_rel + rk, ro_dt, (v * r_clip) * log_tau);
+            }
+            write_f32_elem(
+                sob,
+                ti * num_heads + hi,
+                so_dt,
+                read_f32_elem(ib, src + 2 * q_dim + r_dim + hi, in_dt),
+            );
+        }
+        for d in 0..q_dim {
+            write_f32_elem(gob, ti * q_dim + d, go_dt, read_f32_elem(ib, src + q_dim + d, in_dt));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn split_qgate_kv(
+    fused: &Tensor,
+    q_dim: usize,
+    head_dim: usize,
+    kv_dim: usize,
+    q_out: &mut Tensor,
+    gate_out: &mut Tensor,
+    mut k_out: Option<&mut Tensor>,
+    mut v_out: Option<&mut Tensor>,
+) -> Result<()> {
+    let t = fused.shape.dim(0)?;
+    let hd = head_dim.max(1);
+    let has_kv = k_out.is_some() && v_out.is_some();
+    let total_cols = 2 * q_dim + if has_kv { 2 * kv_dim } else { 0 };
+    let (in_dt, q_dt, g_dt) = (fused.dtype, q_out.dtype, gate_out.dtype);
+    let ib = cpu_bytes(fused)?;
+    let qob = cpu_bytes_mut(q_out)?;
+    let gob = cpu_bytes_mut(gate_out)?;
+    for ti in 0..t {
+        let src = ti * total_cols;
+        for c in 0..q_dim {
+            let h = c / hd;
+            let d = c % hd;
+            let base = src + h * 2 * hd;
+            write_f32_elem(qob, ti * q_dim + c, q_dt, read_f32_elem(ib, base + d, in_dt));
+            write_f32_elem(gob, ti * q_dim + c, g_dt, read_f32_elem(ib, base + hd + d, in_dt));
+        }
+    }
+    if let (Some(ko), Some(vo)) = (k_out.as_deref_mut(), v_out.as_deref_mut()) {
+        let (k_dt, v_dt) = (ko.dtype, vo.dtype);
+        let kob = cpu_bytes_mut(ko)?;
+        let vob = cpu_bytes_mut(vo)?;
+        for ti in 0..t {
+            let src = ti * total_cols + 2 * q_dim;
+            for d in 0..kv_dim {
+                write_f32_elem(kob, ti * kv_dim + d, k_dt, read_f32_elem(ib, src + d, in_dt));
+                write_f32_elem(vob, ti * kv_dim + d, v_dt, read_f32_elem(ib, src + kv_dim + d, in_dt));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gated_deltanet_batched(
+    qkvz: &Tensor,
+    ab: &Tensor,
+    conv_w: &Tensor,
+    a_log: &Tensor,
+    dt_bias: &Tensor,
+    norm_w: &Tensor,
+    conv_pool: &mut Tensor,
+    s_pool: &mut Tensor,
+    seq_slots: &Tensor,
+    query_start_loc: Option<&Tensor>,
+    num_seqs: usize,
+    num_k_heads: usize,
+    num_v_heads: usize,
+    k_head_dim: usize,
+    v_head_dim: usize,
+    conv_kernel_size: usize,
+    out: &mut Tensor,
+) -> Result<()> {
+    let key_dim = num_k_heads * k_head_dim;
+    let val_dim = num_v_heads * v_head_dim;
+    let conv_dim = 2 * key_dim + val_dim;
+    let qkvz_stride = conv_dim + val_dim;
+    let ab_stride = 2 * num_v_heads;
+    let hist = conv_kernel_size.saturating_sub(1);
+    let hist_stride = hist.max(1);
+    let s_seq_stride = num_v_heads * k_head_dim * v_head_dim;
+
+    let qkvz_b = cpu_bytes(qkvz)?;
+    let ab_b = cpu_bytes(ab)?;
+    let slots_b = cpu_bytes(seq_slots)?;
+    let qsl_b = query_start_loc.map(cpu_bytes).transpose()?;
+    let (qdt, abdt, odt) = (qkvz.dtype, ab.dtype, out.dtype);
+
+    let cw: Vec<f32> = {
+        let b = cpu_bytes(conv_w)?;
+        (0..conv_w.numel()).map(|i| read_f32_elem(b, i, conv_w.dtype)).collect()
+    };
+    let al: Vec<f32> = {
+        let b = cpu_bytes(a_log)?;
+        (0..a_log.numel()).map(|i| read_f32_elem(b, i, a_log.dtype)).collect()
+    };
+    let dtb: Vec<f32> = {
+        let b = cpu_bytes(dt_bias)?;
+        (0..dt_bias.numel()).map(|i| read_f32_elem(b, i, dt_bias.dtype)).collect()
+    };
+    let nw: Vec<f32> = {
+        let b = cpu_bytes(norm_w)?;
+        (0..norm_w.numel()).map(|i| read_f32_elem(b, i, norm_w.dtype)).collect()
+    };
+
+    let cp_f32: &mut [f32] = bytemuck::cast_slice_mut(cpu_bytes_mut(conv_pool)?);
+    let sp_f32: &mut [f32] = bytemuck::cast_slice_mut(cpu_bytes_mut(s_pool)?);
+    let ob = cpu_bytes_mut(out)?;
+    let scale = 1.0f32 / (k_head_dim as f32).sqrt();
+
+    let mut conv_out = vec![0.0f32; conv_dim];
+    let mut q_h = vec![0.0f32; k_head_dim];
+    let mut k_h = vec![0.0f32; k_head_dim];
+    let mut o_h = vec![0.0f32; v_head_dim];
+    let mut pred = vec![0.0f32; v_head_dim];
+
+    for seq in 0..num_seqs {
+        let slot = read_u32(slots_b, seq) as usize;
+        let (t0, t1) = match qsl_b {
+            Some(qb) => (read_i32(qb, seq) as usize, read_i32(qb, seq + 1) as usize),
+            None => (seq, seq + 1),
+        };
+        for ti in t0..t1 {
+            let qkv_base = ti * qkvz_stride;
+            for c in 0..conv_dim {
+                let xc = read_f32_elem(qkvz_b, qkv_base + c, qdt);
+                let w_row = &cw[c * conv_kernel_size..(c + 1) * conv_kernel_size];
+                let cs_base = (slot * conv_dim + c) * hist_stride;
+                let s_row = &mut cp_f32[cs_base..cs_base + hist];
+                let mut acc = 0.0f32;
+                for k in 0..hist {
+                    acc += s_row[k] * w_row[k];
+                }
+                acc += xc * w_row[hist];
+                conv_out[c] = acc / (1.0 + (-acc).exp());
+                if hist > 0 {
+                    s_row.copy_within(1..hist, 0);
+                    s_row[hist - 1] = xc;
+                }
+            }
+            let q_slice = &conv_out[0..key_dim];
+            let k_slice = &conv_out[key_dim..2 * key_dim];
+            let v_slice = &conv_out[2 * key_dim..];
+
+            for vh in 0..num_v_heads {
+                let kh = vh * num_k_heads / num_v_heads.max(1);
+                let mut q_ss = 1e-12f32;
+                let mut k_ss = 1e-12f32;
+                for d in 0..k_head_dim {
+                    let qv = q_slice[kh * k_head_dim + d];
+                    let kv = k_slice[kh * k_head_dim + d];
+                    q_ss += qv * qv;
+                    k_ss += kv * kv;
+                    q_h[d] = qv;
+                    k_h[d] = kv;
+                }
+                let q_inv = scale / q_ss.sqrt();
+                let k_inv = 1.0f32 / k_ss.sqrt();
+                for d in 0..k_head_dim {
+                    q_h[d] *= q_inv;
+                    k_h[d] *= k_inv;
+                }
+                let av = read_f32_elem(ab_b, ti * ab_stride + vh, abdt);
+                let bv = read_f32_elem(ab_b, ti * ab_stride + num_v_heads + vh, abdt);
+                let sp_x = av + dtb[vh];
+                let dt_val = if sp_x > 20.0 { sp_x } else { (1.0 + sp_x.exp()).ln() };
+                let g = (-al[vh].exp() * dt_val).exp();
+                let beta = 1.0 / (1.0 + (-bv).exp());
+
+                let sm_base = slot * s_seq_stride + vh * k_head_dim * v_head_dim;
+                let s_mat = &mut sp_f32[sm_base..sm_base + k_head_dim * v_head_dim];
+                let v_head = &v_slice[vh * v_head_dim..(vh + 1) * v_head_dim];
+                for sv in s_mat.iter_mut() {
+                    *sv *= g;
+                }
+                pred.fill(0.0);
+                for kd in 0..k_head_dim {
+                    let kv = k_h[kd];
+                    let row = &s_mat[kd * v_head_dim..(kd + 1) * v_head_dim];
+                    for vd in 0..v_head_dim {
+                        pred[vd] += row[vd] * kv;
+                    }
+                }
+                for kd in 0..k_head_dim {
+                    let kv = k_h[kd] * beta;
+                    let row = &mut s_mat[kd * v_head_dim..(kd + 1) * v_head_dim];
+                    for vd in 0..v_head_dim {
+                        row[vd] += kv * (v_head[vd] - pred[vd]);
+                    }
+                }
+                o_h.fill(0.0);
+                for kd in 0..k_head_dim {
+                    let qv = q_h[kd];
+                    let row = &s_mat[kd * v_head_dim..(kd + 1) * v_head_dim];
+                    for vd in 0..v_head_dim {
+                        o_h[vd] += row[vd] * qv;
+                    }
+                }
+                let o_ss: f32 = o_h.iter().map(|&v| v * v).sum();
+                let rms_inv = 1.0f32 / (o_ss / (v_head_dim as f32) + 1e-6).sqrt();
+                let dst_base = ti * val_dim + vh * v_head_dim;
+                let z_base = qkv_base + conv_dim + vh * v_head_dim;
+                for vd in 0..v_head_dim {
+                    let zv = read_f32_elem(qkvz_b, z_base + vd, qdt);
+                    let silu_z = zv / (1.0 + (-zv).exp());
+                    let val = o_h[vd] * rms_inv * nw[vd] * silu_z;
+                    write_f32_elem(ob, dst_base + vd, odt, val);
+                }
+            }
+        }
+    }
+    Ok(())
+}

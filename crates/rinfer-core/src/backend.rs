@@ -923,4 +923,137 @@ pub trait ComputeBackend: Send + Sync {
             "softcap_inplace not implemented".into(),
         ))
     }
+
+    /// Repack Inkling-2 NVFP4 `[E, N, K/2]` qdata and `[E, N, K/16]` scales into Marlin-aligned layout.
+    /// Returns `Ok(None)` when the backend has no Marlin repack support.
+    fn inkling2_repack_nvfp4(
+        &self,
+        _qdata: &Tensor,
+        _scales: &Tensor,
+    ) -> Result<Option<(Tensor, Tensor)>> {
+        Ok(None)
+    }
+
+    /// Fused Inkling-2 NVFP4 MoE using Marlin-repacked weights and F16 intermediates.
+    #[allow(clippy::too_many_arguments)]
+    fn inkling2_moe_nvfp4_marlin(
+        &self,
+        _x: &Tensor,
+        _w13_packed: &Tensor,
+        _w13_scales_t: &Tensor,
+        _w13_expert_scales: &Tensor,
+        _w2_packed: &Tensor,
+        _w2_scales_t: &Tensor,
+        _w2_expert_scales: &Tensor,
+        _expert_ids: &Tensor,
+        _weights: &Tensor,
+        _gate_softcap: f32,
+        _up_softcap: f32,
+        _inter_buf: &mut Tensor,
+        _out: &mut Tensor,
+    ) -> Result<()> {
+        Err(crate::error::RinferError::Unsupported(
+            "inkling2_moe_nvfp4_marlin not implemented".into(),
+        ))
+    }
+
+    /// Fused `[unweighted_rmsnorm(h), unweighted_rmsnorm(m)]` into `out_cat [T, 2*H]`.
+    fn inkling2_dual_rmsnorm_concat(
+        &self,
+        _h: &Tensor,
+        _m: &Tensor,
+        _eps: f32,
+        _out_cat: &mut Tensor,
+    ) -> Result<()> {
+        Err(crate::error::RinferError::Unsupported(
+            "inkling2_dual_rmsnorm_concat not implemented".into(),
+        ))
+    }
+
+    /// Fused `down @ forget_w`, `down @ gain_w`, and `(1 - tanh(fg)) * h + tanh(gn) * m`.
+    fn inkling2_fused_fg_message_gate(
+        &self,
+        _h: &Tensor,
+        _m: &Tensor,
+        _down: &Tensor,
+        _forget_w: &Tensor,
+        _gain_w: &Tensor,
+        _out: &mut Tensor,
+    ) -> Result<()> {
+        Err(crate::error::RinferError::Unsupported(
+            "inkling2_fused_fg_message_gate not implemented".into(),
+        ))
+    }
+
+    /// Split fused `[q_dim | q_dim | h_q*d_rel | h_q]` output and apply L2 clip + optional log scaling.
+    #[allow(clippy::too_many_arguments)]
+    fn inkling2_split_qgrs_l2_clip(
+        &self,
+        _qgrs: &Tensor,
+        _q_scale: &Tensor,
+        _rel_scale: &Tensor,
+        _positions: Option<&Tensor>,
+        _num_heads: usize,
+        _head_dim: usize,
+        _d_rel: usize,
+        _qk_thresh: f32,
+        _rel_thresh: f32,
+        _log_alpha: f32,
+        _log_n_floor: f32,
+        _q_out: &mut Tensor,
+        _gate_out: &mut Tensor,
+        _rel_out: &mut Tensor,
+        _sink_out: &mut Tensor,
+    ) -> Result<()> {
+        Err(crate::error::RinferError::Unsupported(
+            "inkling2_split_qgrs_l2_clip not implemented".into(),
+        ))
+    }
+
+    /// Split per-head Q+gate (`[num_heads, 2 * head_dim]`) and optional K, V
+    /// from `[T, 2*q_dim]` or `[T, 2*q_dim + 2*kv_dim]`.
+    #[allow(clippy::too_many_arguments)]
+    fn split_qgate_kv(
+        &self,
+        _fused: &Tensor,
+        _q_dim: usize,
+        _head_dim: usize,
+        _kv_dim: usize,
+        _q_out: &mut Tensor,
+        _gate_out: &mut Tensor,
+        _k_out: Option<&mut Tensor>,
+        _v_out: Option<&mut Tensor>,
+    ) -> Result<()> {
+        Err(crate::error::RinferError::Unsupported(
+            "split_qgate_kv not implemented".into(),
+        ))
+    }
+
+    /// Batched slot-indexed Gated DeltaNet step across prefill/decode sequences.
+    #[allow(clippy::too_many_arguments)]
+    fn gated_deltanet_batched(
+        &self,
+        _qkvz: &Tensor,
+        _ab: &Tensor,
+        _conv_w: &Tensor,
+        _a_log: &Tensor,
+        _dt_bias: &Tensor,
+        _norm_w: &Tensor,
+        _conv_pool: &mut Tensor,
+        _s_pool: &mut Tensor,
+        _seq_slots: &Tensor,
+        _query_start_loc: Option<&Tensor>,
+        _num_seqs: usize,
+        _num_k_heads: usize,
+        _num_v_heads: usize,
+        _k_head_dim: usize,
+        _v_head_dim: usize,
+        _conv_kernel_size: usize,
+        _conv_out_buf: Option<&mut Tensor>,
+        _out: &mut Tensor,
+    ) -> Result<()> {
+        Err(crate::error::RinferError::Unsupported(
+            "gated_deltanet_batched not implemented".into(),
+        ))
+    }
 }

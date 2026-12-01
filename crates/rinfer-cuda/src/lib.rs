@@ -870,6 +870,34 @@ mod cuda_backend {
                     && matches!(a.dtype, DType::F16 | DType::BF16)
                     && (k & 7) == 0
                     && ((a_p | b_p) & 15) == 0;
+                if a.dtype == DType::F32
+                    && b_t.dtype == DType::F32
+                    && m == 1
+                    && (k & 3) == 0
+                    && ((a_p | b_p) & 15) == 0
+                {
+                    let func = self.rt.func("gemv_f32_vec4_splitk")?;
+                    let cfg = LaunchConfig {
+                        grid_dim: (nu, 1, 1),
+                        block_dim: (32, 4, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    unsafe {
+                        self.rt
+                            .stream
+                            .launch_builder(&func)
+                            .arg(&a_p)
+                            .arg(&b_p)
+                            .arg(&c_p)
+                            .arg(&mu)
+                            .arg(&nu)
+                            .arg(&ku)
+                            .arg(&odt)
+                            .launch(cfg)
+                    }
+                    .map_err(|e| RinferError::BackendError(format!("CUDA gemv_f32_vec4_splitk: {e:?}")))?;
+                    return Ok(());
+                }
                 let (kname, cfg) = if vec_ok && m == 1 {
                     if n <= 4096 && k >= 512 {
                         (
@@ -1292,45 +1320,124 @@ mod cuda_backend {
                     block_size,
                     ..
                 } => {
-                    let (kname, cfg) = if m == 1 {
-                        (
-                            "quant_matmul_fp8_vec1",
-                            LaunchConfig {
-                                grid_dim: (n.div_ceil(16), 1, 1),
-                                block_dim: (32, 4, 1),
-                                shared_mem_bytes: 0,
-                            },
-                        )
-                    } else if m <= 8 {
-                        ("quant_matmul_fp8_batched", cfg_batched)
-                    } else {
-                        ("quant_gemm_fp8", cfg_gemm)
-                    };
-                    let f = self.rt.func(kname)?;
                     let wp = cuda_ptr(weight)?;
                     let sp = cuda_ptr(scale_inv)?;
                     let br = block_size[0] as u32;
                     let bc = block_size[1] as u32;
-                    let se = scale_inv.numel() as u32;
                     let sdt = dtype_code(scale_inv.dtype)?;
-                    unsafe {
-                        self.rt
-                            .stream
-                            .launch_builder(&f)
-                            .arg(&a_p)
-                            .arg(&wp)
-                            .arg(&sp)
-                            .arg(&c_p)
-                            .arg(&m)
-                            .arg(&n)
-                            .arg(&k)
-                            .arg(&br)
-                            .arg(&bc)
-                            .arg(&se)
-                            .arg(&adt)
-                            .arg(&sdt)
-                            .arg(&odt)
-                            .launch(cfg)
+                    let b128_ok = br == 128
+                        && bc == 128
+                        && (k & 127) == 0
+                        && ((a_p | wp) & 15) == 0;
+                    if m == 1 && b128_ok {
+                        let (kname, grid_x) = if n <= 16384 {
+                            ("quant_matmul_fp8_vec1_b128_4w", n)
+                        } else {
+                            ("quant_matmul_fp8_vec1_b128_1w", n.div_ceil(4))
+                        };
+                        let f = self.rt.func(kname)?;
+                        let cfg = LaunchConfig {
+                            grid_dim: (grid_x, 1, 1),
+                            block_dim: (32, 4, 1),
+                            shared_mem_bytes: 0,
+                        };
+                        unsafe {
+                            self.rt
+                                .stream
+                                .launch_builder(&f)
+                                .arg(&a_p)
+                                .arg(&wp)
+                                .arg(&sp)
+                                .arg(&c_p)
+                                .arg(&n)
+                                .arg(&k)
+                                .arg(&adt)
+                                .arg(&sdt)
+                                .arg(&odt)
+                                .launch(cfg)
+                        }
+                    } else if b128_ok && self.rt.sm_version >= 80 && m <= 16 {
+                        let f = self.rt.func("quant_gemm_fp8_tc_small_m")?;
+                        let cfg = LaunchConfig {
+                            grid_dim: (n.div_ceil(64), 1, 1),
+                            block_dim: (32, 4, 1),
+                            shared_mem_bytes: 0,
+                        };
+                        unsafe {
+                            self.rt
+                                .stream
+                                .launch_builder(&f)
+                                .arg(&a_p)
+                                .arg(&wp)
+                                .arg(&sp)
+                                .arg(&c_p)
+                                .arg(&m)
+                                .arg(&n)
+                                .arg(&k)
+                                .arg(&adt)
+                                .arg(&sdt)
+                                .arg(&odt)
+                                .launch(cfg)
+                        }
+                    } else if b128_ok && self.rt.sm_version >= 80 {
+                        let f = self.rt.func("quant_gemm_fp8_tc")?;
+                        let cfg = LaunchConfig {
+                            grid_dim: (n.div_ceil(64), m.div_ceil(64), 1),
+                            block_dim: (32, 4, 1),
+                            shared_mem_bytes: 0,
+                        };
+                        unsafe {
+                            self.rt
+                                .stream
+                                .launch_builder(&f)
+                                .arg(&a_p)
+                                .arg(&wp)
+                                .arg(&sp)
+                                .arg(&c_p)
+                                .arg(&m)
+                                .arg(&n)
+                                .arg(&k)
+                                .arg(&adt)
+                                .arg(&sdt)
+                                .arg(&odt)
+                                .launch(cfg)
+                        }
+                    } else {
+                        let (kname, cfg) = if m == 1 {
+                            (
+                                "quant_matmul_fp8_vec1",
+                                LaunchConfig {
+                                    grid_dim: (n.div_ceil(16), 1, 1),
+                                    block_dim: (32, 4, 1),
+                                    shared_mem_bytes: 0,
+                                },
+                            )
+                        } else if m <= 8 {
+                            ("quant_matmul_fp8_batched", cfg_batched)
+                        } else {
+                            ("quant_gemm_fp8", cfg_gemm)
+                        };
+                        let f = self.rt.func(kname)?;
+                        let se = scale_inv.numel() as u32;
+                        unsafe {
+                            self.rt
+                                .stream
+                                .launch_builder(&f)
+                                .arg(&a_p)
+                                .arg(&wp)
+                                .arg(&sp)
+                                .arg(&c_p)
+                                .arg(&m)
+                                .arg(&n)
+                                .arg(&k)
+                                .arg(&br)
+                                .arg(&bc)
+                                .arg(&se)
+                                .arg(&adt)
+                                .arg(&sdt)
+                                .arg(&odt)
+                                .launch(cfg)
+                        }
                     }
                 }
                 QuantizedTensor::MxFp4 { blocks, scales, .. } => {
@@ -4473,6 +4580,163 @@ mod cuda_backend {
             Ok(())
         }
 
+        fn gated_deltanet_batched(
+            &self,
+            qkvz: &Tensor,
+            ab: &Tensor,
+            conv_w: &Tensor,
+            a_log: &Tensor,
+            dt_bias: &Tensor,
+            norm_w: &Tensor,
+            conv_pool: &mut Tensor,
+            s_pool: &mut Tensor,
+            seq_slots: &Tensor,
+            query_start_loc: Option<&Tensor>,
+            num_seqs: usize,
+            num_k_heads: usize,
+            num_v_heads: usize,
+            k_head_dim: usize,
+            v_head_dim: usize,
+            conv_kernel_size: usize,
+            conv_out_buf: Option<&mut Tensor>,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let t = qkvz.shape.dim(0)?;
+            if t == 0 || num_seqs == 0 {
+                return Ok(());
+            }
+            let key_dim = num_k_heads * k_head_dim;
+            let val_dim = num_v_heads * v_head_dim;
+            let conv_dim = (2 * key_dim + val_dim) as u32;
+            let qkvz_stride = (conv_dim as usize + val_dim) as u32;
+            let mut owned_conv_out = None;
+            let conv_out_ref: &mut Tensor = match conv_out_buf {
+                Some(b) => b,
+                None => owned_conv_out.insert(self.alloc(Shape::new(&[t, conv_dim as usize])?, DType::F32)?),
+            };
+
+            let (qp, cwp, cpp, cop, ssp, qslp) = (
+                cuda_ptr(qkvz)?,
+                cuda_ptr(conv_w)?,
+                cuda_ptr(conv_pool)?,
+                cuda_ptr(conv_out_ref)?,
+                cuda_ptr(seq_slots)?,
+                query_start_loc.map(cuda_ptr).transpose()?.unwrap_or(0),
+            );
+            let nsu = num_seqs as u32;
+            let dcu = conv_kernel_size as u32;
+            let has_qsl = u32::from(query_start_loc.is_some());
+            let (qdt, cwdt) = (dtype_code(qkvz.dtype)?, dtype_code(conv_w.dtype)?);
+            let fc = self.rt.func("gdn_conv1d_silu_batched_kernel")?;
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&fc)
+                    .arg(&qp)
+                    .arg(&cwp)
+                    .arg(&cpp)
+                    .arg(&cop)
+                    .arg(&ssp)
+                    .arg(&qslp)
+                    .arg(&nsu)
+                    .arg(&conv_dim)
+                    .arg(&qkvz_stride)
+                    .arg(&dcu)
+                    .arg(&has_qsl)
+                    .arg(&qdt)
+                    .arg(&cwdt)
+                    .launch(LaunchConfig {
+                        grid_dim: (conv_dim.div_ceil(256), nsu, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda gdn_conv1d_batched: {e:?}")))?;
+
+            let (abp, alp, dtbp, nwp, spp, op) = (
+                cuda_ptr(ab)?,
+                cuda_ptr(a_log)?,
+                cuda_ptr(dt_bias)?,
+                cuda_ptr(norm_w)?,
+                cuda_ptr(s_pool)?,
+                cuda_ptr(out)?,
+            );
+            let (nkh, nvh, khd, vhd) = (
+                num_k_heads as u32,
+                num_v_heads as u32,
+                k_head_dim as u32,
+                v_head_dim as u32,
+            );
+            let (abdt, odt) = (dtype_code(ab.dtype)?, dtype_code(out.dtype)?);
+
+            if k_head_dim == 128 && v_head_dim == 128 {
+                let fr = self.rt.func("gdn_recurrent_batched_d128_kernel")?;
+                unsafe {
+                    self.rt
+                        .stream
+                        .launch_builder(&fr)
+                        .arg(&cop)
+                        .arg(&qp)
+                        .arg(&abp)
+                        .arg(&alp)
+                        .arg(&dtbp)
+                        .arg(&nwp)
+                        .arg(&spp)
+                        .arg(&op)
+                        .arg(&ssp)
+                        .arg(&qslp)
+                        .arg(&nsu)
+                        .arg(&nkh)
+                        .arg(&nvh)
+                        .arg(&conv_dim)
+                        .arg(&has_qsl)
+                        .arg(&qdt)
+                        .arg(&abdt)
+                        .arg(&odt)
+                        .launch(LaunchConfig {
+                            grid_dim: (nvh, nsu, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                }
+                .map_err(|e| RinferError::BackendError(format!("cuda gdn_recurrent_batched_d128: {e:?}")))?;
+            } else {
+                let fr = self.rt.func("gdn_recurrent_batched_generic_kernel")?;
+                unsafe {
+                    self.rt
+                        .stream
+                        .launch_builder(&fr)
+                        .arg(&cop)
+                        .arg(&qp)
+                        .arg(&abp)
+                        .arg(&alp)
+                        .arg(&dtbp)
+                        .arg(&nwp)
+                        .arg(&spp)
+                        .arg(&op)
+                        .arg(&ssp)
+                        .arg(&qslp)
+                        .arg(&nsu)
+                        .arg(&nkh)
+                        .arg(&nvh)
+                        .arg(&khd)
+                        .arg(&vhd)
+                        .arg(&conv_dim)
+                        .arg(&has_qsl)
+                        .arg(&qdt)
+                        .arg(&abdt)
+                        .arg(&odt)
+                        .launch(LaunchConfig {
+                            grid_dim: (nvh, nsu, 1),
+                            block_dim: (32, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                }
+                .map_err(|e| RinferError::BackendError(format!("cuda gdn_recurrent_batched_generic: {e:?}")))?;
+            }
+            Ok(())
+        }
+
         fn lightning_linear_attn_step(
             &self,
             qkvg: &Tensor,
@@ -6150,6 +6414,327 @@ mod cuda_backend {
                     .launch(cfg)
             }
             .map_err(|e| RinferError::BackendError(format!("cuda softcap_inplace: {e:?}")))?;
+            Ok(())
+        }
+
+        fn inkling2_repack_nvfp4(
+            &self,
+            qdata: &Tensor,
+            scales: &Tensor,
+        ) -> Result<Option<(Tensor, Tensor)>> {
+            let e = qdata.shape.dim(0)?;
+            let n = qdata.shape.dim(1)?;
+            let k = qdata.shape.dim(2)? * 2;
+            if self.rt.sm_version < 80 || (n & 15) != 0 || (k & 15) != 0 {
+                return Ok(None);
+            }
+            let k_tiles = k / 16;
+            let n_tiles = n / 16;
+            let packed = self.alloc(Shape::new(&[e, k_tiles, n_tiles, 32])?, DType::U32)?;
+            let scales_t = self.alloc(Shape::new(&[e, k_tiles, n])?, DType::F8E4M3)?;
+            let (qp, sp, opp, ostp) = (
+                cuda_ptr(qdata)?,
+                cuda_ptr(scales)?,
+                cuda_ptr(&packed)?,
+                cuda_ptr(&scales_t)?,
+            );
+            let f = self.rt.func("repack_ink2_nvfp4_to_marlin_kernel")?;
+            let cfg = LaunchConfig {
+                grid_dim: (n_tiles as u32, k_tiles as u32, e as u32),
+                block_dim: (32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let (eu, nu, ku) = (e as u32, n as u32, k as u32);
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&qp)
+                    .arg(&sp)
+                    .arg(&opp)
+                    .arg(&ostp)
+                    .arg(&eu)
+                    .arg(&nu)
+                    .arg(&ku)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda repack_ink2_nvfp4_to_marlin: {e:?}")))?;
+            Ok(Some((packed, scales_t)))
+        }
+
+        fn inkling2_moe_nvfp4_marlin(
+            &self,
+            x: &Tensor,
+            w13_packed: &Tensor,
+            w13_scales_t: &Tensor,
+            w13_expert_scales: &Tensor,
+            w2_packed: &Tensor,
+            w2_scales_t: &Tensor,
+            w2_expert_scales: &Tensor,
+            expert_ids: &Tensor,
+            weights: &Tensor,
+            gate_softcap: f32,
+            up_softcap: f32,
+            inter_buf: &mut Tensor,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let t = x.shape.dim(0)? as u32;
+            let hidden = x.shape.dim(1)? as u32;
+            let num_experts = w13_packed.shape.dim(0)? as u32;
+            let top_k = expert_ids.shape.dim(1)? as u32;
+            let inter = inter_buf.shape.dim(1)? as u32;
+            let total_slots = t * top_k;
+            if total_slots == 0 {
+                return Ok(());
+            }
+            let (xp, w13p, w13s, w13e, w2p, w2s, w2e, eidp, wtp, ip, op) = (
+                cuda_ptr(x)?,
+                cuda_ptr(w13_packed)?,
+                cuda_ptr(w13_scales_t)?,
+                cuda_ptr(w13_expert_scales)?,
+                cuda_ptr(w2_packed)?,
+                cuda_ptr(w2_scales_t)?,
+                cuda_ptr(w2_expert_scales)?,
+                cuda_ptr(expert_ids)?,
+                cuda_ptr(weights)?,
+                cuda_ptr(inter_buf)?,
+                cuda_ptr(out)?,
+            );
+            let (xdt, idt, odt) = (
+                dtype_code(x.dtype)?,
+                dtype_code(inter_buf.dtype)?,
+                dtype_code(out.dtype)?,
+            );
+
+            if t >= 3 && self.rt.sm_version >= 80 && num_experts <= 256 && (hidden & 63) == 0 && (inter & 63) == 0 {
+                let need_slots = total_slots as usize;
+                let need_out = (t as usize) * (hidden as usize);
+                let ws_guard = self.rt.ensure_ink2_moe_ws(need_slots, need_out)?;
+                if let Some(ref ws) = *ws_guard {
+                    if ws.slots_cap >= need_slots && ws.out_f32_cap >= need_out {
+                        let tep = ws.tile_expert.device_ptr(&self.rt.stream).0;
+                        let tmsp = ws.tile_m_start.device_ptr(&self.rt.stream).0;
+                        let tmcp = ws.tile_m_count.device_ptr(&self.rt.stream).0;
+                        let ttp = ws.total_tiles.device_ptr(&self.rt.stream).0;
+                        let ssp = ws.sorted_slots.device_ptr(&self.rt.stream).0;
+                        let ofp = ws.out_f32.device_ptr(&self.rt.stream).0;
+                        let bm = 16u32;
+                        let act_max = num_experts.min(total_slots);
+                        let max_m_tiles = (act_max + (total_slots - act_max) / 16).max(1);
+
+                        let fg = self.rt.func("inkling2_moe_group_tokens_kernel")?;
+                        unsafe {
+                            self.rt.stream.launch_builder(&fg)
+                                .arg(&eidp).arg(&tep).arg(&tmsp).arg(&tmcp).arg(&ttp).arg(&ssp)
+                                .arg(&total_slots).arg(&num_experts).arg(&bm)
+                                .launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                        }.map_err(|e| RinferError::BackendError(format!("cuda ink2_marlin_group: {e:?}")))?;
+
+                        let f1 = self.rt.func("inkling2_moe_nvfp4_marlin_gate_up_grouped")?;
+                        unsafe {
+                            self.rt.stream.launch_builder(&f1)
+                                .arg(&xp).arg(&w13p).arg(&w13s).arg(&w13e)
+                                .arg(&tep).arg(&tmsp).arg(&tmcp).arg(&ttp).arg(&ssp).arg(&ip)
+                                .arg(&top_k).arg(&inter).arg(&hidden).arg(&gate_softcap).arg(&up_softcap).arg(&xdt).arg(&idt)
+                                .launch(LaunchConfig { grid_dim: (inter.div_ceil(32), max_m_tiles, 1), block_dim: (32, 4, 1), shared_mem_bytes: 0 })
+                        }.map_err(|e| RinferError::BackendError(format!("cuda ink2_marlin_grouped s1: {e:?}")))?;
+
+                        let out_n = t * hidden;
+                        let fz = self.rt.func("inkling2_zero_f32_kernel")?;
+                        unsafe {
+                            self.rt.stream.launch_builder(&fz)
+                                .arg(&ofp).arg(&out_n)
+                                .launch(LaunchConfig { grid_dim: (out_n.div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                        }.map_err(|e| RinferError::BackendError(format!("cuda ink2_marlin_zero: {e:?}")))?;
+
+                        let f2 = self.rt.func("inkling2_moe_nvfp4_marlin_down_grouped")?;
+                        unsafe {
+                            self.rt.stream.launch_builder(&f2)
+                                .arg(&ip).arg(&w2p).arg(&w2s).arg(&w2e).arg(&wtp)
+                                .arg(&tep).arg(&tmsp).arg(&tmcp).arg(&ttp).arg(&ssp).arg(&ofp)
+                                .arg(&top_k).arg(&hidden).arg(&inter).arg(&idt)
+                                .launch(LaunchConfig { grid_dim: (hidden.div_ceil(64), max_m_tiles, 1), block_dim: (32, 4, 1), shared_mem_bytes: 0 })
+                        }.map_err(|e| RinferError::BackendError(format!("cuda ink2_marlin_grouped s2: {e:?}")))?;
+
+                        let fc = self.rt.func("inkling2_cast_f32_to_out_kernel")?;
+                        unsafe {
+                            self.rt.stream.launch_builder(&fc)
+                                .arg(&ofp).arg(&op).arg(&out_n).arg(&odt)
+                                .launch(LaunchConfig { grid_dim: (out_n.div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                        }.map_err(|e| RinferError::BackendError(format!("cuda ink2_marlin_cast: {e:?}")))?;
+                        return Ok(());
+                    }
+                }
+            }
+
+            let f1 = self.rt.func("inkling2_moe_nvfp4_marlin_gate_up_m1")?;
+            unsafe {
+                self.rt.stream.launch_builder(&f1)
+                    .arg(&xp).arg(&w13p).arg(&w13s).arg(&w13e).arg(&eidp).arg(&ip)
+                    .arg(&t).arg(&top_k).arg(&inter).arg(&hidden).arg(&gate_softcap).arg(&up_softcap).arg(&xdt).arg(&idt)
+                    .launch(LaunchConfig { grid_dim: (inter.div_ceil(16), total_slots, 1), block_dim: (32, 4, 1), shared_mem_bytes: hidden * 2 })
+            }.map_err(|e| RinferError::BackendError(format!("cuda ink2_marlin_m1 s1: {e:?}")))?;
+
+            let f2 = self.rt.func("inkling2_moe_nvfp4_marlin_down_m1")?;
+            unsafe {
+                self.rt.stream.launch_builder(&f2)
+                    .arg(&ip).arg(&w2p).arg(&w2s).arg(&w2e).arg(&eidp).arg(&wtp).arg(&op)
+                    .arg(&t).arg(&top_k).arg(&hidden).arg(&inter).arg(&idt).arg(&odt)
+                    .launch(LaunchConfig { grid_dim: (hidden.div_ceil(16), t, 1), block_dim: (32, 4, 1), shared_mem_bytes: inter * 2 })
+            }.map_err(|e| RinferError::BackendError(format!("cuda ink2_marlin_m1 s2: {e:?}")))?;
+            Ok(())
+        }
+
+        fn inkling2_dual_rmsnorm_concat(
+            &self,
+            h: &Tensor,
+            m: &Tensor,
+            eps: f32,
+            out_cat: &mut Tensor,
+        ) -> Result<()> {
+            let t = h.shape.dim(0)? as u32;
+            let hs = h.shape.dim(1)? as u32;
+            if t == 0 {
+                return Ok(());
+            }
+            let (hp, mp, op) = (cuda_ptr(h)?, cuda_ptr(m)?, cuda_ptr(out_cat)?);
+            let (hdt, mdt, odt) = (dtype_code(h.dtype)?, dtype_code(m.dtype)?, dtype_code(out_cat.dtype)?);
+            let f = self.rt.func("inkling2_dual_rmsnorm_concat_kernel")?;
+            unsafe {
+                self.rt.stream.launch_builder(&f)
+                    .arg(&hp).arg(&mp).arg(&op).arg(&t).arg(&hs).arg(&eps).arg(&hdt).arg(&mdt).arg(&odt)
+                    .launch(LaunchConfig { grid_dim: (t, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+            }.map_err(|e| RinferError::BackendError(format!("cuda ink2_dual_rmsnorm_concat: {e:?}")))?;
+            Ok(())
+        }
+
+        fn inkling2_fused_fg_message_gate(
+            &self,
+            h: &Tensor,
+            m: &Tensor,
+            down: &Tensor,
+            forget_w: &Tensor,
+            gain_w: &Tensor,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let t = h.shape.dim(0)? as u32;
+            let hs = h.shape.dim(1)? as u32;
+            let rank = down.shape.dim(1)? as u32;
+            if t == 0 {
+                return Ok(());
+            }
+            let (hp, mp, dp, fp, gp, op) = (
+                cuda_ptr(h)?, cuda_ptr(m)?, cuda_ptr(down)?,
+                cuda_ptr(forget_w)?, cuda_ptr(gain_w)?, cuda_ptr(out)?,
+            );
+            let (hdt, mdt, ddt, fdt, gdt, odt) = (
+                dtype_code(h.dtype)?, dtype_code(m.dtype)?, dtype_code(down.dtype)?,
+                dtype_code(forget_w.dtype)?, dtype_code(gain_w.dtype)?, dtype_code(out.dtype)?,
+            );
+            let f = self.rt.func("inkling2_fused_fg_message_gate_kernel")?;
+            unsafe {
+                self.rt.stream.launch_builder(&f)
+                    .arg(&hp).arg(&mp).arg(&dp).arg(&fp).arg(&gp).arg(&op)
+                    .arg(&t).arg(&hs).arg(&rank)
+                    .arg(&hdt).arg(&mdt).arg(&ddt).arg(&fdt).arg(&gdt).arg(&odt)
+                    .launch(LaunchConfig { grid_dim: (hs.div_ceil(4), t, 1), block_dim: (32, 4, 1), shared_mem_bytes: 0 })
+            }.map_err(|e| RinferError::BackendError(format!("cuda ink2_fused_fg_message_gate: {e:?}")))?;
+            Ok(())
+        }
+
+        fn inkling2_split_qgrs_l2_clip(
+            &self,
+            qgrs: &Tensor,
+            q_scale: &Tensor,
+            rel_scale: &Tensor,
+            positions: Option<&Tensor>,
+            num_heads: usize,
+            head_dim: usize,
+            d_rel: usize,
+            qk_thresh: f32,
+            rel_thresh: f32,
+            log_alpha: f32,
+            log_n_floor: f32,
+            q_out: &mut Tensor,
+            gate_out: &mut Tensor,
+            rel_out: &mut Tensor,
+            sink_out: &mut Tensor,
+        ) -> Result<()> {
+            let t = qgrs.shape.dim(0)? as u32;
+            if t == 0 {
+                return Ok(());
+            }
+            let (hu, du, dru) = (num_heads as u32, head_dim as u32, d_rel as u32);
+            let (ip, qsp, rsp, pp, qop, gop, rop, sop) = (
+                cuda_ptr(qgrs)?,
+                cuda_ptr(q_scale)?,
+                cuda_ptr(rel_scale)?,
+                positions.map(cuda_ptr).transpose()?.unwrap_or(0),
+                cuda_ptr(q_out)?,
+                cuda_ptr(gate_out)?,
+                cuda_ptr(rel_out)?,
+                cuda_ptr(sink_out)?,
+            );
+            let has_pos: u32 = u32::from(positions.is_some());
+            let (idt, qsdt, rsdt, qodt, godt, rodt, sodt) = (
+                dtype_code(qgrs.dtype)?,
+                dtype_code(q_scale.dtype)?,
+                dtype_code(rel_scale.dtype)?,
+                dtype_code(q_out.dtype)?,
+                dtype_code(gate_out.dtype)?,
+                dtype_code(rel_out.dtype)?,
+                dtype_code(sink_out.dtype)?,
+            );
+            let f = self.rt.func("inkling2_split_qgrs_l2_clip_kernel")?;
+            unsafe {
+                self.rt.stream.launch_builder(&f)
+                    .arg(&ip).arg(&qsp).arg(&rsp).arg(&pp)
+                    .arg(&qop).arg(&gop).arg(&rop).arg(&sop)
+                    .arg(&t).arg(&hu).arg(&du).arg(&dru).arg(&has_pos)
+                    .arg(&qk_thresh).arg(&rel_thresh).arg(&log_alpha).arg(&log_n_floor)
+                    .arg(&idt).arg(&qsdt).arg(&rsdt).arg(&qodt).arg(&godt).arg(&rodt).arg(&sodt)
+                    .launch(LaunchConfig { grid_dim: (hu, t, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 })
+            }.map_err(|e| RinferError::BackendError(format!("cuda ink2_split_qgrs_l2_clip: {e:?}")))?;
+            Ok(())
+        }
+
+        fn split_qgate_kv(
+            &self,
+            fused: &Tensor,
+            q_dim: usize,
+            head_dim: usize,
+            kv_dim: usize,
+            q_out: &mut Tensor,
+            gate_out: &mut Tensor,
+            mut k_out: Option<&mut Tensor>,
+            mut v_out: Option<&mut Tensor>,
+        ) -> Result<()> {
+            let t = fused.shape.dim(0)? as u32;
+            if t == 0 {
+                return Ok(());
+            }
+            let has_kv = k_out.is_some() && v_out.is_some();
+            let has_kvu: u32 = u32::from(has_kv);
+            let (qdu, hdu, kvdu) = (q_dim as u32, head_dim as u32, kv_dim as u32);
+            let (fp, qop, gop) = (cuda_ptr(fused)?, cuda_ptr(q_out)?, cuda_ptr(gate_out)?);
+            let kop = k_out.as_deref_mut().map(|x| cuda_ptr(x)).transpose()?.unwrap_or(0);
+            let vop = v_out.as_deref_mut().map(|x| cuda_ptr(x)).transpose()?.unwrap_or(0);
+            let (idt, qdt, gdt) = (dtype_code(fused.dtype)?, dtype_code(q_out.dtype)?, dtype_code(gate_out.dtype)?);
+            let kdt = k_out.as_deref().map(|x| dtype_code(x.dtype)).transpose()?.unwrap_or(0);
+            let vdt = v_out.as_deref().map(|x| dtype_code(x.dtype)).transpose()?.unwrap_or(0);
+            let per_tok = qdu + if has_kv { kvdu } else { 0 };
+            let total = t * per_tok;
+            if total == 0 {
+                return Ok(());
+            }
+            let f = self.rt.func("split_qgate_kv_kernel")?;
+            unsafe {
+                self.rt.stream.launch_builder(&f)
+                    .arg(&fp).arg(&qop).arg(&gop).arg(&kop).arg(&vop)
+                    .arg(&t).arg(&qdu).arg(&hdu).arg(&kvdu).arg(&has_kvu)
+                    .arg(&idt).arg(&qdt).arg(&gdt).arg(&kdt).arg(&vdt)
+                    .launch(LaunchConfig { grid_dim: (total.div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+            }.map_err(|e| RinferError::BackendError(format!("cuda split_qgate_kv: {e:?}")))?;
             Ok(())
         }
     }

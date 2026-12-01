@@ -578,6 +578,7 @@ impl ModelExecutor for SingleDeviceExecutor {
             .restore_blocks(self.backend.as_ref(), blocks, &layer_bytes)
     }
     fn free_seq_state(&mut self, seq_id: u64) {
+        self.model.free_gdn_slot(seq_id);
         self.kv_pool.hybrid_states.remove_seq(seq_id);
         self.swapped_blocks.remove(&seq_id);
     }
@@ -1154,11 +1155,12 @@ impl MultiDeviceExecutor {
                                 let _ = res_tx.send(res);
                             }
                             WorkerCmd::FreeSeqState(seq_id) => {
+                                model.free_gdn_slot(seq_id);
                                 kv_pool.hybrid_states.remove_seq(seq_id);
                                 swapped_blocks.remove(&seq_id);
                             }
                             WorkerCmd::QueryHybridStateCount(reply) => {
-                                let _ = reply.send(kv_pool.hybrid_states.len());
+                                let _ = reply.send(kv_pool.hybrid_states.len() + model.active_gdn_slots());
                             }
                             WorkerCmd::ReleaseScratchpad => {
                                 model.release_scratchpad();

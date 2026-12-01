@@ -1,6 +1,6 @@
 use crate::config::{HiddenAct, LayerKind, ModelConfig};
 use crate::linear::{load_linear, try_fuse_linears, Linear, ParallelMode, WeightKind};
-use crate::linear_attn::{GatedDeltaNetLayer, LightningLinearAttnLayer};
+use crate::linear_attn::{GatedDeltaNetLayer, GdnStatePool, LightningLinearAttnLayer};
 use crate::lora::{apply_lora_sgmv, LoraRegistry};
 use crate::mamba2::Mamba2SsmLayer;
 use crate::mla::MultiHeadLatentAttn;
@@ -56,6 +56,9 @@ struct StepScratchpad {
     kv_dim: usize,
     inter_local: usize,
     vocab_size: usize,
+    gdn_conv_dim: usize,
+    gdn_val_dim: usize,
+    gdn_v_heads: usize,
     dt: DType,
     hidden_buf: Tensor,
     ids_buf: Tensor,
@@ -66,6 +69,12 @@ struct StepScratchpad {
     prefill_bt_buf: Tensor,
     decode_ctx_lens_buf: Tensor,
     decode_bt_buf: Tensor,
+    gdn_p_slots_buf: Tensor,
+    gdn_d_slots_buf: Tensor,
+    gdn_qkvz_buf: Tensor,
+    gdn_ab_buf: Tensor,
+    gdn_conv_out_buf: Tensor,
+    gdn_val_buf: Tensor,
     select_idx_buf: Tensor,
     argmax_ids_buf: Tensor,
     sample_temps_buf: Tensor,
@@ -78,7 +87,9 @@ struct StepScratchpad {
     q_buf: Tensor,
     k_buf: Tensor,
     v_buf: Tensor,
+    q_gate_buf: Tensor,
     attn_out: Tensor,
+    attn_gated: Tensor,
     proj_out: Tensor,
     gate_up_buf: Tensor,
     gate_tmp: Tensor,
@@ -100,6 +111,7 @@ impl StepScratchpad {
         kv_dim: usize,
         inter_local: usize,
         vocab_size: usize,
+        gdn_dims: (usize, usize, usize),
         dt: DType,
     ) -> Result<Self> {
         let qd = q_dim.max(1);
@@ -108,6 +120,11 @@ impl StepScratchpad {
         let mb = max_blocks_cap.max(1);
         let vs = vocab_size.max(1);
         let co = cap_out.max(1);
+        let (gdn_conv_dim, gdn_val_dim, gdn_v_heads) = gdn_dims;
+        let gqkvz = (gdn_conv_dim + gdn_val_dim).max(1);
+        let gab = (2 * gdn_v_heads).max(1);
+        let gconv = gdn_conv_dim.max(1);
+        let gval = gdn_val_dim.max(1);
         Ok(Self {
             cap_t,
             cap_out: co,
@@ -117,6 +134,9 @@ impl StepScratchpad {
             kv_dim,
             inter_local,
             vocab_size: vs,
+            gdn_conv_dim,
+            gdn_val_dim,
+            gdn_v_heads,
             dt,
             hidden_buf: b.alloc(Shape::new(&[cap_t, h])?, dt)?,
             ids_buf: b.alloc(Shape::new(&[cap_t])?, DType::U32)?,
@@ -127,6 +147,12 @@ impl StepScratchpad {
             prefill_bt_buf: b.alloc(Shape::new(&[cap_t * mb])?, DType::I32)?,
             decode_ctx_lens_buf: b.alloc(Shape::new(&[cap_t])?, DType::I32)?,
             decode_bt_buf: b.alloc(Shape::new(&[cap_t * mb])?, DType::I32)?,
+            gdn_p_slots_buf: b.alloc(Shape::new(&[cap_t])?, DType::U32)?,
+            gdn_d_slots_buf: b.alloc(Shape::new(&[cap_t])?, DType::U32)?,
+            gdn_qkvz_buf: b.alloc(Shape::new(&[cap_t, gqkvz])?, dt)?,
+            gdn_ab_buf: b.alloc(Shape::new(&[cap_t, gab])?, dt)?,
+            gdn_conv_out_buf: b.alloc(Shape::new(&[cap_t, gconv])?, DType::F32)?,
+            gdn_val_buf: b.alloc(Shape::new(&[cap_t, gval])?, dt)?,
             select_idx_buf: b.alloc(Shape::new(&[co])?, DType::U32)?,
             argmax_ids_buf: b.alloc(Shape::new(&[co])?, DType::U32)?,
             sample_temps_buf: b.alloc(Shape::new(&[co])?, DType::F32)?,
@@ -135,11 +161,13 @@ impl StepScratchpad {
             sample_min_ps_buf: b.alloc(Shape::new(&[co])?, DType::F32)?,
             sample_seeds_buf: b.alloc(Shape::new(&[co])?, DType::I64)?,
             norm_buf: b.alloc(Shape::new(&[cap_t, h])?, dt)?,
-            qkv_buf: b.alloc(Shape::new(&[cap_t, qd + 2 * kvd])?, dt)?,
+            qkv_buf: b.alloc(Shape::new(&[cap_t, 2 * qd + 2 * kvd])?, dt)?,
             q_buf: b.alloc(Shape::new(&[cap_t, qd])?, dt)?,
             k_buf: b.alloc(Shape::new(&[cap_t, kvd])?, dt)?,
             v_buf: b.alloc(Shape::new(&[cap_t, kvd])?, dt)?,
+            q_gate_buf: b.alloc(Shape::new(&[cap_t, qd])?, dt)?,
             attn_out: b.alloc(Shape::new(&[cap_t, qd])?, dt)?,
+            attn_gated: b.alloc(Shape::new(&[cap_t, qd])?, dt)?,
             proj_out: b.alloc(Shape::new(&[cap_t, h])?, dt)?,
             gate_up_buf: b.alloc(Shape::new(&[cap_t, 2 * il])?, dt)?,
             gate_tmp: b.alloc(Shape::new(&[cap_t, il])?, dt)?,
@@ -161,6 +189,7 @@ impl StepScratchpad {
         kv_dim: usize,
         inter_local: usize,
         vocab_size: usize,
+        gdn_dims: (usize, usize, usize),
         dt: DType,
     ) -> bool {
         self.cap_t >= t
@@ -171,6 +200,9 @@ impl StepScratchpad {
             && self.kv_dim >= kv_dim
             && self.inter_local >= inter_local
             && self.vocab_size == vocab_size.max(1)
+            && self.gdn_conv_dim >= gdn_dims.0
+            && self.gdn_val_dim >= gdn_dims.1
+            && self.gdn_v_heads >= gdn_dims.2
             && self.dt == dt
     }
 }
@@ -199,6 +231,7 @@ struct StandardGqaLayer {
     local_kv_heads: usize,
     head_dim: usize,
     qkv: QkvProj,
+    q_has_interleaved_gate: bool,
     q_gate_proj: Option<Linear>,
     q_norm: Option<Tensor>,
     k_norm: Option<Tensor>,
@@ -263,7 +296,47 @@ pub struct DecoderTransformer {
     lm_head: Option<Linear>,
     score_head: Option<Linear>,
     scratch: Mutex<ScratchPool>,
+    gdn_pool: Option<Mutex<GdnStatePool>>,
+    gdn_layer_indices: Vec<Option<usize>>,
+    gdn_dims: (usize, usize, usize),
     pub lora_registry: RwLock<LoraRegistry>,
+}
+
+fn build_gdn_pool(
+    layers: &[TransformerLayer],
+    backend: &dyn ComputeBackend,
+) -> Result<(Option<Mutex<GdnStatePool>>, Vec<Option<usize>>, (usize, usize, usize))> {
+    let mut indices = vec![None; layers.len()];
+    let mut gdn_count = 0usize;
+    let mut first: Option<(usize, usize, usize, usize, usize, usize)> = None;
+    for (i, l) in layers.iter().enumerate() {
+        if let TokenMixer::GatedDeltaNet(gdn) = &l.token_mixer {
+            indices[i] = Some(gdn_count);
+            gdn_count += 1;
+            if first.is_none() {
+                first = Some((
+                    gdn.conv_dim(),
+                    gdn.val_dim(),
+                    gdn.conv_kernel_size,
+                    gdn.num_v_heads,
+                    gdn.k_head_dim,
+                    gdn.v_head_dim,
+                ));
+            }
+        }
+    }
+    if let Some((cd, vd, ck, vh, khd, vhd)) = first {
+        let default_slots = if gdn_count >= 32 { 24 } else { 64 };
+        let max_slots = std::env::var("RINFER_GDN_MAX_SLOTS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(default_slots);
+        let pool = GdnStatePool::new(gdn_count, cd, ck, vh, khd, vhd, max_slots, backend)?;
+        Ok((Some(Mutex::new(pool)), indices, (cd, vd, vh)))
+    } else {
+        Ok((None, indices, (0, 0, 0)))
+    }
 }
 
 fn make_synth_tensor(
@@ -315,6 +388,29 @@ fn make_synth_ones(b: &dyn ComputeBackend, len: usize, dt: DType) -> Result<Tens
         b.cast_dtype(&f, &mut o)?;
         Ok(o)
     }
+}
+
+fn load_qk_norm(
+    source: &WeightSource,
+    key: &str,
+    offset: f32,
+    backend: &dyn ComputeBackend,
+) -> Result<Option<Tensor>> {
+    if !source.contains(key) {
+        return Ok(None);
+    }
+    let t = source.load_tensor(key, backend)?;
+    if offset == 0.0 {
+        return Ok(Some(t));
+    }
+    let dt = t.dtype;
+    let n = t.numel();
+    let raw = backend.copy_to_host(&t)?;
+    let mut shifted = vec![0u8; raw.len()];
+    for i in 0..n {
+        write_f32_elem(&mut shifted, i, dt, read_f32_elem(&raw, i, dt) + offset);
+    }
+    Ok(Some(backend.from_host_bytes(&shifted, t.shape, dt)?))
 }
 
 fn layer_rope_cfg(config: &ModelConfig, kind: LayerKind, head_dim: usize) -> RopeConfig {
@@ -498,6 +594,8 @@ impl DecoderTransformer {
                         tp_size,
                         backend.as_ref(),
                     )?;
+                    let q_has_interleaved_gate =
+                        config.attn_output_gate && q_lin.out_features == 2 * (local_q_heads * hd);
 
                     let is_shared = config
                         .kv_shared_source_global(l)
@@ -540,19 +638,24 @@ impl DecoderTransformer {
                                 let vp = v.pop().unwrap();
                                 let kp = v.pop().unwrap();
                                 let qp = v.pop().unwrap();
-                                match try_fuse_linears(vec![qp, kp], backend.as_ref())? {
-                                    Ok(qk) => QkvProj::FusedQkSeparateV { qk, v: vp },
-                                    Err(mut v2) => {
-                                        let kp2 = v2.pop().unwrap();
-                                        let qp2 = v2.pop().unwrap();
-                                        QkvProj::Unfused { q: qp2, k: kp2, v: vp }
+                                if !q_has_interleaved_gate {
+                                    match try_fuse_linears(vec![qp, kp], backend.as_ref())? {
+                                        Ok(qk) => QkvProj::FusedQkSeparateV { qk, v: vp },
+                                        Err(mut v2) => {
+                                            let kp2 = v2.pop().unwrap();
+                                            let qp2 = v2.pop().unwrap();
+                                            QkvProj::Unfused { q: qp2, k: kp2, v: vp }
+                                        }
                                     }
+                                } else {
+                                    QkvProj::Unfused { q: qp, k: kp, v: vp }
                                 }
                             }
                         }
                     };
 
                     let q_gate_proj = if config.attn_output_gate
+                        && !q_has_interleaved_gate
                         && source.contains(&format!("{p}.self_attn.q_gate_proj.weight"))
                     {
                         Some(load_linear(
@@ -568,13 +671,19 @@ impl DecoderTransformer {
                         None
                     };
 
-                    let q_norm = if source.contains(&format!("{p}.self_attn.q_norm.weight")) {
-                        Some(source.load_tensor(&format!("{p}.self_attn.q_norm.weight"), backend.as_ref())?)
-                    } else {
-                        None
-                    };
-                    let k_norm = if !is_shared && source.contains(&format!("{p}.self_attn.k_norm.weight")) {
-                        Some(source.load_tensor(&format!("{p}.self_attn.k_norm.weight"), backend.as_ref())?)
+                    let q_norm = load_qk_norm(
+                        source,
+                        &format!("{p}.self_attn.q_norm.weight"),
+                        config.rms_norm_offset,
+                        backend.as_ref(),
+                    )?;
+                    let k_norm = if !is_shared {
+                        load_qk_norm(
+                            source,
+                            &format!("{p}.self_attn.k_norm.weight"),
+                            config.rms_norm_offset,
+                            backend.as_ref(),
+                        )?
                     } else {
                         None
                     };
@@ -618,6 +727,7 @@ impl DecoderTransformer {
                         local_kv_heads: kv_h,
                         head_dim: hd,
                         qkv,
+                        q_has_interleaved_gate,
                         q_gate_proj,
                         q_norm,
                         k_norm,
@@ -820,6 +930,8 @@ impl DecoderTransformer {
             (None, None, None)
         };
 
+        let (gdn_pool, gdn_layer_indices, gdn_dims) = build_gdn_pool(&layers, backend.as_ref())?;
+
         Ok(Self {
             config,
             backend,
@@ -838,6 +950,9 @@ impl DecoderTransformer {
             lm_head,
             score_head,
             scratch: Mutex::new(ScratchPool::new()),
+            gdn_pool,
+            gdn_layer_indices,
+            gdn_dims,
             lora_registry: RwLock::new(LoraRegistry::new()),
         })
     }
@@ -1056,6 +1171,7 @@ impl DecoderTransformer {
                         local_kv_heads: kv_h,
                         head_dim: hd,
                         qkv,
+                        q_has_interleaved_gate: false,
                         q_gate_proj,
                         q_norm: if config.use_qk_norm {
                             Some(make_synth_ones(backend.as_ref(), hd, dt)?)
@@ -1179,6 +1295,8 @@ impl DecoderTransformer {
             (None, None)
         };
 
+        let (gdn_pool, gdn_layer_indices, gdn_dims) = build_gdn_pool(&layers, backend.as_ref())?;
+
         Ok(Self {
             config,
             backend,
@@ -1197,6 +1315,9 @@ impl DecoderTransformer {
             lm_head,
             score_head: None,
             scratch: Mutex::new(ScratchPool::new()),
+            gdn_pool,
+            gdn_layer_indices,
+            gdn_dims,
             lora_registry: RwLock::new(LoraRegistry::new()),
         })
     }
@@ -1215,6 +1336,21 @@ impl DecoderTransformer {
 
     pub fn has_score_head(&self) -> bool {
         self.score_head.is_some()
+    }
+
+    pub fn free_gdn_slot(&self, seq_id: u64) {
+        if let Some(ref pool_mx) = self.gdn_pool {
+            if let Ok(mut pool) = pool_mx.lock() {
+                pool.free_slot(seq_id);
+            }
+        }
+    }
+
+    pub fn active_gdn_slots(&self) -> usize {
+        self.gdn_pool
+            .as_ref()
+            .and_then(|mx| mx.lock().ok())
+            .map_or(0, |pool| pool.active_count())
     }
 }
 
@@ -1238,7 +1374,9 @@ impl StandardGqaLayer {
         q_scratch: &mut Tensor,
         k_scratch: &mut Tensor,
         v_scratch: &mut Tensor,
+        q_gate_scratch: &mut Tensor,
         attn_scratch: &mut Tensor,
+        attn_gated_scratch: &mut Tensor,
         proj_out: &mut Tensor,
         lora_reg: &LoraRegistry,
     ) -> Result<()> {
@@ -1252,6 +1390,7 @@ impl StandardGqaLayer {
         let has_lora = batch.lora_ids.is_some() && !lora_reg.is_empty();
         let is_tq3 = kv_pool.is_turboquant3(local_l);
         let can_fuse_qkv_cache = matches!(self.qkv, QkvProj::Fused(_))
+            && !self.q_has_interleaved_gate
             && !has_lora
             && !self.kv_shared
             && batch.positions_3d.is_none()
@@ -1261,62 +1400,91 @@ impl StandardGqaLayer {
         let mut q_buf;
         let mut k_buf;
         let mut v_buf;
-        let attn_out = attn_scratch.view_reshape(&[t * attn_scratch.shape.dim(1)?])?.slice_outer(0, t * q_dim)?.view_reshape(&[t, q_dim])?;
+        let mut gate_buf = q_gate_scratch
+            .view_reshape(&[t * q_gate_scratch.shape.dim(1)?])?
+            .slice_outer(0, t * q_dim)?
+            .view_reshape(&[t, q_dim])?;
+        let attn_out = attn_scratch
+            .view_reshape(&[t * attn_scratch.shape.dim(1)?])?
+            .slice_outer(0, t * q_dim)?
+            .view_reshape(&[t, q_dim])?;
 
         match &self.qkv {
             QkvProj::Fused(lin) => {
-                let total_qkv = q_dim + 2 * kv_dim;
-                let mut qkv_buf = qkv_scratch
-                    .view_reshape(&[t * qkv_scratch.shape.dim(1)?])?
-                    .slice_outer(0, t * total_qkv)?
-                    .view_reshape(&[t, total_qkv])?;
-                lin.forward(b, tp_comm, norm_buf, &mut qkv_buf)?;
-                if can_fuse_qkv_cache {
+                if self.q_has_interleaved_gate {
+                    let total_qkv = 2 * q_dim + 2 * kv_dim;
+                    let mut qkv_buf = qkv_scratch
+                        .view_reshape(&[t * qkv_scratch.shape.dim(1)?])?
+                        .slice_outer(0, t * total_qkv)?
+                        .view_reshape(&[t, total_qkv])?;
+                    lin.forward(b, tp_comm, norm_buf, &mut qkv_buf)?;
                     q_buf = q_scratch.view_reshape(&[t * q_scratch.shape.dim(1)?])?.slice_outer(0, t * q_dim)?.view_reshape(&[t, q_dim])?;
                     k_buf = k_scratch.view_reshape(&[t * k_scratch.shape.dim(1)?])?.slice_outer(0, t * kv_dim)?.view_reshape(&[t, kv_dim])?;
                     v_buf = v_scratch.view_reshape(&[t * v_scratch.shape.dim(1)?])?.slice_outer(0, t * kv_dim)?.view_reshape(&[t, kv_dim])?;
-                    let mut q_3d_fused = q_buf.view_reshape(&[t, self.local_q_heads, hd])?;
-                    let eff_rope = if self.is_nope {
-                        let mut rc = self.rope_cfg.clone();
-                        rc.rotary_dim = 0;
-                        rc
-                    } else {
-                        self.rope_cfg.clone()
-                    };
-                    b.fused_qkv_norm_rope_cache(
+                    b.split_qgate_kv(
                         &qkv_buf,
-                        self.q_norm.as_ref(),
-                        self.k_norm.as_ref(),
-                        pos_t,
-                        slot_t,
-                        &eff_rope,
-                        rms_eps,
-                        self.attn_temp_tuning,
-                        kv_pool.kv_scale,
-                        self.local_q_heads,
-                        self.local_kv_heads,
+                        q_dim,
                         hd,
-                        &mut q_3d_fused,
-                        &mut kv_pool.k_caches[local_l],
-                        &mut kv_pool.v_caches[local_l],
+                        kv_dim,
+                        &mut q_buf,
+                        &mut gate_buf,
+                        Some(&mut k_buf),
+                        Some(&mut v_buf),
                     )?;
-                    did_fused_cache = true;
                 } else {
-                    let elem_b = dt.size_bytes();
-                    let zero_copy_views = t == 1
-                        && !has_lora
-                        && ((q_dim * elem_b) & 15) == 0
-                        && ((kv_dim * elem_b) & 15) == 0;
-                    if zero_copy_views {
-                        let qkv_1d = qkv_buf.view_reshape(&[total_qkv])?;
-                        q_buf = qkv_1d.slice_outer(0, q_dim)?.view_reshape(&[1, q_dim])?;
-                        k_buf = qkv_1d.slice_outer(q_dim, q_dim + kv_dim)?.view_reshape(&[1, kv_dim])?;
-                        v_buf = qkv_1d.slice_outer(q_dim + kv_dim, total_qkv)?.view_reshape(&[1, kv_dim])?;
-                    } else {
+                    let total_qkv = q_dim + 2 * kv_dim;
+                    let mut qkv_buf = qkv_scratch
+                        .view_reshape(&[t * qkv_scratch.shape.dim(1)?])?
+                        .slice_outer(0, t * total_qkv)?
+                        .view_reshape(&[t, total_qkv])?;
+                    lin.forward(b, tp_comm, norm_buf, &mut qkv_buf)?;
+                    if can_fuse_qkv_cache {
                         q_buf = q_scratch.view_reshape(&[t * q_scratch.shape.dim(1)?])?.slice_outer(0, t * q_dim)?.view_reshape(&[t, q_dim])?;
                         k_buf = k_scratch.view_reshape(&[t * k_scratch.shape.dim(1)?])?.slice_outer(0, t * kv_dim)?.view_reshape(&[t, kv_dim])?;
                         v_buf = v_scratch.view_reshape(&[t * v_scratch.shape.dim(1)?])?.slice_outer(0, t * kv_dim)?.view_reshape(&[t, kv_dim])?;
-                        b.split_qkv(&qkv_buf, q_dim, kv_dim, kv_dim, &mut q_buf, &mut k_buf, &mut v_buf)?;
+                        let mut q_3d_fused = q_buf.view_reshape(&[t, self.local_q_heads, hd])?;
+                        let eff_rope = if self.is_nope {
+                            let mut rc = self.rope_cfg.clone();
+                            rc.rotary_dim = 0;
+                            rc
+                        } else {
+                            self.rope_cfg.clone()
+                        };
+                        b.fused_qkv_norm_rope_cache(
+                            &qkv_buf,
+                            self.q_norm.as_ref(),
+                            self.k_norm.as_ref(),
+                            pos_t,
+                            slot_t,
+                            &eff_rope,
+                            rms_eps,
+                            self.attn_temp_tuning,
+                            kv_pool.kv_scale,
+                            self.local_q_heads,
+                            self.local_kv_heads,
+                            hd,
+                            &mut q_3d_fused,
+                            &mut kv_pool.k_caches[local_l],
+                            &mut kv_pool.v_caches[local_l],
+                        )?;
+                        did_fused_cache = true;
+                    } else {
+                        let elem_b = dt.size_bytes();
+                        let zero_copy_views = t == 1
+                            && !has_lora
+                            && ((q_dim * elem_b) & 15) == 0
+                            && ((kv_dim * elem_b) & 15) == 0;
+                        if zero_copy_views {
+                            let qkv_1d = qkv_buf.view_reshape(&[total_qkv])?;
+                            q_buf = qkv_1d.slice_outer(0, q_dim)?.view_reshape(&[1, q_dim])?;
+                            k_buf = qkv_1d.slice_outer(q_dim, q_dim + kv_dim)?.view_reshape(&[1, kv_dim])?;
+                            v_buf = qkv_1d.slice_outer(q_dim + kv_dim, total_qkv)?.view_reshape(&[1, kv_dim])?;
+                        } else {
+                            q_buf = q_scratch.view_reshape(&[t * q_scratch.shape.dim(1)?])?.slice_outer(0, t * q_dim)?.view_reshape(&[t, q_dim])?;
+                            k_buf = k_scratch.view_reshape(&[t * k_scratch.shape.dim(1)?])?.slice_outer(0, t * kv_dim)?.view_reshape(&[t, kv_dim])?;
+                            v_buf = v_scratch.view_reshape(&[t * v_scratch.shape.dim(1)?])?.slice_outer(0, t * kv_dim)?.view_reshape(&[t, kv_dim])?;
+                            b.split_qkv(&qkv_buf, q_dim, kv_dim, kv_dim, &mut q_buf, &mut k_buf, &mut v_buf)?;
+                        }
                     }
                 }
             }
@@ -1357,7 +1525,16 @@ impl StandardGqaLayer {
                 q_buf = q_scratch.view_reshape(&[t * q_scratch.shape.dim(1)?])?.slice_outer(0, t * q_dim)?.view_reshape(&[t, q_dim])?;
                 k_buf = k_scratch.view_reshape(&[t * k_scratch.shape.dim(1)?])?.slice_outer(0, t * kv_dim)?.view_reshape(&[t, kv_dim])?;
                 v_buf = v_scratch.view_reshape(&[t * v_scratch.shape.dim(1)?])?.slice_outer(0, t * kv_dim)?.view_reshape(&[t, kv_dim])?;
-                q.forward(b, tp_comm, norm_buf, &mut q_buf)?;
+                if self.q_has_interleaved_gate {
+                    let mut q2_buf = qkv_scratch
+                        .view_reshape(&[t * qkv_scratch.shape.dim(1)?])?
+                        .slice_outer(0, t * 2 * q_dim)?
+                        .view_reshape(&[t, 2 * q_dim])?;
+                    q.forward(b, tp_comm, norm_buf, &mut q2_buf)?;
+                    b.split_qgate_kv(&q2_buf, q_dim, hd, 0, &mut q_buf, &mut gate_buf, None, None)?;
+                } else {
+                    q.forward(b, tp_comm, norm_buf, &mut q_buf)?;
+                }
                 k.forward(b, tp_comm, norm_buf, &mut k_buf)?;
                 v.forward(b, tp_comm, norm_buf, &mut v_buf)?;
             }
@@ -1365,7 +1542,16 @@ impl StandardGqaLayer {
                 q_buf = q_scratch.view_reshape(&[t * q_scratch.shape.dim(1)?])?.slice_outer(0, t * q_dim)?.view_reshape(&[t, q_dim])?;
                 k_buf = k_scratch.view_reshape(&[t * k_scratch.shape.dim(1)?])?.slice_outer(0, t * kv_dim)?.view_reshape(&[t, kv_dim])?;
                 v_buf = v_scratch.view_reshape(&[t * v_scratch.shape.dim(1)?])?.slice_outer(0, t * kv_dim)?.view_reshape(&[t, kv_dim])?;
-                q.forward(b, tp_comm, norm_buf, &mut q_buf)?;
+                if self.q_has_interleaved_gate {
+                    let mut q2_buf = qkv_scratch
+                        .view_reshape(&[t * qkv_scratch.shape.dim(1)?])?
+                        .slice_outer(0, t * 2 * q_dim)?
+                        .view_reshape(&[t, 2 * q_dim])?;
+                    q.forward(b, tp_comm, norm_buf, &mut q2_buf)?;
+                    b.split_qgate_kv(&q2_buf, q_dim, hd, 0, &mut q_buf, &mut gate_buf, None, None)?;
+                } else {
+                    q.forward(b, tp_comm, norm_buf, &mut q_buf)?;
+                }
                 k.forward(b, tp_comm, norm_buf, &mut k_buf)?;
                 b.copy_tensor(&k_buf, &mut v_buf)?;
             }
@@ -1373,7 +1559,16 @@ impl StandardGqaLayer {
                 q_buf = q_scratch.view_reshape(&[t * q_scratch.shape.dim(1)?])?.slice_outer(0, t * q_dim)?.view_reshape(&[t, q_dim])?;
                 k_buf = k_scratch.view_reshape(&[t * k_scratch.shape.dim(1)?])?.slice_outer(0, t * kv_dim)?.view_reshape(&[t, kv_dim])?;
                 v_buf = v_scratch.view_reshape(&[t * v_scratch.shape.dim(1)?])?.slice_outer(0, t * kv_dim)?.view_reshape(&[t, kv_dim])?;
-                q.forward(b, tp_comm, norm_buf, &mut q_buf)?;
+                if self.q_has_interleaved_gate {
+                    let mut q2_buf = qkv_scratch
+                        .view_reshape(&[t * qkv_scratch.shape.dim(1)?])?
+                        .slice_outer(0, t * 2 * q_dim)?
+                        .view_reshape(&[t, 2 * q_dim])?;
+                    q.forward(b, tp_comm, norm_buf, &mut q2_buf)?;
+                    b.split_qgate_kv(&q2_buf, q_dim, hd, 0, &mut q_buf, &mut gate_buf, None, None)?;
+                } else {
+                    q.forward(b, tp_comm, norm_buf, &mut q_buf)?;
+                }
             }
         }
 
@@ -1644,20 +1839,34 @@ impl StandardGqaLayer {
             }
         }
 
-        // Qwen3.5/3.6/3.8 optional output sigmoid gate: out *= sigmoid(q_gate_proj(x))
-        let o_in = if let Some(glin) = &self.q_gate_proj {
-            let mut gate_t = b.alloc(Shape::new(&[t, q_dim])?, dt)?;
-            glin.forward(b, tp_comm, norm_buf, &mut gate_t)?;
-            let ab = b.copy_to_host(&attn_out)?;
-            let gb = b.copy_to_host(&gate_t)?;
-            let mut gated = vec![0u8; ab.len()];
-            for i in 0..t * q_dim {
-                let av = read_f32_elem(&ab, i, dt);
-                let gv = read_f32_elem(&gb, i, dt);
-                let sig = 1.0 / (1.0 + (-gv).exp());
-                write_f32_elem(&mut gated, i, dt, av * sig);
+        // Qwen3.5/3.6/3.8 optional output sigmoid gate: out *= sigmoid(gate)
+        let apply_sigmoid_mul = |attn: &Tensor, gate: &Tensor| -> Result<Tensor> {
+            let mut gated_t = attn_gated_scratch
+                .view_reshape(&[t * attn_gated_scratch.shape.dim(1)?])?
+                .slice_outer(0, t * q_dim)?
+                .view_reshape(&[t, q_dim])?;
+            match b.inkling2_sigmoid_mul(attn, gate, &mut gated_t) {
+                Ok(()) => Ok(gated_t),
+                Err(RinferError::Unsupported(_)) => {
+                    let ab = b.copy_to_host(attn)?;
+                    let gb = b.copy_to_host(gate)?;
+                    let mut gated = vec![0u8; ab.len()];
+                    for i in 0..t * q_dim {
+                        let av = read_f32_elem(&ab, i, dt);
+                        let gv = read_f32_elem(&gb, i, dt);
+                        let sig = 1.0 / (1.0 + (-gv).exp());
+                        write_f32_elem(&mut gated, i, dt, av * sig);
+                    }
+                    b.from_host_bytes(&gated, Shape::new(&[t, q_dim])?, dt)
+                }
+                Err(e) => Err(e),
             }
-            b.from_host_bytes(&gated, Shape::new(&[t, q_dim])?, dt)?
+        };
+        let o_in = if self.q_has_interleaved_gate {
+            apply_sigmoid_mul(&attn_out, &gate_buf)?
+        } else if let Some(glin) = &self.q_gate_proj {
+            glin.forward(b, tp_comm, norm_buf, &mut gate_buf)?;
+            apply_sigmoid_mul(&attn_out, &gate_buf)?
         } else {
             attn_out
         };
@@ -1919,9 +2128,8 @@ impl DecoderTransformer {
                         (g.attn_temp_tuning.is_none()
                             || (!g.kv_shared && g.head_dim <= 256 && matches!(g.qkv, QkvProj::Fused(_))))
                             && g.attention_sinks.is_none()
-                            && g.q_gate_proj.is_none()
                     }
-                    TokenMixer::Mla(_) => true,
+                    TokenMixer::Mla(_) | TokenMixer::GatedDeltaNet(_) => true,
                     _ => false,
                 };
                 let ch_ok = match &l.channel_mixer {
@@ -1979,6 +2187,7 @@ impl DecoderTransformer {
                 self.max_kv_dim,
                 inter_local,
                 self.config.vocab_size,
+                self.gdn_dims,
                 dt,
             ),
             None => true,
@@ -2000,6 +2209,7 @@ impl DecoderTransformer {
                 self.max_kv_dim,
                 inter_local,
                 self.config.vocab_size,
+                self.gdn_dims,
                 dt,
             )?);
         }
@@ -2091,6 +2301,41 @@ impl DecoderTransformer {
             None
         };
 
+        let mut gdn_guard = if let Some(ref pool_mx) = self.gdn_pool {
+            Some(pool_mx.lock().map_err(|_| {
+                RinferError::BackendError("GdnStatePool mutex poisoned".into())
+            })?)
+        } else {
+            None
+        };
+        let (gdn_p_slots_t, gdn_d_slots_t) = if let Some(ref mut gdn_pool) = gdn_guard {
+            let ps_t = if p_toks > 0 && !batch.prefill_seq_ids.is_empty() {
+                let mut slots = Vec::with_capacity(batch.prefill_seq_ids.len());
+                for &sid in &batch.prefill_seq_ids {
+                    slots.push(gdn_pool.alloc_or_get_slot(sid, b)?);
+                }
+                let mut st = sp.gdn_p_slots_buf.slice_outer(0, slots.len())?;
+                b.write_host_bytes_unsynced(&mut st, bytemuck::cast_slice(&slots))?;
+                Some(st)
+            } else {
+                None
+            };
+            let ds_t = if d_seqs > 0 && batch.decode_seq_ids.len() == d_seqs {
+                let mut slots = Vec::with_capacity(d_seqs);
+                for &sid in &batch.decode_seq_ids {
+                    slots.push(gdn_pool.alloc_or_get_slot(sid, b)?);
+                }
+                let mut st = sp.gdn_d_slots_buf.slice_outer(0, slots.len())?;
+                b.write_host_bytes_unsynced(&mut st, bytemuck::cast_slice(&slots))?;
+                Some(st)
+            } else {
+                None
+            };
+            (ps_t, ds_t)
+        } else {
+            (None, None)
+        };
+
         let use_graph = matches!(mode, ForwardOutMode::Logits | ForwardOutMode::GreedyIds)
             && self.is_cuda_graph_eligible(batch);
         let graph_key = if use_graph {
@@ -2160,8 +2405,14 @@ impl DecoderTransformer {
         let mut q_buf = sp.q_buf.slice_outer(0, t)?;
         let mut k_buf = sp.k_buf.slice_outer(0, t)?;
         let mut v_buf = sp.v_buf.slice_outer(0, t)?;
+        let mut q_gate_buf = sp.q_gate_buf.slice_outer(0, t)?;
         let mut attn_out = sp.attn_out.slice_outer(0, t)?;
+        let mut attn_gated = sp.attn_gated.slice_outer(0, t)?;
         let mut proj_out = sp.proj_out.slice_outer(0, t)?;
+        let mut gdn_qkvz_buf = sp.gdn_qkvz_buf.slice_outer(0, t)?;
+        let mut gdn_ab_buf = sp.gdn_ab_buf.slice_outer(0, t)?;
+        let mut gdn_conv_out_buf = sp.gdn_conv_out_buf.slice_outer(0, t)?;
+        let mut gdn_val_buf = sp.gdn_val_buf.slice_outer(0, t)?;
         let mut gate_up_buf = sp.gate_up_buf.slice_outer(0, t)?;
         let mut gate_tmp = sp.gate_tmp.slice_outer(0, t)?;
         let mut up_tmp = sp.up_tmp.slice_outer(0, t)?;
@@ -2218,7 +2469,9 @@ impl DecoderTransformer {
                     &mut q_buf,
                     &mut k_buf,
                     &mut v_buf,
+                    &mut q_gate_buf,
                     &mut attn_out,
+                    &mut attn_gated,
                     &mut proj_out,
                     &lora_reg,
                 )?,
@@ -2241,7 +2494,16 @@ impl DecoderTransformer {
                     &norm_buf,
                     batch,
                     local_l,
+                    self.gdn_layer_indices[local_l].unwrap(),
+                    gdn_guard.as_mut().unwrap(),
                     kv_pool,
+                    &mut gdn_qkvz_buf,
+                    &mut gdn_ab_buf,
+                    &mut gdn_conv_out_buf,
+                    &mut gdn_val_buf,
+                    gdn_p_slots_t.as_ref(),
+                    prefill_meta.as_ref().map(|(qsl, _, _)| qsl),
+                    gdn_d_slots_t.as_ref(),
                     &mut proj_out,
                 )?,
                 TokenMixer::LightningLinear(light) => light.forward(

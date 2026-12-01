@@ -517,8 +517,13 @@ impl ModelConfig {
         };
         let is_gemma2_or_3 = matches!(family, ArchitectureFamily::Gemma2 | ArchitectureFamily::Gemma3);
         let use_gemma4_norms = family == ArchitectureFamily::Gemma4;
-        // Gemma 2 & Gemma 3 center norm weights at 0 (adding +1.0); Gemma 4 uses standard weight scale 1.0 (offset 0.0)
-        let rms_norm_offset = if is_gemma2_or_3 { 1.0 } else { 0.0 };
+        // Gemma 2, Gemma 3, and Qwen3.5/3.8/Next center RMSNorm weights at 0 (+1.0 offset);
+        // Gemma 4 uses standard weight scale 1.0 (offset 0.0).
+        let rms_norm_offset = if is_gemma2_or_3 || family == ArchitectureFamily::Qwen3Next {
+            1.0
+        } else {
+            0.0
+        };
 
         let use_qk_norm = matches!(
             family,

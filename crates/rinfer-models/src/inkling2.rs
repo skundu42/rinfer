@@ -75,6 +75,7 @@ pub enum Inkling2ExpertsWeights {
         w2_qdata: Tensor,
         w2_scales: Tensor,
         w2_expert_scales: Tensor,
+        marlin_packed: bool,
     },
     MxFp8 {
         w13_fp8: Tensor,
@@ -82,6 +83,53 @@ pub enum Inkling2ExpertsWeights {
         w2_fp8: Tensor,
         w2_scales: Tensor,
     },
+}
+
+fn concat_rows(backend: &dyn ComputeBackend, tensors: &[Tensor], cols: usize) -> Result<Tensor> {
+    let dt = tensors[0].dtype;
+    let mut total_rows = 0usize;
+    for t in tensors {
+        total_rows += t.shape.dim(0)?;
+    }
+    let mut bytes = Vec::with_capacity(total_rows * cols * dt.size_bytes());
+    for t in tensors {
+        bytes.extend_from_slice(&backend.copy_to_host(t)?);
+    }
+    backend.from_host_bytes(&bytes, Shape::new(&[total_rows, cols])?, dt)
+}
+
+fn build_nvfp4_experts(
+    backend: &dyn ComputeBackend,
+    w13_qdata: Tensor,
+    w13_scales: Tensor,
+    w13_expert_scales: Tensor,
+    w2_qdata: Tensor,
+    w2_scales: Tensor,
+    w2_expert_scales: Tensor,
+) -> Result<Inkling2ExpertsWeights> {
+    if let (Some((p13, s13)), Some((p2, s2))) = (
+        backend.inkling2_repack_nvfp4(&w13_qdata, &w13_scales)?,
+        backend.inkling2_repack_nvfp4(&w2_qdata, &w2_scales)?,
+    ) {
+        return Ok(Inkling2ExpertsWeights::NvFp4 {
+            w13_qdata: p13,
+            w13_scales: s13,
+            w13_expert_scales,
+            w2_qdata: p2,
+            w2_scales: s2,
+            w2_expert_scales,
+            marlin_packed: true,
+        });
+    }
+    Ok(Inkling2ExpertsWeights::NvFp4 {
+        w13_qdata,
+        w13_scales,
+        w13_expert_scales,
+        w2_qdata,
+        w2_scales,
+        w2_expert_scales,
+        marlin_packed: false,
+    })
 }
 
 pub struct Inkling2MessageGateWeights {
@@ -127,13 +175,9 @@ pub struct Inkling2LayerWeights {
     pub mlp_res_query: Tensor,          // [1, H] F32
     pub attn_norm: Inkling2AttnNormWeights,
     pub mlp_norm: Tensor,
-    pub wq_du: Tensor,
-    pub wk_dv: Tensor,
-    pub wv_dv: Tensor,
+    pub wqgrs: Tensor, // fused [2*q_dim + h_q*d_rel + h_q, H]
+    pub wkv: Tensor,   // fused [2*kv_dim, H]
     pub wo_ud: Tensor,
-    pub gate_attn: Tensor,
-    pub attn_sink_proj: Tensor,
-    pub wr_du: Tensor,
     pub rel_logits_proj_t: Tensor, // [rel_extent, d_rel] F32
     pub q_l2_clip_scale: Tensor,   // [H_q, D]
     pub rel_l2_clip_scale: Tensor, // [H_q, d_rel]
@@ -264,12 +308,8 @@ struct Inkling2Scratchpad {
     k_res_dt: Tensor,
     v_res_dt: Tensor,
 
-    mg_norm_h: Tensor,
-    mg_norm_m: Tensor,
     mg_cat: Tensor,
     mg_down: Tensor,
-    mg_forget: Tensor,
-    mg_gain: Tensor,
 
     q_in: Tensor,
     k_in: Tensor,
@@ -277,6 +317,9 @@ struct Inkling2Scratchpad {
     q_proj: Tensor,
     k_proj: Tensor,
     v_proj: Tensor,
+    qgrs_out: Tensor,
+    kv_out: Tensor,
+    gate_proj: Tensor,
     k_conv: Tensor,
     v_conv: Tensor,
     dyn_k_w: Tensor,
@@ -323,8 +366,11 @@ impl Inkling2Scratchpad {
         let h_q = config.num_attention_heads;
         let h_kv = config.num_key_value_heads;
         let d = config.head_dim;
-        let q_dim = h_q * d;
-        let kv_dim = h_kv * d;
+        let q_dim = (h_q * d).max(ic.swa_num_attention_heads * ic.swa_head_dim);
+        let kv_dim = (h_kv * d).max(ic.swa_num_key_value_heads * ic.swa_head_dim);
+        let h_q_max = h_q.max(ic.swa_num_attention_heads);
+        let h_kv_max = h_kv.max(ic.swa_num_key_value_heads);
+        let qgrs_dim = 2 * q_dim + h_q_max * ic.d_rel + h_q_max;
         let n_e = config.num_experts;
         let top_k = config.num_experts_per_tok;
         let inter = config.moe_intermediate_size.unwrap_or(config.intermediate_size);
@@ -380,24 +426,23 @@ impl Inkling2Scratchpad {
             q_res_dt: backend.alloc(Shape::new(&[cap_t, h])?, dt)?,
             k_res_dt: backend.alloc(Shape::new(&[cap_t, h])?, dt)?,
             v_res_dt: backend.alloc(Shape::new(&[cap_t, h])?, dt)?,
-            mg_norm_h: backend.alloc(Shape::new(&[cap_t, h])?, dt)?,
-            mg_norm_m: backend.alloc(Shape::new(&[cap_t, h])?, dt)?,
             mg_cat: backend.alloc(Shape::new(&[cap_t, 2 * h])?, dt)?,
             mg_down: backend.alloc(Shape::new(&[cap_t, ic.loop_gate_rank])?, dt)?,
-            mg_forget: backend.alloc(Shape::new(&[cap_t, h])?, dt)?,
-            mg_gain: backend.alloc(Shape::new(&[cap_t, h])?, dt)?,
             q_in: backend.alloc(Shape::new(&[cap_t, h])?, dt)?,
             k_in: backend.alloc(Shape::new(&[cap_t, h])?, dt)?,
             v_in: backend.alloc(Shape::new(&[cap_t, h])?, dt)?,
             q_proj: backend.alloc(Shape::new(&[cap_t, q_dim])?, dt)?,
             k_proj: backend.alloc(Shape::new(&[cap_t, kv_dim])?, dt)?,
             v_proj: backend.alloc(Shape::new(&[cap_t, kv_dim])?, dt)?,
+            qgrs_out: backend.alloc(Shape::new(&[cap_t, qgrs_dim])?, dt)?,
+            kv_out: backend.alloc(Shape::new(&[cap_t, 2 * kv_dim])?, dt)?,
+            gate_proj: backend.alloc(Shape::new(&[cap_t, q_dim])?, dt)?,
             k_conv: backend.alloc(Shape::new(&[cap_t, kv_dim])?, dt)?,
             v_conv: backend.alloc(Shape::new(&[cap_t, kv_dim])?, dt)?,
-            dyn_k_w: backend.alloc(Shape::new(&[cap_t, h_kv * k_conv])?, dt)?,
-            dyn_v_w: backend.alloc(Shape::new(&[cap_t, h_kv * k_conv])?, dt)?,
-            rel_states: backend.alloc(Shape::new(&[cap_t, h_q * ic.d_rel])?, dt)?,
-            sinks: backend.alloc(Shape::new(&[cap_t, h_q])?, dt)?,
+            dyn_k_w: backend.alloc(Shape::new(&[cap_t, h_kv_max * k_conv])?, dt)?,
+            dyn_v_w: backend.alloc(Shape::new(&[cap_t, h_kv_max * k_conv])?, dt)?,
+            rel_states: backend.alloc(Shape::new(&[cap_t, h_q_max * ic.d_rel])?, dt)?,
+            sinks: backend.alloc(Shape::new(&[cap_t, h_q_max])?, dt)?,
             attn_out: backend.alloc(Shape::new(&[cap_t, q_dim])?, dt)?,
             gated_out: backend.alloc(Shape::new(&[cap_t, q_dim])?, dt)?,
             o_proj: backend.alloc(Shape::new(&[cap_t, h])?, dt)?,
@@ -407,7 +452,7 @@ impl Inkling2Scratchpad {
             router_logits: backend.alloc(Shape::new(&[cap_t, n_e])?, DType::F32)?,
             expert_ids: backend.alloc(Shape::new(&[cap_t, top_k])?, DType::U32)?,
             expert_weights: backend.alloc(Shape::new(&[cap_t, top_k])?, DType::F32)?,
-            moe_inter: backend.alloc(Shape::new(&[cap_t * top_k, inter])?, DType::F32)?,
+            moe_inter: backend.alloc(Shape::new(&[cap_t * top_k, inter])?, DType::F16)?,
             moe_out: backend.alloc(Shape::new(&[cap_t, h])?, dt)?,
             post_mlp_conv: backend.alloc(Shape::new(&[cap_t, h])?, dt)?,
             last_hidden: backend.alloc(Shape::new(&[cap_out, h])?, dt)?,
@@ -631,6 +676,8 @@ impl Inkling2LoopModel {
             let gate_attn = load_cast_tensor(source, &format!("{lp}.attn.gate_attn.weight"), dt, backend.as_ref())?;
             let attn_sink_proj = load_cast_tensor(source, &format!("{lp}.attn.attn_sink_proj.weight"), dt, backend.as_ref())?;
             let wr_du = load_cast_tensor(source, &format!("{lp}.attn.wr_du.weight"), dt, backend.as_ref())?;
+            let wqgrs = concat_rows(backend.as_ref(), &[wq_du, gate_attn, wr_du, attn_sink_proj], h)?;
+            let wkv = concat_rows(backend.as_ref(), &[wk_dv, wv_dv], h)?;
             let rel_logits_proj_t = load_cast_2d_transpose_f32(
                 source,
                 &format!("{lp}.attn.rel_logits_proj.proj"),
@@ -747,14 +794,15 @@ impl Inkling2LoopModel {
                     DType::F32,
                 )?;
 
-                Inkling2ExpertsWeights::NvFp4 {
+                build_nvfp4_experts(
+                    backend.as_ref(),
                     w13_qdata,
                     w13_scales,
                     w13_expert_scales,
                     w2_qdata,
                     w2_scales,
                     w2_expert_scales,
-                }
+                )?
             } else {
                 Inkling2ExpertsWeights::MxFp8 {
                     w13_fp8: source.load_tensor(&format!("{lp}.mlp.experts.w13_weight"), backend.as_ref())?,
@@ -786,13 +834,9 @@ impl Inkling2LoopModel {
                 mlp_res_query,
                 attn_norm,
                 mlp_norm,
-                wq_du,
-                wk_dv,
-                wv_dv,
+                wqgrs,
+                wkv,
                 wo_ud,
-                gate_attn,
-                attn_sink_proj,
-                wr_du,
                 rel_logits_proj_t,
                 q_l2_clip_scale,
                 rel_l2_clip_scale,
@@ -960,6 +1004,8 @@ impl Inkling2LoopModel {
             let gate_attn = make_tensor(&[q_dim, h], dt, 0.1, &mut next_f32)?;
             let attn_sink_proj = make_tensor(&[num_heads, h], dt, 0.1, &mut next_f32)?;
             let wr_du = make_tensor(&[num_heads * icfg.d_rel, h], dt, 0.1, &mut next_f32)?;
+            let wqgrs = concat_rows(backend.as_ref(), &[wq_du, gate_attn, wr_du, attn_sink_proj], h)?;
+            let wkv = concat_rows(backend.as_ref(), &[wk_dv, wv_dv], h)?;
             let rel_logits_proj_t =
                 make_tensor(&[icfg.rel_extent, icfg.d_rel], DType::F32, 0.1, &mut next_f32)?;
             let q_l2_clip_scale = make_tensor(&[num_heads, head_dim], dt, 0.5, &mut next_f32)?;
@@ -992,14 +1038,15 @@ impl Inkling2LoopModel {
             let gate_bias = make_tensor(&[n_e], DType::F32, 0.05, &mut next_f32)?;
 
             let experts = if l < switch_mxfp8_at {
-                Inkling2ExpertsWeights::NvFp4 {
-                    w13_qdata: make_u8_nibble(&[n_e, 2 * inter, h / 2], &mut next_f32)?,
-                    w13_scales: make_f8_scales(&[n_e, 2 * inter, h / 16], &mut next_f32)?,
-                    w13_expert_scales: make_tensor(&[n_e], DType::F32, 0.25, &mut next_f32)?,
-                    w2_qdata: make_u8_nibble(&[n_e, h, inter / 2], &mut next_f32)?,
-                    w2_scales: make_f8_scales(&[n_e, h, inter / 16], &mut next_f32)?,
-                    w2_expert_scales: make_tensor(&[n_e], DType::F32, 0.25, &mut next_f32)?,
-                }
+                build_nvfp4_experts(
+                    backend.as_ref(),
+                    make_u8_nibble(&[n_e, 2 * inter, h / 2], &mut next_f32)?,
+                    make_f8_scales(&[n_e, 2 * inter, h / 16], &mut next_f32)?,
+                    make_tensor(&[n_e], DType::F32, 0.25, &mut next_f32)?,
+                    make_u8_nibble(&[n_e, h, inter / 2], &mut next_f32)?,
+                    make_f8_scales(&[n_e, h, inter / 16], &mut next_f32)?,
+                    make_tensor(&[n_e], DType::F32, 0.25, &mut next_f32)?,
+                )?
             } else {
                 Inkling2ExpertsWeights::MxFp8 {
                     w13_fp8: make_mxfp8(&[n_e, 2 * inter, h], &mut next_f32)?,
@@ -1038,13 +1085,9 @@ impl Inkling2LoopModel {
                 mlp_res_query,
                 attn_norm,
                 mlp_norm,
-                wq_du,
-                wk_dv,
-                wv_dv,
+                wqgrs,
+                wkv,
                 wo_ud,
-                gate_attn,
-                attn_sink_proj,
-                wr_du,
                 rel_logits_proj_t,
                 q_l2_clip_scale,
                 rel_l2_clip_scale,
@@ -1101,6 +1144,13 @@ impl Inkling2LoopModel {
         }
     }
 
+    fn view_prefix_2d(buf: &Tensor, rows: usize, cols: usize) -> Result<Tensor> {
+        let total = rows * cols;
+        buf.view_reshape(&[buf.numel()])?
+            .slice_outer(0, total)?
+            .view_reshape(&[rows, cols])
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn apply_message_gate(
         backend: &dyn ComputeBackend,
@@ -1109,27 +1159,22 @@ impl Inkling2LoopModel {
         gate: &Inkling2MessageGateWeights,
         t: usize,
         eps: f32,
-        mg_norm_h: &mut Tensor,
-        mg_norm_m: &mut Tensor,
         mg_cat: &mut Tensor,
         mg_down: &mut Tensor,
-        mg_forget: &mut Tensor,
-        mg_gain: &mut Tensor,
         out_f32: &mut Tensor,
     ) -> Result<()> {
-        let mut nh = mg_norm_h.slice_outer(0, t)?;
-        let mut nm = mg_norm_m.slice_outer(0, t)?;
         let mut cat = mg_cat.slice_outer(0, t)?;
         let mut down = mg_down.slice_outer(0, t)?;
-        let mut fg = mg_forget.slice_outer(0, t)?;
-        let mut gn = mg_gain.slice_outer(0, t)?;
-        backend.inkling2_unweighted_rmsnorm(h_f32, eps, &mut nh)?;
-        backend.inkling2_unweighted_rmsnorm(msg_f32, eps, &mut nm)?;
-        backend.concat_last_dim(&nh, &nm, &mut cat)?;
+        backend.inkling2_dual_rmsnorm_concat(h_f32, msg_f32, eps, &mut cat)?;
         backend.matmul(&cat, &gate.down_weight, &mut down)?;
-        backend.matmul(&down, &gate.forget_weight, &mut fg)?;
-        backend.matmul(&down, &gate.gain_weight, &mut gn)?;
-        backend.inkling2_message_gate(h_f32, msg_f32, &fg, &gn, out_f32)
+        backend.inkling2_fused_fg_message_gate(
+            h_f32,
+            msg_f32,
+            &down,
+            &gate.forget_weight,
+            &gate.gain_weight,
+            out_f32,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1205,26 +1250,21 @@ impl Inkling2LoopModel {
                 let mut vf = sp.mlp_gate_f32.slice_outer(0, t)?;
                 Self::apply_message_gate(
                     b, &res_view, msg_q.as_ref().unwrap(), &ctrls.q_gate, t, eps,
-                    &mut sp.mg_norm_h, &mut sp.mg_norm_m, &mut sp.mg_cat,
-                    &mut sp.mg_down, &mut sp.mg_forget, &mut sp.mg_gain, &mut qf,
+                    &mut sp.mg_cat, &mut sp.mg_down, &mut qf,
                 )?;
                 Self::apply_message_gate(
                     b, &res_view, msg_k.as_ref().unwrap(), &ctrls.k_gate, t, eps,
-                    &mut sp.mg_norm_h, &mut sp.mg_norm_m, &mut sp.mg_cat,
-                    &mut sp.mg_down, &mut sp.mg_forget, &mut sp.mg_gain, &mut kf,
+                    &mut sp.mg_cat, &mut sp.mg_down, &mut kf,
                 )?;
                 Self::apply_message_gate(
                     b, &res_view, msg_v.as_ref().unwrap(), &ctrls.v_gate, t, eps,
-                    &mut sp.mg_norm_h, &mut sp.mg_norm_m, &mut sp.mg_cat,
-                    &mut sp.mg_down, &mut sp.mg_forget, &mut sp.mg_gain, &mut vf,
+                    &mut sp.mg_cat, &mut sp.mg_down, &mut vf,
                 )?;
                 b.rmsnorm(&qf, norm_w, eps, 0.0, &mut q_in_t)?;
                 b.rmsnorm(&kf, norm_w, eps, 0.0, &mut k_in_t)?;
                 b.rmsnorm(&vf, norm_w, eps, 0.0, &mut v_in_t)?;
             } else {
                 b.rmsnorm(&res_view, norm_w, eps, 0.0, &mut q_in_t)?;
-                b.copy_tensor(&q_in_t, &mut k_in_t)?;
-                b.copy_tensor(&q_in_t, &mut v_in_t)?;
             }
         } else {
             let (qn, kn, vn) = match &layer.attn_norm {
@@ -1256,18 +1296,15 @@ impl Inkling2LoopModel {
                 let mut vf = sp.v_gate_f32.slice_outer(0, t)?;
                 Self::apply_message_gate(
                     b, &qh, msg_q.as_ref().unwrap(), &ctrls.q_gate, t, eps,
-                    &mut sp.mg_norm_h, &mut sp.mg_norm_m, &mut sp.mg_cat,
-                    &mut sp.mg_down, &mut sp.mg_forget, &mut sp.mg_gain, &mut qf,
+                    &mut sp.mg_cat, &mut sp.mg_down, &mut qf,
                 )?;
                 Self::apply_message_gate(
                     b, &kh, msg_k.as_ref().unwrap(), &ctrls.k_gate, t, eps,
-                    &mut sp.mg_norm_h, &mut sp.mg_norm_m, &mut sp.mg_cat,
-                    &mut sp.mg_down, &mut sp.mg_forget, &mut sp.mg_gain, &mut kf,
+                    &mut sp.mg_cat, &mut sp.mg_down, &mut kf,
                 )?;
                 Self::apply_message_gate(
                     b, &vh, msg_v.as_ref().unwrap(), &ctrls.v_gate, t, eps,
-                    &mut sp.mg_norm_h, &mut sp.mg_norm_m, &mut sp.mg_cat,
-                    &mut sp.mg_down, &mut sp.mg_forget, &mut sp.mg_gain, &mut vf,
+                    &mut sp.mg_cat, &mut sp.mg_down, &mut vf,
                 )?;
                 b.rmsnorm(&qf, qn, eps, 0.0, &mut q_in_t)?;
                 b.rmsnorm(&kf, kn, eps, 0.0, &mut k_in_t)?;
@@ -1279,18 +1316,35 @@ impl Inkling2LoopModel {
             }
         }
 
-        // Q projection + L2 clip (+ log scale on full layers)
-        let mut q_proj_t = sp.q_proj.slice_outer(0, t)?;
-        b.matmul(&q_in_t, &layer.wq_du, &mut q_proj_t)?;
-        let mut q_heads_t = q_proj_t.view_reshape(&[t, layer.num_heads, layer.head_dim])?;
-        b.inkling2_l2_clip_scale(
-            &mut q_heads_t,
-            Some(&layer.q_l2_clip_scale),
+        // Fused Q + gate_attn + rel_states + sinks projection, split + L2 clip
+        let q_dim = layer.num_heads * layer.head_dim;
+        let kv_dim = layer.num_kv_heads * layer.head_dim;
+        let qgrs_dim = 2 * q_dim + layer.num_heads * self.icfg.d_rel + layer.num_heads;
+        let mut qgrs_t = Self::view_prefix_2d(&sp.qgrs_out, t, qgrs_dim)?;
+        b.matmul(&q_in_t, &layer.wqgrs, &mut qgrs_t)?;
+        let mut q_proj_t = Self::view_prefix_2d(&sp.q_proj, t, q_dim)?;
+        let mut gate_proj_t = Self::view_prefix_2d(&sp.gate_proj, t, q_dim)?;
+        let mut rel_t = Self::view_prefix_2d(&sp.rel_states, t, layer.num_heads * self.icfg.d_rel)?;
+        let mut sinks_t = Self::view_prefix_2d(&sp.sinks, t, layer.num_heads)?;
+        b.inkling2_split_qgrs_l2_clip(
+            &qgrs_t,
+            &layer.q_l2_clip_scale,
+            &layer.rel_l2_clip_scale,
             if !layer.is_sliding { Some(positions_t) } else { None },
+            layer.num_heads,
+            layer.head_dim,
+            self.icfg.d_rel,
             self.icfg.qk_l2_clip_threshold,
+            self.icfg.rel_l2_clip_threshold,
             self.icfg.log_scaling_alpha,
             self.icfg.log_scaling_n_floor,
+            &mut q_proj_t,
+            &mut gate_proj_t,
+            &mut rel_t,
+            &mut sinks_t,
         )?;
+        let q_heads_t = q_proj_t.view_reshape(&[t, layer.num_heads, layer.head_dim])?;
+        let rel_heads = rel_t.view_reshape(&[t, layer.num_heads, self.icfg.d_rel])?;
 
         // Helper closure to run sconv (static or dynamic) for ragged prefill + decode
         let run_kv_sconv = |in_hidden: &Tensor,
@@ -1332,7 +1386,7 @@ impl Inkling2LoopModel {
                     }
                 }
                 Inkling2ShortConvWeights::Dynamic { static_w, weight_proj } => {
-                    let mut dw = dyn_buf.slice_outer(0, t)?;
+                    let mut dw = Self::view_prefix_2d(dyn_buf, t, layer.num_kv_heads * k_sz)?;
                     b.matmul(in_hidden, weight_proj, &mut dw)?;
                     let dw3 = dw.view_reshape(&[t, layer.num_kv_heads, k_sz])?;
                     if p_toks > 0 {
@@ -1374,12 +1428,33 @@ impl Inkling2LoopModel {
             Ok(())
         };
 
-        // K projection + conv + L2 clip
-        let mut k_proj_t = sp.k_proj.slice_outer(0, t)?;
-        b.matmul(&k_in_t, &layer.wk_dv, &mut k_proj_t)?;
-        let mut k_conv_t = sp.k_conv.slice_outer(0, t)?;
+        // K & V projections (fused matmul + split on sliding non-message; separate sliced weights on full/message)
+        let mut k_proj_t = Self::view_prefix_2d(&sp.k_proj, t, kv_dim)?;
+        let mut v_proj_t = Self::view_prefix_2d(&sp.v_proj, t, kv_dim)?;
+        let (k_in_eff, v_in_eff) = if layer.is_sliding && !has_msg {
+            let mut kv_out_t = Self::view_prefix_2d(&sp.kv_out, t, 2 * kv_dim)?;
+            b.matmul(&q_in_t, &layer.wkv, &mut kv_out_t)?;
+            b.split_qgate_kv(
+                &kv_out_t,
+                0,
+                1,
+                kv_dim,
+                &mut sp.attn_out,
+                &mut sp.o_proj,
+                Some(&mut k_proj_t),
+                Some(&mut v_proj_t),
+            )?;
+            (&q_in_t, &q_in_t)
+        } else {
+            let wk = layer.wkv.slice_outer(0, kv_dim)?;
+            let wv = layer.wkv.slice_outer(kv_dim, 2 * kv_dim)?;
+            b.matmul(&k_in_t, &wk, &mut k_proj_t)?;
+            b.matmul(&v_in_t, &wv, &mut v_proj_t)?;
+            (&k_in_t, &v_in_t)
+        };
+        let mut k_conv_t = Self::view_prefix_2d(&sp.k_conv, t, kv_dim)?;
         run_kv_sconv(
-            &k_in_t,
+            k_in_eff,
             &k_proj_t,
             &layer.k_sconv,
             &mut conv_pool.k_pools[cache_layer_idx],
@@ -1396,12 +1471,9 @@ impl Inkling2LoopModel {
             1.0,
         )?;
 
-        // V projection + conv + unweighted RMSNorm
-        let mut v_proj_t = sp.v_proj.slice_outer(0, t)?;
-        b.matmul(&v_in_t, &layer.wv_dv, &mut v_proj_t)?;
-        let mut v_conv_t = sp.v_conv.slice_outer(0, t)?;
+        let mut v_conv_t = Self::view_prefix_2d(&sp.v_conv, t, kv_dim)?;
         run_kv_sconv(
-            &v_in_t,
+            v_in_eff,
             &v_proj_t,
             &layer.v_sconv,
             &mut conv_pool.v_pools[cache_layer_idx],
@@ -1423,23 +1495,8 @@ impl Inkling2LoopModel {
             None,
         )?;
 
-        // Relative position bias states & attention sinks
-        let mut rel_t = sp.rel_states.slice_outer(0, t)?;
-        b.matmul(&q_in_t, &layer.wr_du, &mut rel_t)?;
-        let mut rel_heads = rel_t.view_reshape(&[t, layer.num_heads, self.icfg.d_rel])?;
-        b.inkling2_l2_clip_scale(
-            &mut rel_heads,
-            Some(&layer.rel_l2_clip_scale),
-            if !layer.is_sliding { Some(positions_t) } else { None },
-            self.icfg.rel_l2_clip_threshold,
-            self.icfg.log_scaling_alpha,
-            self.icfg.log_scaling_n_floor,
-        )?;
-        let mut sinks_t = sp.sinks.slice_outer(0, t)?;
-        b.matmul(&q_in_t, &layer.attn_sink_proj, &mut sinks_t)?;
-
         // Attention
-        let attn_out_t = sp.attn_out.slice_outer(0, t)?;
+        let attn_out_t = Self::view_prefix_2d(&sp.attn_out, t, q_dim)?;
         let attn_heads_t = attn_out_t.view_reshape(&[t, layer.num_heads, layer.head_dim])?;
         let sw = if layer.is_sliding {
             Some(self.icfg.sliding_window_size)
@@ -1489,11 +1546,9 @@ impl Inkling2LoopModel {
             )?;
         }
 
-        // Gated output projection + post_attention_convolution
-        let mut gate_out_t = sp.q_proj.slice_outer(0, t)?; // safe reuse of q_proj
-        b.matmul(&q_in_t, &layer.gate_attn, &mut gate_out_t)?;
-        let mut gated_t = sp.gated_out.slice_outer(0, t)?;
-        b.inkling2_sigmoid_mul(&attn_out_t, &gate_out_t, &mut gated_t)?;
+        // Gated output projection + post_attention_convolution (gate_proj_t came from fused wqgrs)
+        let mut gated_t = Self::view_prefix_2d(&sp.gated_out, t, q_dim)?;
+        b.inkling2_sigmoid_mul(&attn_out_t, &gate_proj_t, &mut gated_t)?;
         let mut o_proj_t = sp.o_proj.slice_outer(0, t)?;
         b.matmul(&gated_t, &layer.wo_ud, &mut o_proj_t)?;
 
@@ -1551,8 +1606,7 @@ impl Inkling2LoopModel {
             let mut mf = sp.mlp_gate_f32.slice_outer(0, t)?;
             Self::apply_message_gate(
                 b, &mlp_res_view, msg_m.as_ref().unwrap(), &ctrls.mlp_gate, t, eps,
-                &mut sp.mg_norm_h, &mut sp.mg_norm_m, &mut sp.mg_cat,
-                &mut sp.mg_down, &mut sp.mg_forget, &mut sp.mg_gain, &mut mf,
+                &mut sp.mg_cat, &mut sp.mg_down, &mut mf,
             )?;
             b.rmsnorm(&mf, &layer.mlp_norm, eps, 0.0, &mut mlp_in_t)?;
         } else {
@@ -1588,22 +1642,41 @@ impl Inkling2LoopModel {
                 w2_qdata,
                 w2_scales,
                 w2_expert_scales,
+                marlin_packed,
             } => {
-                b.inkling2_moe_nvfp4(
-                    &mlp_in_t,
-                    w13_qdata,
-                    w13_scales,
-                    w13_expert_scales,
-                    w2_qdata,
-                    w2_scales,
-                    w2_expert_scales,
-                    &eids_t,
-                    &ewts_t,
-                    self.icfg.mlp_gate_softcap,
-                    self.icfg.mlp_up_softcap,
-                    &mut moe_inter_t,
-                    &mut moe_out_t,
-                )?;
+                if *marlin_packed {
+                    b.inkling2_moe_nvfp4_marlin(
+                        &mlp_in_t,
+                        w13_qdata,
+                        w13_scales,
+                        w13_expert_scales,
+                        w2_qdata,
+                        w2_scales,
+                        w2_expert_scales,
+                        &eids_t,
+                        &ewts_t,
+                        self.icfg.mlp_gate_softcap,
+                        self.icfg.mlp_up_softcap,
+                        &mut moe_inter_t,
+                        &mut moe_out_t,
+                    )?;
+                } else {
+                    b.inkling2_moe_nvfp4(
+                        &mlp_in_t,
+                        w13_qdata,
+                        w13_scales,
+                        w13_expert_scales,
+                        w2_qdata,
+                        w2_scales,
+                        w2_expert_scales,
+                        &eids_t,
+                        &ewts_t,
+                        self.icfg.mlp_gate_softcap,
+                        self.icfg.mlp_up_softcap,
+                        &mut moe_inter_t,
+                        &mut moe_out_t,
+                    )?;
+                }
             }
             Inkling2ExpertsWeights::MxFp8 {
                 w13_fp8,

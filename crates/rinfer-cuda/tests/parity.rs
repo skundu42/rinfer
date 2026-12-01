@@ -2276,4 +2276,308 @@ mod cuda_parity {
             assert!(max_abs_diff(&cpu, &gpu, &cout8, &gout8) < 5e-2);
         }
     }
+
+    #[test]
+    fn parity_cuda_inkling2_marlin_nvfp4() {
+        let cpu = CpuBackend::new();
+        let gpu = CudaBackend::new(0).unwrap();
+        let h = 128usize;
+        let inter = 64usize;
+        let e = 8usize;
+        let top_k = 4usize;
+
+        let nibbles = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        let mut w13_qd = vec![0u8; e * 2 * inter * (h / 2)];
+        for (i, b) in w13_qd.iter_mut().enumerate() {
+            let lo = nibbles[(i * 3 + 1) % 16];
+            let hi = nibbles[(i * 7 + 2) % 16];
+            *b = lo | (hi << 4);
+        }
+        let w13_sc: Vec<u8> = (0..e * 2 * inter * (h / 16))
+            .map(|i| rinfer_core::f32_to_e4m3(0.5 + ((i % 5) as f32) * 0.25))
+            .collect();
+        let w13_es: Vec<f32> = (0..e).map(|i| 0.1 + 0.02 * i as f32).collect();
+
+        let mut w2_qd = vec![0u8; e * h * (inter / 2)];
+        for (i, b) in w2_qd.iter_mut().enumerate() {
+            let lo = nibbles[(i * 5 + 3) % 16];
+            let hi = nibbles[(i * 11 + 1) % 16];
+            *b = lo | (hi << 4);
+        }
+        let w2_sc: Vec<u8> = (0..e * h * (inter / 16))
+            .map(|i| rinfer_core::f32_to_e4m3(0.5 + ((i % 4) as f32) * 0.25))
+            .collect();
+        let w2_es: Vec<f32> = (0..e).map(|i| 0.12 + 0.015 * i as f32).collect();
+
+        let cw13_qd = cpu.from_host_bytes(&w13_qd, Shape::from_dims(&[e, 2 * inter, h / 2]), DType::U8).unwrap();
+        let cw13_sc = cpu.from_host_bytes(&w13_sc, Shape::from_dims(&[e, 2 * inter, h / 16]), DType::F8E4M3).unwrap();
+        let cw13_es = cpu.from_host_bytes(bytemuck::cast_slice(&w13_es), Shape::from_dims(&[e]), DType::F32).unwrap();
+        let cw2_qd = cpu.from_host_bytes(&w2_qd, Shape::from_dims(&[e, h, inter / 2]), DType::U8).unwrap();
+        let cw2_sc = cpu.from_host_bytes(&w2_sc, Shape::from_dims(&[e, h, inter / 16]), DType::F8E4M3).unwrap();
+        let cw2_es = cpu.from_host_bytes(bytemuck::cast_slice(&w2_es), Shape::from_dims(&[e]), DType::F32).unwrap();
+
+        let gw13_qd_raw = gpu.from_host_bytes(&w13_qd, Shape::from_dims(&[e, 2 * inter, h / 2]), DType::U8).unwrap();
+        let gw13_sc_raw = gpu.from_host_bytes(&w13_sc, Shape::from_dims(&[e, 2 * inter, h / 16]), DType::F8E4M3).unwrap();
+        let gw2_qd_raw = gpu.from_host_bytes(&w2_qd, Shape::from_dims(&[e, h, inter / 2]), DType::U8).unwrap();
+        let gw2_sc_raw = gpu.from_host_bytes(&w2_sc, Shape::from_dims(&[e, h, inter / 16]), DType::F8E4M3).unwrap();
+        let (gw13_p, gw13_sp) = gpu.inkling2_repack_nvfp4(&gw13_qd_raw, &gw13_sc_raw).unwrap().unwrap();
+        let (gw2_p, gw2_sp) = gpu.inkling2_repack_nvfp4(&gw2_qd_raw, &gw2_sc_raw).unwrap().unwrap();
+        let gw13_es = gpu.from_host_bytes(bytemuck::cast_slice(&w13_es), Shape::from_dims(&[e]), DType::F32).unwrap();
+        let gw2_es = gpu.from_host_bytes(bytemuck::cast_slice(&w2_es), Shape::from_dims(&[e]), DType::F32).unwrap();
+
+        for t in [1usize, 8usize] {
+            let x_v: Vec<f32> = (0..t * h).map(|i| ((i % 19) as f32 - 9.0) * 0.08).collect();
+            let eids: Vec<u32> = (0..t * top_k).map(|i| ((i * 3 + 1) % e) as u32).collect();
+            let wts: Vec<f32> = (0..t * top_k).map(|i| 0.5 + (i % 4) as f32 * 0.25).collect();
+            let cx = upload_f32_as(&cpu, &x_v, &[t, h], DType::BF16);
+            let ceids = cpu.from_host_bytes(bytemuck::cast_slice(&eids), Shape::from_dims(&[t, top_k]), DType::U32).unwrap();
+            let cwts = cpu.from_host_bytes(bytemuck::cast_slice(&wts), Shape::from_dims(&[t, top_k]), DType::F32).unwrap();
+            let mut cint = cpu.alloc_zeros(Shape::from_dims(&[t * top_k, inter]), DType::F16).unwrap();
+            let mut cout = cpu.alloc_zeros(Shape::from_dims(&[t, h]), DType::BF16).unwrap();
+            cpu.inkling2_moe_nvfp4(&cx, &cw13_qd, &cw13_sc, &cw13_es, &cw2_qd, &cw2_sc, &cw2_es, &ceids, &cwts, 4.0, 25.0, &mut cint, &mut cout).unwrap();
+
+            let gx = upload_f32_as(&gpu, &x_v, &[t, h], DType::BF16);
+            let geids = gpu.from_host_bytes(bytemuck::cast_slice(&eids), Shape::from_dims(&[t, top_k]), DType::U32).unwrap();
+            let gwts = gpu.from_host_bytes(bytemuck::cast_slice(&wts), Shape::from_dims(&[t, top_k]), DType::F32).unwrap();
+            let mut gint = gpu.alloc_zeros(Shape::from_dims(&[t * top_k, inter]), DType::F16).unwrap();
+            let mut gout = gpu.alloc_zeros(Shape::from_dims(&[t, h]), DType::BF16).unwrap();
+            gpu.inkling2_moe_nvfp4_marlin(&gx, &gw13_p, &gw13_sp, &gw13_es, &gw2_p, &gw2_sp, &gw2_es, &geids, &gwts, 4.0, 25.0, &mut gint, &mut gout).unwrap();
+
+            let diff = max_abs_diff(&cpu, &gpu, &cout, &gout);
+            assert!(diff < 6e-2, "inkling2 Marlin NVFP4 T={t} diff={diff}");
+        }
+    }
+
+    #[test]
+    fn parity_cuda_inkling2_fused_ops_and_split_qgate() {
+        let cpu = CpuBackend::new();
+        let gpu = CudaBackend::new(0).unwrap();
+
+        // 1. inkling2_dual_rmsnorm_concat + inkling2_fused_fg_message_gate
+        let t = 3usize;
+        let h = 128usize;
+        let rank = 32usize;
+        let hv: Vec<f32> = (0..t * h).map(|i| ((i % 23) as f32 - 11.0) * 0.08).collect();
+        let mv: Vec<f32> = (0..t * h).map(|i| ((i % 19) as f32 - 9.0) * 0.08).collect();
+        let ch = upload_f32_as(&cpu, &hv, &[t, h], DType::F32);
+        let cm = upload_f32_as(&cpu, &mv, &[t, h], DType::F32);
+        let gh = upload_f32_as(&gpu, &hv, &[t, h], DType::F32);
+        let gm = upload_f32_as(&gpu, &mv, &[t, h], DType::F32);
+        let mut ccat = cpu.alloc_zeros(Shape::from_dims(&[t, 2 * h]), DType::BF16).unwrap();
+        let mut gcat = gpu.alloc_zeros(Shape::from_dims(&[t, 2 * h]), DType::BF16).unwrap();
+        cpu.inkling2_dual_rmsnorm_concat(&ch, &cm, 1e-6, &mut ccat).unwrap();
+        gpu.inkling2_dual_rmsnorm_concat(&gh, &gm, 1e-6, &mut gcat).unwrap();
+        assert!(max_abs_diff(&cpu, &gpu, &ccat, &gcat) < 2e-2);
+
+        let dv: Vec<f32> = (0..t * rank).map(|i| ((i % 13) as f32 - 6.0) * 0.1).collect();
+        let fwv: Vec<f32> = (0..h * rank).map(|i| ((i % 17) as f32 - 8.0) * 0.05).collect();
+        let gwv: Vec<f32> = (0..h * rank).map(|i| ((i % 15) as f32 - 7.0) * 0.05).collect();
+        let cd = upload_f32_as(&cpu, &dv, &[t, rank], DType::BF16);
+        let cfw = upload_f32_as(&cpu, &fwv, &[h, rank], DType::BF16);
+        let cgw = upload_f32_as(&cpu, &gwv, &[h, rank], DType::BF16);
+        let mut cfg_out = cpu.alloc_zeros(Shape::from_dims(&[t, h]), DType::F32).unwrap();
+        cpu.inkling2_fused_fg_message_gate(&ch, &cm, &cd, &cfw, &cgw, &mut cfg_out).unwrap();
+        let gd = upload_f32_as(&gpu, &dv, &[t, rank], DType::BF16);
+        let gfw = upload_f32_as(&gpu, &fwv, &[h, rank], DType::BF16);
+        let ggw = upload_f32_as(&gpu, &gwv, &[h, rank], DType::BF16);
+        let mut gfg_out = gpu.alloc_zeros(Shape::from_dims(&[t, h]), DType::F32).unwrap();
+        gpu.inkling2_fused_fg_message_gate(&gh, &gm, &gd, &gfw, &ggw, &mut gfg_out).unwrap();
+        assert!(max_abs_diff(&cpu, &gpu, &cfg_out, &gfg_out) < 2e-2);
+
+        // 2. inkling2_split_qgrs_l2_clip
+        let nh = 4usize;
+        let hd = 16usize;
+        let d_rel = 8usize;
+        let qd = nh * hd;
+        let qgrs_cols = 2 * qd + nh * d_rel + nh;
+        let qgrs_v: Vec<f32> = (0..2 * qgrs_cols).map(|i| ((i % 29) as f32 - 14.0) * 0.15).collect();
+        let qs_v: Vec<f32> = (0..nh * hd).map(|i| 0.5 + (i % 7) as f32 * 0.1).collect();
+        let rs_v: Vec<f32> = (0..nh * d_rel).map(|i| 0.5 + (i % 5) as f32 * 0.1).collect();
+        let pos_v = vec![12i32, 40];
+        let cqgrs = upload_f32_as(&cpu, &qgrs_v, &[2, qgrs_cols], DType::BF16);
+        let cqs = upload_f32_as(&cpu, &qs_v, &[nh, hd], DType::BF16);
+        let crs = upload_f32_as(&cpu, &rs_v, &[nh, d_rel], DType::BF16);
+        let cpos = cpu.from_host_bytes(bytemuck::cast_slice(&pos_v), Shape::from_dims(&[2]), DType::I32).unwrap();
+        let (mut cq_o, mut cg_o, mut cr_o, mut cs_o) = (
+            cpu.alloc_zeros(Shape::from_dims(&[2, qd]), DType::BF16).unwrap(),
+            cpu.alloc_zeros(Shape::from_dims(&[2, qd]), DType::BF16).unwrap(),
+            cpu.alloc_zeros(Shape::from_dims(&[2, nh * d_rel]), DType::BF16).unwrap(),
+            cpu.alloc_zeros(Shape::from_dims(&[2, nh]), DType::BF16).unwrap(),
+        );
+        cpu.inkling2_split_qgrs_l2_clip(&cqgrs, &cqs, &crs, Some(&cpos), nh, hd, d_rel, 1.5, 1.2, 0.25, 16.0, &mut cq_o, &mut cg_o, &mut cr_o, &mut cs_o).unwrap();
+
+        let gqgrs = upload_f32_as(&gpu, &qgrs_v, &[2, qgrs_cols], DType::BF16);
+        let gqs = upload_f32_as(&gpu, &qs_v, &[nh, hd], DType::BF16);
+        let grs = upload_f32_as(&gpu, &rs_v, &[nh, d_rel], DType::BF16);
+        let gpos = gpu.from_host_bytes(bytemuck::cast_slice(&pos_v), Shape::from_dims(&[2]), DType::I32).unwrap();
+        let (mut gq_o, mut gg_o, mut gr_o, mut gs_o) = (
+            gpu.alloc_zeros(Shape::from_dims(&[2, qd]), DType::BF16).unwrap(),
+            gpu.alloc_zeros(Shape::from_dims(&[2, qd]), DType::BF16).unwrap(),
+            gpu.alloc_zeros(Shape::from_dims(&[2, nh * d_rel]), DType::BF16).unwrap(),
+            gpu.alloc_zeros(Shape::from_dims(&[2, nh]), DType::BF16).unwrap(),
+        );
+        gpu.inkling2_split_qgrs_l2_clip(&gqgrs, &gqs, &grs, Some(&gpos), nh, hd, d_rel, 1.5, 1.2, 0.25, 16.0, &mut gq_o, &mut gg_o, &mut gr_o, &mut gs_o).unwrap();
+        assert!(max_abs_diff(&cpu, &gpu, &cq_o, &gq_o) < 2e-2);
+        assert!(max_abs_diff(&cpu, &gpu, &cg_o, &gg_o) < 2e-2);
+        assert!(max_abs_diff(&cpu, &gpu, &cr_o, &gr_o) < 2e-2);
+        assert!(max_abs_diff(&cpu, &gpu, &cs_o, &gs_o) < 2e-2);
+
+        // 3. split_qgate_kv (per-head Q+Gate + KV, plus q_dim=0 KV-only)
+        let kvd = 32usize;
+        let fused_v: Vec<f32> = (0..t * (2 * qd + 2 * kvd)).map(|i| ((i % 41) as f32 - 20.0) * 0.1).collect();
+        let cf = upload_f32_as(&cpu, &fused_v, &[t, 2 * qd + 2 * kvd], DType::BF16);
+        let gf = upload_f32_as(&gpu, &fused_v, &[t, 2 * qd + 2 * kvd], DType::BF16);
+        let (mut cqo, mut cgo, mut cko, mut cvo) = (
+            cpu.alloc_zeros(Shape::from_dims(&[t, qd]), DType::BF16).unwrap(),
+            cpu.alloc_zeros(Shape::from_dims(&[t, qd]), DType::BF16).unwrap(),
+            cpu.alloc_zeros(Shape::from_dims(&[t, kvd]), DType::BF16).unwrap(),
+            cpu.alloc_zeros(Shape::from_dims(&[t, kvd]), DType::BF16).unwrap(),
+        );
+        let (mut gqo, mut ggo, mut gko, mut gvo) = (
+            gpu.alloc_zeros(Shape::from_dims(&[t, qd]), DType::BF16).unwrap(),
+            gpu.alloc_zeros(Shape::from_dims(&[t, qd]), DType::BF16).unwrap(),
+            gpu.alloc_zeros(Shape::from_dims(&[t, kvd]), DType::BF16).unwrap(),
+            gpu.alloc_zeros(Shape::from_dims(&[t, kvd]), DType::BF16).unwrap(),
+        );
+        cpu.split_qgate_kv(&cf, qd, hd, kvd, &mut cqo, &mut cgo, Some(&mut cko), Some(&mut cvo)).unwrap();
+        gpu.split_qgate_kv(&gf, qd, hd, kvd, &mut gqo, &mut ggo, Some(&mut gko), Some(&mut gvo)).unwrap();
+        assert!(max_abs_diff(&cpu, &gpu, &cqo, &gqo) < 1e-3);
+        assert!(max_abs_diff(&cpu, &gpu, &cgo, &ggo) < 1e-3);
+        assert!(max_abs_diff(&cpu, &gpu, &cko, &gko) < 1e-3);
+        assert!(max_abs_diff(&cpu, &gpu, &cvo, &gvo) < 1e-3);
+
+        let kvo_v: Vec<f32> = (0..t * 2 * kvd).map(|i| ((i % 31) as f32 - 15.0) * 0.1).collect();
+        let ckf = upload_f32_as(&cpu, &kvo_v, &[t, 2 * kvd], DType::BF16);
+        let gkf = upload_f32_as(&gpu, &kvo_v, &[t, 2 * kvd], DType::BF16);
+        cpu.split_qgate_kv(&ckf, 0, 1, kvd, &mut cqo, &mut cgo, Some(&mut cko), Some(&mut cvo)).unwrap();
+        gpu.split_qgate_kv(&gkf, 0, 1, kvd, &mut gqo, &mut ggo, Some(&mut gko), Some(&mut gvo)).unwrap();
+        assert!(max_abs_diff(&cpu, &gpu, &cko, &gko) < 1e-3);
+        assert!(max_abs_diff(&cpu, &gpu, &cvo, &gvo) < 1e-3);
+    }
+
+    #[test]
+    fn parity_cuda_fp8_b128_vec1_and_tc() {
+        let cpu = CpuBackend::new();
+        let gpu = CudaBackend::new(0).unwrap();
+        let n = 256usize;
+        let k = 256usize;
+        let w_fp8: Vec<u8> = (0..n * k)
+            .map(|i| rinfer_core::f32_to_e4m3(((i % 19) as f32 - 9.0) * 0.5))
+            .collect();
+
+        for scales in [[1e-4f32, 2.5e-4, 5e-4, 1.5e-4], [0.05f32, 0.12, 0.08, 0.2]] {
+            let cw = QuantizedTensor::Fp8E4M3 {
+                weight: cpu.from_host_bytes(&w_fp8, Shape::from_dims(&[n, k]), DType::F8E4M3).unwrap(),
+                scale_inv: upload_f32_as(&cpu, &scales, &[2, 2], DType::BF16),
+                block_size: [128, 128],
+                out_features: n,
+                in_features: k,
+            };
+            let gw = QuantizedTensor::Fp8E4M3 {
+                weight: gpu.from_host_bytes(&w_fp8, Shape::from_dims(&[n, k]), DType::F8E4M3).unwrap(),
+                scale_inv: upload_f32_as(&gpu, &scales, &[2, 2], DType::BF16),
+                block_size: [128, 128],
+                out_features: n,
+                in_features: k,
+            };
+            for dt in [DType::BF16, DType::F16] {
+                for m in [1usize, 4, 16, 64] {
+                    let a_v: Vec<f32> = (0..m * k).map(|i| ((i % 29) as f32 - 14.0) * 0.06).collect();
+                    let ca = upload_f32_as(&cpu, &a_v, &[m, k], dt);
+                    let ga = upload_f32_as(&gpu, &a_v, &[m, k], dt);
+                    let mut co = cpu.alloc_zeros(Shape::from_dims(&[m, n]), dt).unwrap();
+                    let mut go = gpu.alloc_zeros(Shape::from_dims(&[m, n]), dt).unwrap();
+                    cpu.quant_matmul(&ca, &cw, &mut co).unwrap();
+                    gpu.quant_matmul(&ga, &gw, &mut go).unwrap();
+                    let diff = max_abs_diff(&cpu, &gpu, &co, &go);
+                    assert!(diff < 5e-2, "fp8 b128 dt={dt} m={m} scale0={} diff={diff}", scales[0]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parity_cuda_gated_deltanet_batched_d128() {
+        let cpu = CpuBackend::new();
+        let gpu = CudaBackend::new(0).unwrap();
+        let nkh = 2usize;
+        let nvh = 4usize;
+        let khd = 128usize;
+        let vhd = 128usize;
+        let ck = 4usize;
+        let max_slots = 4usize;
+        let key_dim = nkh * khd;
+        let val_dim = nvh * vhd;
+        let conv_dim = 2 * key_dim + val_dim;
+        let qkvz_dim = conv_dim + val_dim;
+        let ab_dim = 2 * nvh;
+        let hist = ck - 1;
+
+        let cw_v: Vec<f32> = (0..conv_dim * ck).map(|i| ((i % 7) as f32 - 3.0) * 0.05).collect();
+        let al_v: Vec<f32> = (0..nvh).map(|i| -1.0 + 0.15 * i as f32).collect();
+        let dtb_v: Vec<f32> = (0..nvh).map(|i| 0.05 * i as f32).collect();
+        let nw_v: Vec<f32> = (0..vhd).map(|i| 0.8 + 0.002 * i as f32).collect();
+
+        let c_cw = upload_f32_as(&cpu, &cw_v, &[conv_dim, ck], DType::F32);
+        let c_al = upload_f32_as(&cpu, &al_v, &[nvh], DType::F32);
+        let c_dtb = upload_f32_as(&cpu, &dtb_v, &[nvh], DType::F32);
+        let c_nw = upload_f32_as(&cpu, &nw_v, &[vhd], DType::F32);
+        let mut c_cp = cpu.alloc_zeros(Shape::from_dims(&[max_slots, conv_dim, hist]), DType::F32).unwrap();
+        let mut c_sp = cpu.alloc_zeros(Shape::from_dims(&[max_slots, nvh, khd, vhd]), DType::F32).unwrap();
+
+        let g_cw = upload_f32_as(&gpu, &cw_v, &[conv_dim, ck], DType::F32);
+        let g_al = upload_f32_as(&gpu, &al_v, &[nvh], DType::F32);
+        let g_dtb = upload_f32_as(&gpu, &dtb_v, &[nvh], DType::F32);
+        let g_nw = upload_f32_as(&gpu, &nw_v, &[vhd], DType::F32);
+        let mut g_cp = gpu.alloc_zeros(Shape::from_dims(&[max_slots, conv_dim, hist]), DType::F32).unwrap();
+        let mut g_sp = gpu.alloc_zeros(Shape::from_dims(&[max_slots, nvh, khd, vhd]), DType::F32).unwrap();
+
+        // 1. Ragged prefill (2 seqs, QSL=[0, 3, 5], slots=[2, 0])
+        let tp = 5usize;
+        let qkvz_pv: Vec<f32> = (0..tp * qkvz_dim).map(|i| ((i % 29) as f32 - 14.0) * 0.04).collect();
+        let ab_pv: Vec<f32> = (0..tp * ab_dim).map(|i| ((i % 13) as f32 - 6.0) * 0.1).collect();
+        let p_slots = [2u32, 0u32];
+        let p_qsl = [0i32, 3, 5];
+
+        let cqkvz_p = upload_f32_as(&cpu, &qkvz_pv, &[tp, qkvz_dim], DType::BF16);
+        let cab_p = upload_f32_as(&cpu, &ab_pv, &[tp, ab_dim], DType::BF16);
+        let cps = cpu.from_host_bytes(bytemuck::cast_slice(&p_slots), Shape::from_dims(&[2]), DType::U32).unwrap();
+        let cqsl = cpu.from_host_bytes(bytemuck::cast_slice(&p_qsl), Shape::from_dims(&[3]), DType::I32).unwrap();
+        let mut cco_p = cpu.alloc_zeros(Shape::from_dims(&[tp, conv_dim]), DType::F32).unwrap();
+        let mut cout_p = cpu.alloc_zeros(Shape::from_dims(&[tp, val_dim]), DType::BF16).unwrap();
+        cpu.gated_deltanet_batched(&cqkvz_p, &cab_p, &c_cw, &c_al, &c_dtb, &c_nw, &mut c_cp, &mut c_sp, &cps, Some(&cqsl), 2, nkh, nvh, khd, vhd, ck, Some(&mut cco_p), &mut cout_p).unwrap();
+
+        let gqkvz_p = upload_f32_as(&gpu, &qkvz_pv, &[tp, qkvz_dim], DType::BF16);
+        let gab_p = upload_f32_as(&gpu, &ab_pv, &[tp, ab_dim], DType::BF16);
+        let gps = gpu.from_host_bytes(bytemuck::cast_slice(&p_slots), Shape::from_dims(&[2]), DType::U32).unwrap();
+        let gqsl = gpu.from_host_bytes(bytemuck::cast_slice(&p_qsl), Shape::from_dims(&[3]), DType::I32).unwrap();
+        let mut gco_p = gpu.alloc_zeros(Shape::from_dims(&[tp, conv_dim]), DType::F32).unwrap();
+        let mut gout_p = gpu.alloc_zeros(Shape::from_dims(&[tp, val_dim]), DType::BF16).unwrap();
+        gpu.gated_deltanet_batched(&gqkvz_p, &gab_p, &g_cw, &g_al, &g_dtb, &g_nw, &mut g_cp, &mut g_sp, &gps, Some(&gqsl), 2, nkh, nvh, khd, vhd, ck, Some(&mut gco_p), &mut gout_p).unwrap();
+        assert!(max_abs_diff(&cpu, &gpu, &cout_p, &gout_p) < 1e-2);
+
+        // 2. Batched decode (2 seqs in swapped slot order [0, 2])
+        let td = 2usize;
+        let qkvz_dv: Vec<f32> = (0..td * qkvz_dim).map(|i| ((i % 31) as f32 - 15.0) * 0.05).collect();
+        let ab_dv: Vec<f32> = (0..td * ab_dim).map(|i| ((i % 11) as f32 - 5.0) * 0.1).collect();
+        let d_slots = [0u32, 2u32];
+
+        let cqkvz_d = upload_f32_as(&cpu, &qkvz_dv, &[td, qkvz_dim], DType::BF16);
+        let cab_d = upload_f32_as(&cpu, &ab_dv, &[td, ab_dim], DType::BF16);
+        let cds = cpu.from_host_bytes(bytemuck::cast_slice(&d_slots), Shape::from_dims(&[2]), DType::U32).unwrap();
+        let mut cco_d = cpu.alloc_zeros(Shape::from_dims(&[td, conv_dim]), DType::F32).unwrap();
+        let mut cout_d = cpu.alloc_zeros(Shape::from_dims(&[td, val_dim]), DType::BF16).unwrap();
+        cpu.gated_deltanet_batched(&cqkvz_d, &cab_d, &c_cw, &c_al, &c_dtb, &c_nw, &mut c_cp, &mut c_sp, &cds, None, 2, nkh, nvh, khd, vhd, ck, Some(&mut cco_d), &mut cout_d).unwrap();
+
+        let gqkvz_d = upload_f32_as(&gpu, &qkvz_dv, &[td, qkvz_dim], DType::BF16);
+        let gab_d = upload_f32_as(&gpu, &ab_dv, &[td, ab_dim], DType::BF16);
+        let gds = gpu.from_host_bytes(bytemuck::cast_slice(&d_slots), Shape::from_dims(&[2]), DType::U32).unwrap();
+        let mut gco_d = gpu.alloc_zeros(Shape::from_dims(&[td, conv_dim]), DType::F32).unwrap();
+        let mut gout_d = gpu.alloc_zeros(Shape::from_dims(&[td, val_dim]), DType::BF16).unwrap();
+        gpu.gated_deltanet_batched(&gqkvz_d, &gab_d, &g_cw, &g_al, &g_dtb, &g_nw, &mut g_cp, &mut g_sp, &gds, None, 2, nkh, nvh, khd, vhd, ck, Some(&mut gco_d), &mut gout_d).unwrap();
+
+        assert!(max_abs_diff(&cpu, &gpu, &cout_d, &gout_d) < 1e-2);
+        assert!(max_abs_diff(&cpu, &gpu, &c_cp, &g_cp) < 1e-3);
+        assert!(max_abs_diff(&cpu, &gpu, &c_sp, &g_sp) < 1e-3);
+    }
 }

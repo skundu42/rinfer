@@ -1433,6 +1433,327 @@ extern "C" __global__ void gdn_recurrent_kernel(
     }
 }
 
+extern "C" __global__ void gdn_conv1d_silu_batched_kernel(
+    const uint8_t* QKVZ,
+    const uint8_t* ConvW,
+    float* ConvPool,
+    float* ConvOut,
+    const uint32_t* SeqSlots,
+    const int* QSL,
+    uint32_t num_seqs,
+    uint32_t conv_dim,
+    uint32_t qkvz_stride,
+    uint32_t d_conv,
+    uint32_t has_qsl,
+    int in_dt,
+    int cw_dt
+) {
+    uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t seq = blockIdx.y;
+    if (c >= conv_dim || seq >= num_seqs) return;
+
+    uint32_t slot = SeqSlots[seq];
+    uint32_t t0 = has_qsl ? (uint32_t)QSL[seq] : seq;
+    uint32_t t1 = has_qsl ? (uint32_t)QSL[seq + 1u] : (seq + 1u);
+    uint32_t hist = (d_conv > 0u) ? (d_conv - 1u) : 0u;
+    uint32_t hist_stride = (hist > 0u) ? hist : 1u;
+    size_t state_base = ((size_t)slot * conv_dim + c) * hist_stride;
+
+    float state_local[8];
+    for (uint32_t k = 0u; k < hist && k < 8u; k++) {
+        state_local[k] = ConvPool[state_base + k];
+    }
+    uint32_t w_base = c * d_conv;
+    float w_local[9];
+    for (uint32_t k = 0u; k < d_conv && k < 9u; k++) {
+        w_local[k] = load_elem(ConvW, w_base + k, cw_dt);
+    }
+
+    for (uint32_t ti = t0; ti < t1; ti++) {
+        float xc = load_elem(QKVZ, (size_t)ti * qkvz_stride + c, in_dt);
+        float acc = 0.0f;
+        for (uint32_t k = 0u; k < hist && k < 8u; k++) {
+            acc += state_local[k] * w_local[k];
+        }
+        acc += xc * w_local[hist];
+        ConvOut[(size_t)ti * conv_dim + c] = acc / (1.0f + expf(-acc));
+        if (hist > 0u) {
+            for (uint32_t k = 0u; k + 1u < hist && k < 7u; k++) {
+                state_local[k] = state_local[k + 1u];
+            }
+            state_local[hist - 1u] = xc;
+        }
+    }
+    for (uint32_t k = 0u; k < hist && k < 8u; k++) {
+        ConvPool[state_base + k] = state_local[k];
+    }
+}
+
+extern "C" __global__ void gdn_recurrent_batched_d128_kernel(
+    const float* ConvOut,
+    const uint8_t* QKVZ,
+    const uint8_t* AB,
+    const float* ALog,
+    const float* DtBias,
+    const float* NormW,
+    float* SPool,
+    uint8_t* Out,
+    const uint32_t* SeqSlots,
+    const int* QSL,
+    uint32_t num_seqs,
+    uint32_t num_k_heads,
+    uint32_t num_v_heads,
+    uint32_t conv_dim,
+    uint32_t has_qsl,
+    int qkvz_dt,
+    int ab_dt,
+    int out_dt
+) {
+    uint32_t vh = blockIdx.x;
+    uint32_t seq = blockIdx.y;
+    uint32_t tid = threadIdx.x;
+    if (vh >= num_v_heads || seq >= num_seqs) return;
+
+    uint32_t slot = SeqSlots[seq];
+    uint32_t t0 = has_qsl ? (uint32_t)QSL[seq] : seq;
+    uint32_t t1 = has_qsl ? (uint32_t)QSL[seq + 1u] : (seq + 1u);
+    uint32_t wid = tid >> 5;
+    uint32_t lane = tid & 31u;
+    uint32_t vd = tid & 127u;
+    uint32_t khalf = tid >> 7;
+    uint32_t k_off = khalf * 64u;
+
+    uint32_t key_dim = num_k_heads * 128u;
+    uint32_t val_dim = num_v_heads * 128u;
+    uint32_t qkvz_stride = conv_dim + val_dim;
+    uint32_t ab_stride = 2u * num_v_heads;
+    uint32_t kh = vh * num_k_heads / ((num_v_heads > 0u) ? num_v_heads : 1u);
+    float q_scale = 0.08838834764831844f; // 1.0f / sqrtf(128.0f)
+    float neg_exp_a = -expf(ALog[vh]);
+    float dt_b = DtBias[vh];
+    float nw = NormW[vd];
+
+    float* s_mat = SPool + ((size_t)slot * num_v_heads + vh) * 16384u;
+    float s_reg[64];
+    #pragma unroll 4
+    for (uint32_t k = 0u; k < 64u; k++) {
+        s_reg[k] = s_mat[(size_t)(k_off + k) * 128u + vd];
+    }
+
+    __shared__ float s_q[128];
+    __shared__ float s_k[128];
+    __shared__ float s_half[128];
+    __shared__ float s_red_q[4];
+    __shared__ float s_red_k[4];
+    __shared__ float s_red_o[4];
+
+    for (uint32_t ti = t0; ti < t1; ti++) {
+        size_t co_base = (size_t)ti * conv_dim;
+        float q_raw = 0.0f;
+        float k_raw = 0.0f;
+        if (tid < 128u) {
+            q_raw = ConvOut[co_base + (size_t)kh * 128u + tid];
+            k_raw = ConvOut[co_base + (size_t)key_dim + (size_t)kh * 128u + tid];
+        }
+        float w_qss = warp_allreduce_sum(q_raw * q_raw);
+        float w_kss = warp_allreduce_sum(k_raw * k_raw);
+        if (lane == 0u && wid < 4u) {
+            s_red_q[wid] = w_qss;
+            s_red_k[wid] = w_kss;
+        }
+        __syncthreads();
+
+        if (tid < 128u) {
+            float q_tot = s_red_q[0] + s_red_q[1] + s_red_q[2] + s_red_q[3] + 1e-12f;
+            float k_tot = s_red_k[0] + s_red_k[1] + s_red_k[2] + s_red_k[3] + 1e-12f;
+            s_q[tid] = q_raw * (rsqrtf(q_tot) * q_scale);
+            s_k[tid] = k_raw * rsqrtf(k_tot);
+        }
+        __syncthreads();
+
+        float av = load_elem(AB, (size_t)ti * ab_stride + vh, ab_dt);
+        float bv = load_elem(AB, (size_t)ti * ab_stride + num_v_heads + vh, ab_dt);
+        float sp_x = av + dt_b;
+        float dt_val = (sp_x > 20.0f) ? sp_x : logf(1.0f + expf(sp_x));
+        float g = expf(neg_exp_a * dt_val);
+        float beta = 1.0f / (1.0f + expf(-bv));
+
+        float pred_h = 0.0f;
+        #pragma unroll 4
+        for (uint32_t k = 0u; k < 64u; k++) {
+            float sv = s_reg[k] * g;
+            s_reg[k] = sv;
+            pred_h += sv * s_k[k_off + k];
+        }
+        if (khalf == 1u) {
+            s_half[vd] = pred_h;
+        }
+        __syncthreads();
+
+        if (khalf == 0u) {
+            float v_val = ConvOut[co_base + 2u * (size_t)key_dim + (size_t)vh * 128u + vd];
+            s_half[vd] = beta * (v_val - (pred_h + s_half[vd]));
+        }
+        __syncthreads();
+
+        float delta = s_half[vd];
+        float ov_h = 0.0f;
+        #pragma unroll 4
+        for (uint32_t k = 0u; k < 64u; k++) {
+            float nv = s_reg[k] + s_k[k_off + k] * delta;
+            s_reg[k] = nv;
+            ov_h += nv * s_q[k_off + k];
+        }
+        if (khalf == 1u) {
+            s_half[vd] = ov_h;
+        }
+        __syncthreads();
+
+        float ov = 0.0f;
+        float o_sq = 0.0f;
+        if (khalf == 0u) {
+            ov = ov_h + s_half[vd];
+            o_sq = ov * ov;
+        }
+        float w_oss = warp_allreduce_sum(o_sq);
+        if (khalf == 0u && lane == 0u) {
+            s_red_o[wid] = w_oss;
+        }
+        __syncthreads();
+
+        if (khalf == 0u) {
+            float o_ss = s_red_o[0] + s_red_o[1] + s_red_o[2] + s_red_o[3];
+            float rms_inv = rsqrtf(o_ss * 0.0078125f + 1e-6f);
+            float zv = load_elem(QKVZ, (size_t)ti * qkvz_stride + conv_dim + (size_t)vh * 128u + vd, qkvz_dt);
+            float z_silu = zv / (1.0f + expf(-zv));
+            store_elem(Out, (size_t)ti * val_dim + (size_t)vh * 128u + vd, out_dt, (ov * rms_inv * nw) * z_silu);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll 4
+    for (uint32_t k = 0u; k < 64u; k++) {
+        s_mat[(size_t)(k_off + k) * 128u + vd] = s_reg[k];
+    }
+}
+
+extern "C" __global__ void gdn_recurrent_batched_generic_kernel(
+    const float* ConvOut,
+    const uint8_t* QKVZ,
+    const uint8_t* AB,
+    const float* ALog,
+    const float* DtBias,
+    const float* NormW,
+    float* SPool,
+    uint8_t* Out,
+    const uint32_t* SeqSlots,
+    const int* QSL,
+    uint32_t num_seqs,
+    uint32_t num_k_heads,
+    uint32_t num_v_heads,
+    uint32_t k_head_dim,
+    uint32_t v_head_dim,
+    uint32_t conv_dim,
+    uint32_t has_qsl,
+    int qkvz_dt,
+    int ab_dt,
+    int out_dt
+) {
+    uint32_t vh = blockIdx.x;
+    uint32_t seq = blockIdx.y;
+    uint32_t lane = threadIdx.x;
+    if (vh >= num_v_heads || seq >= num_seqs) return;
+
+    uint32_t slot = SeqSlots[seq];
+    uint32_t t0 = has_qsl ? (uint32_t)QSL[seq] : seq;
+    uint32_t t1 = has_qsl ? (uint32_t)QSL[seq + 1u] : (seq + 1u);
+    uint32_t key_dim = num_k_heads * k_head_dim;
+    uint32_t val_dim = num_v_heads * v_head_dim;
+    uint32_t qkvz_stride = conv_dim + val_dim;
+    uint32_t ab_stride = 2u * num_v_heads;
+    uint32_t kh = vh * num_k_heads / ((num_v_heads > 0u) ? num_v_heads : 1u);
+    float scale = 1.0f / sqrtf((float)k_head_dim);
+    float neg_exp_a = -expf(ALog[vh]);
+    float dt_b = DtBias[vh];
+    size_t s_base = ((size_t)slot * num_v_heads + vh) * k_head_dim * v_head_dim;
+
+    __shared__ float tg_q[256];
+    __shared__ float tg_k[256];
+
+    for (uint32_t ti = t0; ti < t1; ti++) {
+        size_t co_base = (size_t)ti * conv_dim;
+        float q_ss = 0.0f;
+        float k_ss = 0.0f;
+        for (uint32_t kd = lane; kd < k_head_dim; kd += 32u) {
+            float qv = ConvOut[co_base + kh * k_head_dim + kd];
+            float kv = ConvOut[co_base + key_dim + kh * k_head_dim + kd];
+            tg_q[kd] = qv;
+            tg_k[kd] = kv;
+            q_ss += qv * qv;
+            k_ss += kv * kv;
+        }
+        q_ss = warp_allreduce_sum(q_ss) + 1e-12f;
+        k_ss = warp_allreduce_sum(k_ss) + 1e-12f;
+        float q_inv = scale / sqrtf(q_ss);
+        float k_inv = 1.0f / sqrtf(k_ss);
+        for (uint32_t kd = lane; kd < k_head_dim; kd += 32u) {
+            tg_q[kd] *= q_inv;
+            tg_k[kd] *= k_inv;
+        }
+        __syncthreads();
+
+        float av = load_elem(AB, (size_t)ti * ab_stride + vh, ab_dt);
+        float bv = load_elem(AB, (size_t)ti * ab_stride + num_v_heads + vh, ab_dt);
+        float sp_x = av + dt_b;
+        float dt_val = (sp_x > 20.0f) ? sp_x : logf(1.0f + expf(sp_x));
+        float g = expf(neg_exp_a * dt_val);
+        float beta = 1.0f / (1.0f + expf(-bv));
+
+        float o_col[8];
+        float o_ss = 0.0f;
+        uint32_t n_v = (v_head_dim + 31u) >> 5;
+        if (n_v > 8u) n_v = 8u;
+
+        for (uint32_t iv = 0u; iv < n_v; iv++) {
+            uint32_t vd = lane + iv * 32u;
+            if (vd < v_head_dim) {
+                float pred = 0.0f;
+                for (uint32_t kd = 0u; kd < k_head_dim; kd++) {
+                    size_t idx = s_base + (size_t)kd * v_head_dim + vd;
+                    float sv = SPool[idx] * g;
+                    SPool[idx] = sv;
+                    pred += sv * tg_k[kd];
+                }
+                float delta = beta * (ConvOut[co_base + 2u * key_dim + vh * v_head_dim + vd] - pred);
+                float ov = 0.0f;
+                for (uint32_t kd = 0u; kd < k_head_dim; kd++) {
+                    size_t idx = s_base + (size_t)kd * v_head_dim + vd;
+                    float nv = SPool[idx] + tg_k[kd] * delta;
+                    SPool[idx] = nv;
+                    ov += nv * tg_q[kd];
+                }
+                o_col[iv] = ov;
+                o_ss += ov * ov;
+            } else {
+                o_col[iv] = 0.0f;
+            }
+        }
+        o_ss = warp_allreduce_sum(o_ss);
+        float rms_inv = 1.0f / sqrtf(o_ss / (float)v_head_dim + 1e-6f);
+        size_t dst_base = (size_t)ti * val_dim + vh * v_head_dim;
+        size_t z_base = (size_t)ti * qkvz_stride + conv_dim + vh * v_head_dim;
+        for (uint32_t iv = 0u; iv < n_v; iv++) {
+            uint32_t vd = lane + iv * 32u;
+            if (vd < v_head_dim) {
+                float zv = load_elem(QKVZ, z_base + vd, qkvz_dt);
+                float z_silu = zv / (1.0f + expf(-zv));
+                float gated = (o_col[iv] * rms_inv * NormW[vd]) * z_silu;
+                store_elem(Out, dst_base + vd, out_dt, gated);
+            }
+        }
+    }
+}
+
 extern "C" __global__ void lightning_linear_attn_kernel(
     const uint8_t* Qkvg,
     const float* Slopes,

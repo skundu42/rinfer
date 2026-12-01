@@ -1168,4 +1168,119 @@ impl ComputeBackend for CpuBackend {
     fn softcap_inplace(&self, x: &mut Tensor, cap: f32) -> Result<()> {
         inkling2::softcap_inplace(x, cap)
     }
+
+    fn inkling2_dual_rmsnorm_concat(
+        &self,
+        h: &Tensor,
+        m: &Tensor,
+        eps: f32,
+        out_cat: &mut Tensor,
+    ) -> Result<()> {
+        inkling2::dual_rmsnorm_concat(h, m, eps, out_cat)
+    }
+
+    fn inkling2_fused_fg_message_gate(
+        &self,
+        h: &Tensor,
+        m: &Tensor,
+        down: &Tensor,
+        forget_w: &Tensor,
+        gain_w: &Tensor,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        inkling2::fused_fg_message_gate(h, m, down, forget_w, gain_w, out)
+    }
+
+    fn inkling2_split_qgrs_l2_clip(
+        &self,
+        qgrs: &Tensor,
+        q_scale: &Tensor,
+        rel_scale: &Tensor,
+        positions: Option<&Tensor>,
+        num_heads: usize,
+        head_dim: usize,
+        d_rel: usize,
+        qk_thresh: f32,
+        rel_thresh: f32,
+        log_alpha: f32,
+        log_n_floor: f32,
+        q_out: &mut Tensor,
+        gate_out: &mut Tensor,
+        rel_out: &mut Tensor,
+        sink_out: &mut Tensor,
+    ) -> Result<()> {
+        inkling2::split_qgrs_l2_clip(
+            qgrs,
+            q_scale,
+            rel_scale,
+            positions,
+            num_heads,
+            head_dim,
+            d_rel,
+            qk_thresh,
+            rel_thresh,
+            log_alpha,
+            log_n_floor,
+            q_out,
+            gate_out,
+            rel_out,
+            sink_out,
+        )
+    }
+
+    fn split_qgate_kv(
+        &self,
+        fused: &Tensor,
+        q_dim: usize,
+        head_dim: usize,
+        kv_dim: usize,
+        q_out: &mut Tensor,
+        gate_out: &mut Tensor,
+        k_out: Option<&mut Tensor>,
+        v_out: Option<&mut Tensor>,
+    ) -> Result<()> {
+        inkling2::split_qgate_kv(fused, q_dim, head_dim, kv_dim, q_out, gate_out, k_out, v_out)
+    }
+
+    fn gated_deltanet_batched(
+        &self,
+        qkvz: &Tensor,
+        ab: &Tensor,
+        conv_w: &Tensor,
+        a_log: &Tensor,
+        dt_bias: &Tensor,
+        norm_w: &Tensor,
+        conv_pool: &mut Tensor,
+        s_pool: &mut Tensor,
+        seq_slots: &Tensor,
+        query_start_loc: Option<&Tensor>,
+        num_seqs: usize,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        k_head_dim: usize,
+        v_head_dim: usize,
+        conv_kernel_size: usize,
+        _conv_out_buf: Option<&mut Tensor>,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        inkling2::gated_deltanet_batched(
+            qkvz,
+            ab,
+            conv_w,
+            a_log,
+            dt_bias,
+            norm_w,
+            conv_pool,
+            s_pool,
+            seq_slots,
+            query_start_loc,
+            num_seqs,
+            num_k_heads,
+            num_v_heads,
+            k_head_dim,
+            v_head_dim,
+            conv_kernel_size,
+            out,
+        )
+    }
 }

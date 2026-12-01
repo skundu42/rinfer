@@ -471,47 +471,148 @@ pub fn try_fuse_linears(
                 }) => (*block_size, scale_inv.dtype),
                 _ => unreachable!(),
             };
-            let ok = bs0 == [0, 0]
-                && parts.iter().all(|p| match &p.weight {
+            let [br, _bc] = bs0;
+            let same_meta = parts.iter().all(|p| match &p.weight {
+                WeightKind::Quantized(QuantizedTensor::Fp8E4M3 {
+                    block_size,
+                    scale_inv,
+                    out_features,
+                    ..
+                }) => {
+                    *block_size == bs0
+                        && scale_inv.dtype == sc_dtype
+                        && if br > 0 {
+                            (*out_features % br) == 0 && scale_inv.shape.rank() == 2
+                        } else {
+                            scale_inv.numel() == *out_features || scale_inv.numel() == 1
+                        }
+                }
+                _ => false,
+            });
+            if !same_meta {
+                return Ok(Err(parts));
+            }
+            if br > 0 {
+                let sc_cols = match &parts[0].weight {
+                    WeightKind::Quantized(QuantizedTensor::Fp8E4M3 { scale_inv, .. }) => {
+                        scale_inv.shape.dim(1)?
+                    }
+                    _ => unreachable!(),
+                };
+                if parts.iter().any(|p| match &p.weight {
+                    WeightKind::Quantized(QuantizedTensor::Fp8E4M3 { scale_inv, .. }) => {
+                        scale_inv.shape.dim(1).unwrap_or(0) != sc_cols
+                    }
+                    _ => true,
+                }) {
+                    return Ok(Err(parts));
+                }
+                let mut w_bytes = Vec::with_capacity(total_out * in_features);
+                let mut s_bytes = Vec::new();
+                let mut total_sc_rows = 0usize;
+                for p in &parts {
+                    if let WeightKind::Quantized(QuantizedTensor::Fp8E4M3 {
+                        weight, scale_inv, ..
+                    }) = &p.weight
+                    {
+                        w_bytes.extend_from_slice(&backend.copy_to_host(weight)?);
+                        s_bytes.extend_from_slice(&backend.copy_to_host(scale_inv)?);
+                        total_sc_rows += scale_inv.shape.dim(0)?;
+                    }
+                }
+                let weight = backend.from_host_bytes(
+                    &w_bytes,
+                    Shape::new(&[total_out, in_features])?,
+                    DType::F8E4M3,
+                )?;
+                let scale_inv = backend.from_host_bytes(
+                    &s_bytes,
+                    Shape::new(&[total_sc_rows, sc_cols])?,
+                    sc_dtype,
+                )?;
+                QuantizedTensor::Fp8E4M3 {
+                    weight,
+                    scale_inv,
+                    block_size: bs0,
+                    out_features: total_out,
+                    in_features,
+                }
+            } else {
+                // Per-tensor scalar (numel == 1 for all parts) or per-row scale (numel == out_features)
+                let per_row = parts.iter().all(|p| match &p.weight {
                     WeightKind::Quantized(QuantizedTensor::Fp8E4M3 {
-                        block_size,
                         scale_inv,
                         out_features,
                         ..
-                    }) => {
-                        *block_size == [0, 0]
-                            && scale_inv.dtype == sc_dtype
-                            && scale_inv.numel() == *out_features
+                    }) => scale_inv.numel() == *out_features,
+                    _ => false,
+                });
+                let per_tensor = parts.iter().all(|p| match &p.weight {
+                    WeightKind::Quantized(QuantizedTensor::Fp8E4M3 { scale_inv, .. }) => {
+                        scale_inv.numel() == 1
                     }
                     _ => false,
                 });
-            if !ok {
-                return Ok(Err(parts));
-            }
-            let mut w_bytes = Vec::with_capacity(total_out * in_features);
-            let mut s_bytes = Vec::with_capacity(total_out * sc_dtype.size_bytes());
-            for p in &parts {
-                if let WeightKind::Quantized(QuantizedTensor::Fp8E4M3 {
-                    weight, scale_inv, ..
-                }) = &p.weight
-                {
-                    w_bytes.extend_from_slice(&backend.copy_to_host(weight)?);
-                    s_bytes.extend_from_slice(&backend.copy_to_host(scale_inv)?);
+                if !per_row && !per_tensor {
+                    return Ok(Err(parts));
                 }
-            }
-            let weight = backend.from_host_bytes(
-                &w_bytes,
-                Shape::new(&[total_out, in_features])?,
-                DType::F8E4M3,
-            )?;
-            let scale_inv =
-                backend.from_host_bytes(&s_bytes, Shape::new(&[total_out])?, sc_dtype)?;
-            QuantizedTensor::Fp8E4M3 {
-                weight,
-                scale_inv,
-                block_size: [0, 0],
-                out_features: total_out,
-                in_features,
+                if per_tensor {
+                    let s0 = match &parts[0].weight {
+                        WeightKind::Quantized(QuantizedTensor::Fp8E4M3 { scale_inv, .. }) => {
+                            backend.copy_to_host(scale_inv)?
+                        }
+                        _ => unreachable!(),
+                    };
+                    for p in &parts[1..] {
+                        if let WeightKind::Quantized(QuantizedTensor::Fp8E4M3 {
+                            scale_inv, ..
+                        }) = &p.weight
+                        {
+                            if backend.copy_to_host(scale_inv)? != s0 {
+                                return Ok(Err(parts));
+                            }
+                        }
+                    }
+                }
+                let mut w_bytes = Vec::with_capacity(total_out * in_features);
+                let mut s_bytes = Vec::with_capacity(if per_row {
+                    total_out * sc_dtype.size_bytes()
+                } else {
+                    0
+                });
+                for p in &parts {
+                    if let WeightKind::Quantized(QuantizedTensor::Fp8E4M3 {
+                        weight, scale_inv, ..
+                    }) = &p.weight
+                    {
+                        w_bytes.extend_from_slice(&backend.copy_to_host(weight)?);
+                        if per_row {
+                            s_bytes.extend_from_slice(&backend.copy_to_host(scale_inv)?);
+                        }
+                    }
+                }
+                let weight = backend.from_host_bytes(
+                    &w_bytes,
+                    Shape::new(&[total_out, in_features])?,
+                    DType::F8E4M3,
+                )?;
+                let scale_inv = if per_row {
+                    backend.from_host_bytes(&s_bytes, Shape::new(&[total_out])?, sc_dtype)?
+                } else {
+                    match &parts[0].weight {
+                        WeightKind::Quantized(QuantizedTensor::Fp8E4M3 { scale_inv, .. }) => {
+                            scale_inv.clone()
+                        }
+                        _ => unreachable!(),
+                    }
+                };
+                QuantizedTensor::Fp8E4M3 {
+                    weight,
+                    scale_inv,
+                    block_size: [0, 0],
+                    out_features: total_out,
+                    in_features,
+                }
             }
         }
         QuantScheme::AffineInt4 => {
