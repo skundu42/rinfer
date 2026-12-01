@@ -97,12 +97,16 @@ impl<T> BufferPool<T> {
         }
     }
 
-    /// Rounds an allocation size up to a size-class bucket (4 KiB min, power-of-two / quarter-step).
+    /// Rounds an allocation size up to a size-class bucket (4 KiB min, quarter-step <= 8 MiB, 1 MiB above).
     #[inline]
     pub fn bucket_size(bytes: usize) -> usize {
         let min_bytes = bytes.max(256);
         if min_bytes <= 4096 {
             return min_bytes.next_power_of_two();
+        }
+        if min_bytes > 8 * 1024 * 1024 {
+            let align = 1024 * 1024;
+            return min_bytes.div_ceil(align) * align;
         }
         let p = min_bytes.next_power_of_two();
         let half = p >> 1;
@@ -177,6 +181,15 @@ impl<T> BufferPool<T> {
         for (_, bucket, buf) in pending {
             self.release_now(bucket, buf);
         }
+    }
+
+    /// Drains both deferred frees and cached free-list buffers immediately.
+    pub fn clear(&self) {
+        let pending = std::mem::take(&mut *self.pending_free.lock());
+        drop(pending);
+        let free = std::mem::take(&mut *self.free_lists.lock());
+        drop(free);
+        *self.cached_bytes.lock() = 0;
     }
 }
 

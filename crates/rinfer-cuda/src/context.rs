@@ -50,12 +50,17 @@ mod cuda_ctx {
             let bucket = BufferPool::<CudaRawAlloc>::bucket_size(len_bytes.max(256));
             let alloc = match pool.try_pop(bucket) {
                 Some(a) => a,
-                None => {
-                    let slice = stream.alloc_zeros::<u8>(bucket).map_err(|e| {
-                        RinferError::OutOfMemory(format!("CUDA alloc({bucket} bytes): {e:?}"))
-                    })?;
-                    CudaRawAlloc { slice, bucket }
-                }
+                None => match stream.alloc_zeros::<u8>(bucket) {
+                    Ok(slice) => CudaRawAlloc { slice, bucket },
+                    Err(_) => {
+                        let _ = stream.synchronize();
+                        pool.clear();
+                        let slice = stream.alloc_zeros::<u8>(bucket).map_err(|e| {
+                            RinferError::OutOfMemory(format!("CUDA alloc({bucket} bytes): {e:?}"))
+                        })?;
+                        CudaRawAlloc { slice, bucket }
+                    }
+                },
             };
             let alloc_id = NEXT_ALLOC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(Self {

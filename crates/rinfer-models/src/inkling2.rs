@@ -849,6 +849,7 @@ impl Inkling2LoopModel {
                 experts,
                 controllers,
             });
+            backend.end_step_and_sync()?;
         }
 
         let conv_pool = Mutex::new(Inkling2ConvPool::new(
@@ -1100,6 +1101,7 @@ impl Inkling2LoopModel {
                 experts,
                 controllers,
             });
+            backend.end_step_and_sync()?;
         }
 
         let conv_pool = Mutex::new(Inkling2ConvPool::new(
@@ -1789,6 +1791,7 @@ impl Inkling2LoopModel {
             None => true,
         };
         if need_alloc {
+            b.clear_captured_graphs();
             let cap_t = t.max(128).next_power_of_two();
             let cap_out = num_out.max(32).next_power_of_two();
             let cap_seqs = total_seqs.max(32).next_power_of_two();

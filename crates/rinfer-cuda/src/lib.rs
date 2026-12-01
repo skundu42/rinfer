@@ -6319,6 +6319,41 @@ mod cuda_backend {
                         .launch(cfg1)
                 }.map_err(|e| RinferError::BackendError(format!("cuda inkling2_moe_mxfp8_fast s1: {e:?}")))?;
 
+                let need_out = (t as usize) * (hidden as usize);
+                let ws_guard = self.rt.ensure_ink2_moe_ws(total_slots as usize, need_out)?;
+                if let Some(ref ws) = *ws_guard {
+                    if ws.out_f32_cap >= need_out {
+                        let ofp = ws.out_f32.device_ptr(&self.rt.stream).0;
+                        let out_n = t * hidden;
+                        let fz = self.rt.func("inkling2_zero_f32_kernel")?;
+                        unsafe {
+                            self.rt.stream.launch_builder(&fz)
+                                .arg(&ofp).arg(&out_n)
+                                .launch(LaunchConfig { grid_dim: (out_n.div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                        }.map_err(|e| RinferError::BackendError(format!("cuda ink2_moe_mxfp8_split_zero: {e:?}")))?;
+
+                        let f2 = self.rt.func("inkling2_moe_mxfp8_down_reduce_split")?;
+                        unsafe {
+                            self.rt.stream.launch_builder(&f2)
+                                .arg(&ip).arg(&w2f).arg(&w2s).arg(&eidp).arg(&wtp).arg(&ofp)
+                                .arg(&t).arg(&top_k).arg(&hidden).arg(&inter).arg(&idt)
+                                .launch(LaunchConfig {
+                                    grid_dim: (hidden.div_ceil(4), total_slots, 1),
+                                    block_dim: (32, 4, 1),
+                                    shared_mem_bytes: inter * 4,
+                                })
+                        }.map_err(|e| RinferError::BackendError(format!("cuda ink2_moe_mxfp8_split s2: {e:?}")))?;
+
+                        let fc = self.rt.func("inkling2_cast_f32_to_out_kernel")?;
+                        unsafe {
+                            self.rt.stream.launch_builder(&fc)
+                                .arg(&ofp).arg(&op).arg(&out_n).arg(&odt)
+                                .launch(LaunchConfig { grid_dim: (out_n.div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                        }.map_err(|e| RinferError::BackendError(format!("cuda ink2_moe_mxfp8_split_cast: {e:?}")))?;
+                        return Ok(());
+                    }
+                }
+
                 let f2 = self.rt.func("inkling2_moe_mxfp8_down_reduce_fast")?;
                 let cfg2 = LaunchConfig {
                     grid_dim: (hidden.div_ceil(4), t, 1),
@@ -6459,6 +6494,7 @@ mod cuda_backend {
                     .launch(cfg)
             }
             .map_err(|e| RinferError::BackendError(format!("cuda repack_ink2_nvfp4_to_marlin: {e:?}")))?;
+            let _ = self.rt.ensure_ink2_moe_ws(16_384, 2048 * 2560)?;
             Ok(Some((packed, scales_t)))
         }
 
@@ -6574,6 +6610,37 @@ mod cuda_backend {
                     .arg(&t).arg(&top_k).arg(&inter).arg(&hidden).arg(&gate_softcap).arg(&up_softcap).arg(&xdt).arg(&idt)
                     .launch(LaunchConfig { grid_dim: (inter.div_ceil(16), total_slots, 1), block_dim: (32, 4, 1), shared_mem_bytes: hidden * 2 })
             }.map_err(|e| RinferError::BackendError(format!("cuda ink2_marlin_m1 s1: {e:?}")))?;
+
+            let need_out = (t as usize) * (hidden as usize);
+            let ws_guard = self.rt.ensure_ink2_moe_ws(total_slots as usize, need_out)?;
+            if let Some(ref ws) = *ws_guard {
+                if ws.out_f32_cap >= need_out {
+                    let ofp = ws.out_f32.device_ptr(&self.rt.stream).0;
+                    let out_n = t * hidden;
+                    let fz = self.rt.func("inkling2_zero_f32_kernel")?;
+                    unsafe {
+                        self.rt.stream.launch_builder(&fz)
+                            .arg(&ofp).arg(&out_n)
+                            .launch(LaunchConfig { grid_dim: (out_n.div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                    }.map_err(|e| RinferError::BackendError(format!("cuda ink2_marlin_m1_zero: {e:?}")))?;
+
+                    let f2 = self.rt.func("inkling2_moe_nvfp4_marlin_down_m1_split")?;
+                    unsafe {
+                        self.rt.stream.launch_builder(&f2)
+                            .arg(&ip).arg(&w2p).arg(&w2s).arg(&w2e).arg(&eidp).arg(&wtp).arg(&ofp)
+                            .arg(&t).arg(&top_k).arg(&hidden).arg(&inter).arg(&idt)
+                            .launch(LaunchConfig { grid_dim: (hidden.div_ceil(16), total_slots, 1), block_dim: (32, 4, 1), shared_mem_bytes: inter * 2 })
+                    }.map_err(|e| RinferError::BackendError(format!("cuda ink2_marlin_m1_split s2: {e:?}")))?;
+
+                    let fc = self.rt.func("inkling2_cast_f32_to_out_kernel")?;
+                    unsafe {
+                        self.rt.stream.launch_builder(&fc)
+                            .arg(&ofp).arg(&op).arg(&out_n).arg(&odt)
+                            .launch(LaunchConfig { grid_dim: (out_n.div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                    }.map_err(|e| RinferError::BackendError(format!("cuda ink2_marlin_m1_cast: {e:?}")))?;
+                    return Ok(());
+                }
+            }
 
             let f2 = self.rt.func("inkling2_moe_nvfp4_marlin_down_m1")?;
             unsafe {

@@ -326,7 +326,7 @@ fn build_gdn_pool(
         }
     }
     if let Some((cd, vd, ck, vh, khd, vhd)) = first {
-        let default_slots = if gdn_count >= 32 { 24 } else { 64 };
+        let default_slots = if gdn_count >= 32 { 20 } else { 64 };
         let max_slots = std::env::var("RINFER_GDN_MAX_SLOTS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -863,6 +863,7 @@ impl DecoderTransformer {
                 channel_mixer,
                 layer_scalar: None,
             });
+            backend.end_step_and_sync()?;
         }
 
         let (final_norm, lm_head, score_head) = if pp_rank == pp_size - 1 {
