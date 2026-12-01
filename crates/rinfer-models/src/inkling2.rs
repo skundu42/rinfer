@@ -1248,19 +1248,7 @@ impl Inkling2LoopModel {
         mg_down: &mut Tensor,
         out_f32: &mut Tensor,
     ) -> Result<()> {
-        let h = h_f32.shape.dim(1)?;
-        let rank = gate.down_weight.shape.dim(0)?;
-        if t <= 16 && h <= 4096 && rank <= 256 {
-            return backend.inkling2_message_gate_fused(
-                h_f32,
-                msg_f32,
-                &gate.down_weight,
-                &gate.forget_weight,
-                &gate.gain_weight,
-                eps,
-                out_f32,
-            );
-        }
+        let _ = gate.down_weight.shape.dim(0)?;
         let mut cat = mg_cat.slice_outer(0, t)?;
         let mut down = mg_down.slice_outer(0, t)?;
         backend.inkling2_dual_rmsnorm_concat(h_f32, msg_f32, eps, &mut cat)?;

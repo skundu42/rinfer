@@ -176,8 +176,10 @@ mod cuda_ctx {
         pub total_tiles: CudaSlice<u8>,
         pub sorted_slots: CudaSlice<u8>,
         pub out_f32: CudaSlice<u8>,
+        pub x_f16: CudaSlice<u8>,
         pub slots_cap: usize,
         pub out_f32_cap: usize,
+        pub x_f16_cap: usize,
     }
 
     pub struct Fp8AWorkspace {
@@ -204,6 +206,7 @@ mod cuda_ctx {
         pub attn_split_meta_cap: usize,
         pub ink2_moe_ws: Mutex<Option<Inkling2MoeWorkspace>>,
         pub ink2_prefill_meta: Mutex<Option<(CudaSlice<u8>, usize)>>,
+        pub router_logits_ws: Mutex<(CudaSlice<u8>, usize)>,
         pub gdn_o_f32: Mutex<Option<(CudaSlice<u8>, usize)>>,
         pub fp8_splitk_f32: Mutex<(CudaSlice<u8>, usize)>,
         pub fp8_a_ws: Mutex<Fp8AWorkspace>,
@@ -344,6 +347,10 @@ mod cuda_ctx {
             let gdn_init_buf = stream
                 .alloc_zeros::<u8>(gdn_init_cap * std::mem::size_of::<f32>())
                 .map_err(|e| RinferError::OutOfMemory(format!("CUDA gdn_o_f32: {e:?}")))?;
+            let router_logits_cap: usize = 64 * 256;
+            let router_logits_buf = stream
+                .alloc_zeros::<u8>(router_logits_cap * std::mem::size_of::<f32>())
+                .map_err(|e| RinferError::OutOfMemory(format!("CUDA router_logits_ws: {e:?}")))?;
 
             Ok(Self {
                 device_id: DeviceId::Cuda(ordinal),
@@ -362,6 +369,7 @@ mod cuda_ctx {
                 attn_split_meta_cap,
                 ink2_moe_ws: Mutex::new(None),
                 ink2_prefill_meta: Mutex::new(None),
+                router_logits_ws: Mutex::new((router_logits_buf, router_logits_cap)),
                 gdn_o_f32: Mutex::new(Some((gdn_init_buf, gdn_init_cap))),
                 fp8_splitk_f32: Mutex::new((fp8_splitk_f32, fp8_splitk_cap)),
                 fp8_a_ws: Mutex::new(Fp8AWorkspace {
@@ -488,7 +496,11 @@ mod cuda_ctx {
             let mut ws_guard = self.ink2_moe_ws.lock();
             let ok_existing = ws_guard
                 .as_ref()
-                .map(|ws| ws.slots_cap >= need_slots && ws.out_f32_cap >= need_out)
+                .map(|ws| {
+                    ws.slots_cap >= need_slots
+                        && ws.out_f32_cap >= need_out
+                        && ws.x_f16_cap >= need_out
+                })
                 .unwrap_or(false);
             if !ok_existing && !self.is_capturing() {
                 let s_cap = need_slots.max(16_384);
@@ -505,11 +517,32 @@ mod cuda_ctx {
                     total_tiles: alloc(4)?,
                     sorted_slots: alloc(s_cap * 4)?,
                     out_f32: alloc(o_cap * 4)?,
+                    x_f16: alloc(o_cap * 2)?,
                     slots_cap: s_cap,
                     out_f32_cap: o_cap,
+                    x_f16_cap: o_cap,
                 });
             }
             Ok(ws_guard)
+        }
+
+        pub fn ensure_router_logits_ws(
+            &self,
+            need_elems: usize,
+        ) -> Result<Option<parking_lot::MutexGuard<'_, (CudaSlice<u8>, usize)>>> {
+            let mut guard = self.router_logits_ws.lock();
+            if guard.1 < need_elems {
+                if self.is_capturing() {
+                    return Ok(None);
+                }
+                let new_cap = need_elems.max(256 * 256);
+                let buf = self
+                    .stream
+                    .alloc_zeros::<u8>(new_cap * std::mem::size_of::<f32>())
+                    .map_err(|e| RinferError::OutOfMemory(format!("CUDA router_logits_ws: {e:?}")))?;
+                *guard = (buf, new_cap);
+            }
+            Ok(Some(guard))
         }
 
         pub fn ensure_gdn_ws(

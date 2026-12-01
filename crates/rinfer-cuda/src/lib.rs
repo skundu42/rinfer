@@ -903,7 +903,7 @@ mod cuda_backend {
                         (
                             "gemv_vec8_m1_splitk",
                             LaunchConfig {
-                                grid_dim: (nu, 1, 1),
+                                grid_dim: (nu.div_ceil(2), 1, 1),
                                 block_dim: (32, 4, 1),
                                 shared_mem_bytes: 0,
                             },
@@ -1339,7 +1339,11 @@ mod cuda_backend {
                         None
                     };
                     if m == 1 && b128_ok {
-                        let (kname, grid_x) = if n <= 16384 {
+                        let (kname, grid_x) = if self.rt.sm_version >= 89 && (n & 3) == 0 && n >= 4096 {
+                            ("quant_matmul_fp8_vec1_b128_r4", n.div_ceil(16))
+                        } else if self.rt.sm_version >= 89 {
+                            ("quant_matmul_fp8_vec1_b128_4w_r2", n.div_ceil(2))
+                        } else if n <= 16384 {
                             ("quant_matmul_fp8_vec1_b128_4w", n)
                         } else {
                             ("quant_matmul_fp8_vec1_b128_1w", n.div_ceil(4))
@@ -1388,8 +1392,8 @@ mod cuda_backend {
                         }
                         .map_err(|e| RinferError::BackendError(format!("cuda quantize_a_fp8_b128: {e:?}")))?;
 
-                        let n_tiles = n.div_ceil(64);
-                        let (kname, m_tiles, want_sk) = if m <= 16 {
+                        let (kname, n_tiles, m_tiles, want_sk, block_warps) = if m <= 16 {
+                            let n_tiles = n.div_ceil(64);
                             let target_sk = if n_tiles < 256 {
                                 256u32.div_ceil(n_tiles)
                             } else {
@@ -1404,10 +1408,36 @@ mod cuda_backend {
                             };
                             (
                                 "quant_gemm_fp8_tc_sm89_small_m_splitk",
+                                n_tiles,
                                 1u32,
                                 sk.min(sc_cols).max(1),
+                                4u32,
+                            )
+                        } else if m >= 64 {
+                            let n_tiles = n.div_ceil(128);
+                            let m_tiles = m.div_ceil(128);
+                            let total_tiles = n_tiles * m_tiles;
+                            let target_sk = if total_tiles < 128 {
+                                128u32.div_ceil(total_tiles)
+                            } else {
+                                1
+                            };
+                            let sk = if target_sk > 2 {
+                                4
+                            } else if target_sk > 1 {
+                                2
+                            } else {
+                                1
+                            };
+                            (
+                                "quant_gemm_fp8_tc_sm89_128x128",
+                                n_tiles,
+                                m_tiles,
+                                sk.min(sc_cols).max(1),
+                                8u32,
                             )
                         } else {
+                            let n_tiles = n.div_ceil(64);
                             let use_bm32 = m <= 48;
                             let bm = if use_bm32 { 32u32 } else { 64u32 };
                             let mt = m.div_ceil(bm);
@@ -1430,8 +1460,10 @@ mod cuda_backend {
                                 } else {
                                     "quant_gemm_fp8_tc_sm89"
                                 },
+                                n_tiles,
                                 mt,
                                 sk.min(sc_cols).max(1),
+                                4u32,
                             )
                         };
 
@@ -1477,7 +1509,7 @@ mod cuda_backend {
                                     .arg(&odt)
                                     .launch(LaunchConfig {
                                         grid_dim: (n_tiles, m_tiles, want_sk),
-                                        block_dim: (32, 4, 1),
+                                        block_dim: (32, block_warps, 1),
                                         shared_mem_bytes: 0,
                                     })
                             }
@@ -1519,7 +1551,7 @@ mod cuda_backend {
                                     .arg(&odt)
                                     .launch(LaunchConfig {
                                         grid_dim: (n_tiles, m_tiles, 1),
-                                        block_dim: (32, 4, 1),
+                                        block_dim: (32, block_warps, 1),
                                         shared_mem_bytes: 0,
                                     })
                             }
@@ -4874,7 +4906,7 @@ mod cuda_backend {
                         if cap >= need_elems {
                             let ofp = o_buf.device_ptr(&self.rt.stream).0;
                             let tu = t as u32;
-                            let fv = self.rt.func("gdn_recurrent_batched_d128_vtiled_kernel")?;
+                            let fv = self.rt.func("gdn_recurrent_batched_d128_warp_v_kernel")?;
                             unsafe {
                                 self.rt
                                     .stream
@@ -4894,14 +4926,14 @@ mod cuda_backend {
                                     .arg(&has_qsl)
                                     .arg(&abdt)
                                     .launch(LaunchConfig {
-                                        grid_dim: (nvh * 4, nsu, 1),
-                                        block_dim: (128, 1, 1),
+                                        grid_dim: (nvh * 16, nsu, 1),
+                                        block_dim: (32, 8, 1),
                                         shared_mem_bytes: 0,
                                     })
                             }
                             .map_err(|e| {
                                 RinferError::BackendError(format!(
-                                    "cuda gdn_recurrent_batched_d128_vtiled: {e:?}"
+                                    "cuda gdn_recurrent_batched_d128_warp_v: {e:?}"
                                 ))
                             })?;
 
@@ -6880,6 +6912,34 @@ mod cuda_backend {
                         let bm = 16u32;
                         let act_max = num_experts.min(total_slots);
                         let max_m_tiles = (act_max + (total_slots - act_max) / 16).max(1);
+                        let need_x_elems = (t as usize) * (hidden as usize);
+                        let (eff_xp, eff_xdt) = if x.dtype == DType::BF16
+                            && (hidden & 7) == 0
+                            && (xp & 15) == 0
+                            && ws.x_f16_cap >= need_x_elems
+                        {
+                            let xfp = ws.x_f16.device_ptr(&self.rt.stream).0;
+                            let n_elems = t * hidden;
+                            let fc = self.rt.func("inkling2_cast_to_f16_kernel")?;
+                            unsafe {
+                                self.rt
+                                    .stream
+                                    .launch_builder(&fc)
+                                    .arg(&xp)
+                                    .arg(&xfp)
+                                    .arg(&n_elems)
+                                    .arg(&xdt)
+                                    .launch(LaunchConfig {
+                                        grid_dim: (n_elems.div_ceil(256), 1, 1),
+                                        block_dim: (256, 1, 1),
+                                        shared_mem_bytes: 0,
+                                    })
+                            }
+                            .map_err(|e| RinferError::BackendError(format!("cuda ink2_cast_to_f16: {e:?}")))?;
+                            (xfp, dtype_code(DType::F16)?)
+                        } else {
+                            (xp, xdt)
+                        };
 
                         let fg = self.rt.func("inkling2_moe_group_tokens_kernel")?;
                         unsafe {
@@ -6892,9 +6952,9 @@ mod cuda_backend {
                         let f1 = self.rt.func("inkling2_moe_nvfp4_marlin_gate_up_grouped")?;
                         unsafe {
                             self.rt.stream.launch_builder(&f1)
-                                .arg(&xp).arg(&w13p).arg(&w13s).arg(&w13e)
+                                .arg(&eff_xp).arg(&w13p).arg(&w13s).arg(&w13e)
                                 .arg(&tep).arg(&tmsp).arg(&tmcp).arg(&ttp).arg(&ssp).arg(&ip)
-                                .arg(&top_k).arg(&inter).arg(&hidden).arg(&gate_softcap).arg(&up_softcap).arg(&xdt).arg(&idt)
+                                .arg(&top_k).arg(&inter).arg(&hidden).arg(&gate_softcap).arg(&up_softcap).arg(&eff_xdt).arg(&idt)
                                 .launch(LaunchConfig { grid_dim: (inter.div_ceil(64), max_m_tiles, 1), block_dim: (32, 4, 1), shared_mem_bytes: 0 })
                         }.map_err(|e| RinferError::BackendError(format!("cuda ink2_marlin_grouped s1: {e:?}")))?;
 
@@ -6944,7 +7004,7 @@ mod cuda_backend {
                     self.rt.stream.launch_builder(&f2)
                         .arg(&ip).arg(&w2p).arg(&w2s).arg(&w2e).arg(&eidp).arg(&wtp).arg(&op)
                         .arg(&t).arg(&top_k).arg(&hidden).arg(&inter).arg(&idt)
-                        .launch(LaunchConfig { grid_dim: (hidden.div_ceil(16), total_slots, 1), block_dim: (32, 4, 1), shared_mem_bytes: inter * 2 })
+                        .launch(LaunchConfig { grid_dim: (hidden.div_ceil(64), total_slots, 1), block_dim: (32, 4, 1), shared_mem_bytes: inter * 2 })
                 }.map_err(|e| RinferError::BackendError(format!("cuda ink2_marlin_m1_split s2: {e:?}")))?;
                 return Ok(());
             }
@@ -6967,7 +7027,7 @@ mod cuda_backend {
                         self.rt.stream.launch_builder(&f2)
                             .arg(&ip).arg(&w2p).arg(&w2s).arg(&w2e).arg(&eidp).arg(&wtp).arg(&ofp)
                             .arg(&t).arg(&top_k).arg(&hidden).arg(&inter).arg(&idt)
-                            .launch(LaunchConfig { grid_dim: (hidden.div_ceil(16), total_slots, 1), block_dim: (32, 4, 1), shared_mem_bytes: inter * 2 })
+                            .launch(LaunchConfig { grid_dim: (hidden.div_ceil(64), total_slots, 1), block_dim: (32, 4, 1), shared_mem_bytes: inter * 2 })
                     }.map_err(|e| RinferError::BackendError(format!("cuda ink2_marlin_m1_split s2: {e:?}")))?;
 
                     let fc = self.rt.func("inkling2_cast_f32_to_out_kernel")?;
@@ -7335,6 +7395,59 @@ mod cuda_backend {
                     u32::from(use_sigmoid),
                 );
                 let (xdt, gwdt) = (dtype_code(x.dtype)?, dtype_code(gate_weight.dtype)?);
+                let need_logits = (t as usize) * (e_cnt as usize);
+                if let Some(ref ws_guard) = self.rt.ensure_router_logits_ws(need_logits)? {
+                    let lp = ws_guard.0.device_ptr(&self.rt.stream).0;
+                    let f1 = self.rt.func("inkling2_router_gemv_kernel")?;
+                    unsafe {
+                        self.rt
+                            .stream
+                            .launch_builder(&f1)
+                            .arg(&xp)
+                            .arg(&gwp)
+                            .arg(&lp)
+                            .arg(&t)
+                            .arg(&h)
+                            .arg(&e_cnt)
+                            .arg(&xdt)
+                            .arg(&gwdt)
+                            .launch(LaunchConfig {
+                                grid_dim: (e_cnt.div_ceil(4), t, 1),
+                                block_dim: (32, 4, 1),
+                                shared_mem_bytes: h * 4,
+                            })
+                    }
+                    .map_err(|e| RinferError::BackendError(format!("cuda ink2_router_gemv: {e:?}")))?;
+
+                    let f2 = self.rt.func("moe_topk_route_kernel")?;
+                    let ldt: i32 = 0; // DTYPE_F32
+                    unsafe {
+                        self.rt
+                            .stream
+                            .launch_builder(&f2)
+                            .arg(&lp)
+                            .arg(&gbp)
+                            .arg(&oip)
+                            .arg(&owp)
+                            .arg(&t)
+                            .arg(&e_cnt)
+                            .arg(&ku)
+                            .arg(&sig_u)
+                            .arg(&norm_u)
+                            .arg(&has_bias)
+                            .arg(&route_scale)
+                            .arg(&ldt)
+                            .arg(&gbdt)
+                            .launch(LaunchConfig {
+                                grid_dim: (t, 1, 1),
+                                block_dim: (64, 1, 1),
+                                shared_mem_bytes: 0,
+                            })
+                    }
+                    .map_err(|e| RinferError::BackendError(format!("cuda ink2_router_topk: {e:?}")))?;
+                    return Ok(());
+                }
+
                 let f = self.rt.func("inkling2_router_topk_fused_kernel")?;
                 let cfg = LaunchConfig {
                     grid_dim: (t, 1, 1),

@@ -2416,7 +2416,7 @@ mod cuda_parity {
         let gw13_es = gpu.from_host_bytes(bytemuck::cast_slice(&w13_es), Shape::from_dims(&[e]), DType::F32).unwrap();
         let gw2_es = gpu.from_host_bytes(bytemuck::cast_slice(&w2_es), Shape::from_dims(&[e]), DType::F32).unwrap();
 
-        for t in [1usize, 8usize, 16usize] {
+        for t in [1usize, 2usize, 4usize, 16usize, 64usize] {
             let x_v: Vec<f32> = (0..t * h).map(|i| ((i % 19) as f32 - 9.0) * 0.08).collect();
             let eids: Vec<u32> = (0..t * top_k).map(|i| ((i * 3 + 1) % e) as u32).collect();
             let wts: Vec<f32> = (0..t * top_k).map(|i| 0.5 + (i % 4) as f32 * 0.25).collect();
@@ -2660,34 +2660,35 @@ mod cuda_parity {
             assert!(max_abs_diff(&cpu, &gpu, &cvc, &gvc) < 2e-2);
         }
 
-        // 6. inkling2_router_topk_fused (T=1 and T=4, E=64, top_k=8, sigmoid + bias + route_scale)
-        {
-            let rt = 4usize;
-            let rh = 256usize;
-            let re = 64usize;
-            let rtopk = 8usize;
-            let rx: Vec<f32> = (0..rt * rh).map(|i| ((i % 23) as f32 - 11.0) * 0.08).collect();
-            let rgw: Vec<f32> = (0..re * rh).map(|i| ((i % 19) as f32 - 9.0) * 0.05).collect();
-            let rgb: Vec<f32> = (0..re).map(|i| (i as f32) * 0.01 - 0.3).collect();
+        // 6. inkling2_router_topk_fused (T=1 and T=4, E=64, top_k=8, F32 and BF16 gate_w)
+        for gw_dt in [DType::F32, DType::BF16] {
+            for rt in [1usize, 4usize] {
+                let rh = 256usize;
+                let re = 64usize;
+                let rtopk = 8usize;
+                let rx: Vec<f32> = (0..rt * rh).map(|i| ((i % 23) as f32 - 11.0) * 0.08).collect();
+                let rgw: Vec<f32> = (0..re * rh).map(|i| ((i % 19) as f32 - 9.0) * 0.05).collect();
+                let rgb: Vec<f32> = (0..re).map(|i| (i as f32) * 0.01 - 0.3).collect();
 
-            let crx = upload_f32_as(&cpu, &rx, &[rt, rh], DType::BF16);
-            let crgw = upload_f32_as(&cpu, &rgw, &[re, rh], DType::F32);
-            let crgb = upload_f32_as(&cpu, &rgb, &[re], DType::F32);
-            let mut ceids = cpu.alloc_zeros(Shape::from_dims(&[rt, rtopk]), DType::U32).unwrap();
-            let mut cwts = cpu.alloc_zeros(Shape::from_dims(&[rt, rtopk]), DType::F32).unwrap();
-            cpu.inkling2_router_topk_fused(&crx, &crgw, Some(&crgb), rtopk, true, true, 2.5, &mut ceids, &mut cwts).unwrap();
+                let crx = upload_f32_as(&cpu, &rx, &[rt, rh], DType::BF16);
+                let crgw = upload_f32_as(&cpu, &rgw, &[re, rh], gw_dt);
+                let crgb = upload_f32_as(&cpu, &rgb, &[re], DType::F32);
+                let mut ceids = cpu.alloc_zeros(Shape::from_dims(&[rt, rtopk]), DType::U32).unwrap();
+                let mut cwts = cpu.alloc_zeros(Shape::from_dims(&[rt, rtopk]), DType::F32).unwrap();
+                cpu.inkling2_router_topk_fused(&crx, &crgw, Some(&crgb), rtopk, true, true, 2.5, &mut ceids, &mut cwts).unwrap();
 
-            let grx = upload_f32_as(&gpu, &rx, &[rt, rh], DType::BF16);
-            let grgw = upload_f32_as(&gpu, &rgw, &[re, rh], DType::F32);
-            let grgb = upload_f32_as(&gpu, &rgb, &[re], DType::F32);
-            let mut geids = gpu.alloc_zeros(Shape::from_dims(&[rt, rtopk]), DType::U32).unwrap();
-            let mut gwts = gpu.alloc_zeros(Shape::from_dims(&[rt, rtopk]), DType::F32).unwrap();
-            gpu.inkling2_router_topk_fused(&grx, &grgw, Some(&grgb), rtopk, true, true, 2.5, &mut geids, &mut gwts).unwrap();
+                let grx = upload_f32_as(&gpu, &rx, &[rt, rh], DType::BF16);
+                let grgw = upload_f32_as(&gpu, &rgw, &[re, rh], gw_dt);
+                let grgb = upload_f32_as(&gpu, &rgb, &[re], DType::F32);
+                let mut geids = gpu.alloc_zeros(Shape::from_dims(&[rt, rtopk]), DType::U32).unwrap();
+                let mut gwts = gpu.alloc_zeros(Shape::from_dims(&[rt, rtopk]), DType::F32).unwrap();
+                gpu.inkling2_router_topk_fused(&grx, &grgw, Some(&grgb), rtopk, true, true, 2.5, &mut geids, &mut gwts).unwrap();
 
-            let c_id_b = cpu.copy_to_host(&ceids).unwrap();
-            let g_id_b = gpu.copy_to_host(&geids).unwrap();
-            assert_eq!(c_id_b, g_id_b, "router_topk_fused expert ids mismatch");
-            assert!(max_abs_diff(&cpu, &gpu, &cwts, &gwts) < 1e-4);
+                let c_id_b = cpu.copy_to_host(&ceids).unwrap();
+                let g_id_b = gpu.copy_to_host(&geids).unwrap();
+                assert_eq!(c_id_b, g_id_b, "router_topk_fused expert ids mismatch (gw_dt={gw_dt}, rt={rt})");
+                assert!(max_abs_diff(&cpu, &gpu, &cwts, &gwts) < 2e-3, "router_topk_fused wts mismatch (gw_dt={gw_dt}, rt={rt})");
+            }
         }
 
         // 7. inkling2_message_gate_fused (F32 H/M, BF16 weights, rank=64)
@@ -2795,7 +2796,7 @@ mod cuda_parity {
                 in_features: k,
             };
             for dt in [DType::BF16, DType::F16] {
-                for m in [1usize, 2, 4, 8, 16, 32, 64, 128, 135] {
+                for m in [1usize, 2, 4, 8, 16, 32, 64, 128, 135, 256] {
                     let a_v: Vec<f32> = (0..m * k).map(|i| ((i % 29) as f32 - 14.0) * 0.06).collect();
                     let ca = upload_f32_as(&cpu, &a_v, &[m, k], dt);
                     let ga = upload_f32_as(&gpu, &a_v, &[m, k], dt);
@@ -2817,7 +2818,7 @@ mod cuda_parity {
         let k = 5120usize;
         let sc_cols = k / 128;
 
-        for n in [5120usize, 16384usize] {
+        for n in [4096usize, 5120usize, 17408usize] {
             let sc_rows = n / 128;
             let w_fp8: Vec<u8> = (0..n * k)
                 .map(|i| rinfer_core::f32_to_e4m3((((i * 13 + 3) % 23) as f32 - 11.0) * 0.25))
@@ -2842,7 +2843,7 @@ mod cuda_parity {
             };
 
             for dt in [DType::BF16, DType::F16] {
-                for m in [1usize, 2, 4, 8, 16, 32, 64, 128, 135] {
+                for m in [1usize, 2, 4, 8, 16, 32, 64, 128, 135, 256] {
                     let a_v: Vec<f32> = (0..m * k)
                         .map(|i| (((i * 17 + 5) % 41) as f32 - 20.0) * 0.015)
                         .collect();
