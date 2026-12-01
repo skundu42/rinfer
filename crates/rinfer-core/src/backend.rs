@@ -828,7 +828,7 @@ pub trait ComputeBackend: Send + Sync {
         ))
     }
 
-    /// Inkling-2 PagedAttention decode with learned relative position bias + per-token attention sinks.
+    /// Inkling-2 PagedAttention decode with learned relative position bias + per-token attention sinks + optional sigmoid gate.
     #[allow(clippy::too_many_arguments)]
     fn inkling2_paged_attention_decode(
         &self,
@@ -843,6 +843,7 @@ pub trait ComputeBackend: Send + Sync {
         _scale: f32,
         _sliding_window: Option<usize>,
         _kv_scale: Option<(f32, f32)>,
+        _gate: Option<&Tensor>,
         _out: &mut Tensor,
     ) -> Result<()> {
         Err(crate::error::RinferError::Unsupported(
@@ -850,7 +851,7 @@ pub trait ComputeBackend: Send + Sync {
         ))
     }
 
-    /// Inkling-2 causal PagedAttention prefill with learned relative position bias + per-token attention sinks.
+    /// Inkling-2 causal PagedAttention prefill with learned relative position bias + per-token attention sinks + optional sigmoid gate.
     #[allow(clippy::too_many_arguments)]
     fn inkling2_paged_attention_prefill(
         &self,
@@ -866,6 +867,7 @@ pub trait ComputeBackend: Send + Sync {
         _scale: f32,
         _sliding_window: Option<usize>,
         _kv_scale: Option<(f32, f32)>,
+        _gate: Option<&Tensor>,
         _out: &mut Tensor,
     ) -> Result<()> {
         Err(crate::error::RinferError::Unsupported(
@@ -890,6 +892,7 @@ pub trait ComputeBackend: Send + Sync {
         _up_softcap: f32,
         _inter_buf: &mut Tensor,
         _out: &mut Tensor,
+        _out_prezeroed: bool,
     ) -> Result<()> {
         Err(crate::error::RinferError::Unsupported(
             "inkling2_moe_nvfp4 not implemented".into(),
@@ -911,6 +914,7 @@ pub trait ComputeBackend: Send + Sync {
         _up_softcap: f32,
         _inter_buf: &mut Tensor,
         _out: &mut Tensor,
+        _out_prezeroed: bool,
     ) -> Result<()> {
         Err(crate::error::RinferError::Unsupported(
             "inkling2_moe_mxfp8 not implemented".into(),
@@ -951,6 +955,7 @@ pub trait ComputeBackend: Send + Sync {
         _up_softcap: f32,
         _inter_buf: &mut Tensor,
         _out: &mut Tensor,
+        _out_prezeroed: bool,
     ) -> Result<()> {
         Err(crate::error::RinferError::Unsupported(
             "inkling2_moe_nvfp4_marlin not implemented".into(),
@@ -1014,10 +1019,11 @@ pub trait ComputeBackend: Send + Sync {
     /// When `residual_in` is `Some(r_in)`, `residual_f32 = f32(r_in) + conv_out`;
     /// when `residual_in` is `None`, `residual_f32 += conv_out`.
     /// When `out_dt` is `Some(o)`, writes the updated residual cast to `o.dtype`.
+    /// When `clear_x` is `true` and `x.dtype == DType::F32`, zeroes `x` after reading it.
     #[allow(clippy::too_many_arguments)]
     fn inkling2_sconv_static_add_residual(
         &self,
-        _x: &Tensor,
+        _x: &mut Tensor,
         _weight: &Tensor,
         _conv_pool: &mut Tensor,
         _seq_slots: &Tensor,
@@ -1027,9 +1033,60 @@ pub trait ComputeBackend: Send + Sync {
         _residual_in: Option<&Tensor>,
         _residual_f32: &mut Tensor,
         _out_dt: Option<&mut Tensor>,
+        _clear_x: bool,
     ) -> Result<()> {
         Err(crate::error::RinferError::Unsupported(
             "inkling2_sconv_static_add_residual not implemented".into(),
+        ))
+    }
+
+    /// Fused Inkling-2 MoE router: F32 cast + `x @ gate_weight^T` + sigmoid/softmax + optional bias + top-k + normalize * `route_scale`.
+    #[allow(clippy::too_many_arguments)]
+    fn inkling2_router_topk_fused(
+        &self,
+        _x: &Tensor,
+        _gate_weight: &Tensor,
+        _gate_bias: Option<&Tensor>,
+        _top_k: usize,
+        _norm_topk_prob: bool,
+        _use_sigmoid: bool,
+        _route_scale: f32,
+        _out_expert_ids: &mut Tensor,
+        _out_weights: &mut Tensor,
+    ) -> Result<()> {
+        Err(crate::error::RinferError::Unsupported(
+            "inkling2_router_topk_fused not implemented".into(),
+        ))
+    }
+
+    /// Fused Inkling-2 message gate: dual unweighted RMSNorm + `[norm(h), norm(m)] @ down_weight^T` + `(1 - tanh(fg)) * h + tanh(gn) * m`.
+    #[allow(clippy::too_many_arguments)]
+    fn inkling2_message_gate_fused(
+        &self,
+        _h: &Tensor,
+        _m: &Tensor,
+        _down_w: &Tensor,
+        _forget_w: &Tensor,
+        _gain_w: &Tensor,
+        _eps: f32,
+        _out: &mut Tensor,
+    ) -> Result<()> {
+        Err(crate::error::RinferError::Unsupported(
+            "inkling2_message_gate_fused not implemented".into(),
+        ))
+    }
+
+    /// Fused Inkling-2 block attention residual mixing + per-query weighted RMSNorm into `outs[0..Q]`.
+    fn inkling2_attn_res_mix_rmsnorm(
+        &self,
+        _states: &[&Tensor],
+        _queries: &Tensor,
+        _norm_weights: &[&Tensor],
+        _eps: f32,
+        _outs: &mut [&mut Tensor],
+    ) -> Result<()> {
+        Err(crate::error::RinferError::Unsupported(
+            "inkling2_attn_res_mix_rmsnorm not implemented".into(),
         ))
     }
 

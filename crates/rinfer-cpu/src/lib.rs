@@ -1052,6 +1052,7 @@ impl ComputeBackend for CpuBackend {
         scale: f32,
         sliding_window: Option<usize>,
         kv_scale: Option<(f32, f32)>,
+        gate: Option<&Tensor>,
         out: &mut Tensor,
     ) -> Result<()> {
         inkling2::paged_attention_decode(
@@ -1066,6 +1067,7 @@ impl ComputeBackend for CpuBackend {
             scale,
             sliding_window,
             kv_scale,
+            gate,
             out,
         )
     }
@@ -1084,6 +1086,7 @@ impl ComputeBackend for CpuBackend {
         scale: f32,
         sliding_window: Option<usize>,
         kv_scale: Option<(f32, f32)>,
+        gate: Option<&Tensor>,
         out: &mut Tensor,
     ) -> Result<()> {
         inkling2::paged_attention_prefill(
@@ -1099,6 +1102,7 @@ impl ComputeBackend for CpuBackend {
             scale,
             sliding_window,
             kv_scale,
+            gate,
             out,
         )
     }
@@ -1118,6 +1122,7 @@ impl ComputeBackend for CpuBackend {
         up_softcap: f32,
         inter_buf: &mut Tensor,
         out: &mut Tensor,
+        out_prezeroed: bool,
     ) -> Result<()> {
         inkling2::moe_nvfp4(
             x,
@@ -1133,6 +1138,7 @@ impl ComputeBackend for CpuBackend {
             up_softcap,
             inter_buf,
             out,
+            out_prezeroed,
         )
     }
 
@@ -1149,6 +1155,7 @@ impl ComputeBackend for CpuBackend {
         up_softcap: f32,
         inter_buf: &mut Tensor,
         out: &mut Tensor,
+        out_prezeroed: bool,
     ) -> Result<()> {
         inkling2::moe_mxfp8(
             x,
@@ -1162,6 +1169,7 @@ impl ComputeBackend for CpuBackend {
             up_softcap,
             inter_buf,
             out,
+            out_prezeroed,
         )
     }
 
@@ -1230,7 +1238,7 @@ impl ComputeBackend for CpuBackend {
 
     fn inkling2_sconv_static_add_residual(
         &self,
-        x: &Tensor,
+        x: &mut Tensor,
         weight: &Tensor,
         conv_pool: &mut Tensor,
         seq_slots: &Tensor,
@@ -1240,6 +1248,7 @@ impl ComputeBackend for CpuBackend {
         residual_in: Option<&Tensor>,
         residual_f32: &mut Tensor,
         out_dt: Option<&mut Tensor>,
+        clear_x: bool,
     ) -> Result<()> {
         inkling2::sconv_static_add_residual(
             x,
@@ -1252,7 +1261,57 @@ impl ComputeBackend for CpuBackend {
             residual_in,
             residual_f32,
             out_dt,
+            clear_x,
         )
+    }
+
+    fn inkling2_router_topk_fused(
+        &self,
+        x: &Tensor,
+        gate_weight: &Tensor,
+        gate_bias: Option<&Tensor>,
+        top_k: usize,
+        norm_topk_prob: bool,
+        use_sigmoid: bool,
+        route_scale: f32,
+        out_expert_ids: &mut Tensor,
+        out_weights: &mut Tensor,
+    ) -> Result<()> {
+        inkling2::router_topk_fused(
+            x,
+            gate_weight,
+            gate_bias,
+            top_k,
+            norm_topk_prob,
+            use_sigmoid,
+            route_scale,
+            out_expert_ids,
+            out_weights,
+        )
+    }
+
+    fn inkling2_message_gate_fused(
+        &self,
+        h: &Tensor,
+        m: &Tensor,
+        down_w: &Tensor,
+        forget_w: &Tensor,
+        gain_w: &Tensor,
+        eps: f32,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        inkling2::message_gate_fused(h, m, down_w, forget_w, gain_w, eps, out)
+    }
+
+    fn inkling2_attn_res_mix_rmsnorm(
+        &self,
+        states: &[&Tensor],
+        queries: &Tensor,
+        norm_weights: &[&Tensor],
+        eps: f32,
+        outs: &mut [&mut Tensor],
+    ) -> Result<()> {
+        inkling2::attn_res_mix_rmsnorm(states, queries, norm_weights, eps, outs)
     }
 
     fn inkling2_kv_norm_and_cache(

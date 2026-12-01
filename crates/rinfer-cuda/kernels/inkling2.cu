@@ -341,7 +341,7 @@ extern "C" __global__ void inkling2_sconv_static_prefill_kernel(
 }
 
 extern "C" __global__ void inkling2_sconv_static_add_residual_decode_kernel(
-    const uint8_t* X,
+    uint8_t* X,
     const uint8_t* Weight,
     float* ConvPool,
     const uint32_t* SeqSlots,
@@ -353,6 +353,7 @@ extern "C" __global__ void inkling2_sconv_static_add_residual_decode_kernel(
     uint32_t kernel_size,
     uint32_t has_res_in,
     uint32_t has_out_dt,
+    uint32_t clear_x,
     int x_dt,
     int w_dt,
     int res_in_dt,
@@ -367,6 +368,9 @@ extern "C" __global__ void inkling2_sconv_static_add_residual_decode_kernel(
     float* p = ConvPool + (size_t)(slot * C + c) * hist;
     size_t idx = (size_t)s * C + c;
     float x_curr = load_elem(X, idx, x_dt);
+    if (clear_x != 0u && x_dt == DTYPE_F32) {
+        ((float*)X)[idx] = 0.0f;
+    }
     float conv_out;
 
     if (kernel_size == 4u && w_dt == DTYPE_F32 && (((uint64_t)Weight & 15u) == 0u)) {
@@ -401,7 +405,7 @@ extern "C" __global__ void inkling2_sconv_static_add_residual_decode_kernel(
 }
 
 extern "C" __global__ void inkling2_sconv_static_add_residual_prefill_kernel(
-    const uint8_t* X,
+    uint8_t* X,
     const uint8_t* Weight,
     float* ConvPool,
     const uint32_t* SeqSlots,
@@ -414,6 +418,7 @@ extern "C" __global__ void inkling2_sconv_static_add_residual_prefill_kernel(
     uint32_t kernel_size,
     uint32_t has_res_in,
     uint32_t has_out_dt,
+    uint32_t clear_x,
     int x_dt,
     int w_dt,
     int res_in_dt,
@@ -442,6 +447,9 @@ extern "C" __global__ void inkling2_sconv_static_add_residual_prefill_kernel(
     for (int tok = t0; tok < t1; tok++) {
         size_t idx = (size_t)(uint32_t)tok * C + c;
         float x_curr = load_elem(X, idx, x_dt);
+        if (clear_x != 0u && x_dt == DTYPE_F32) {
+            ((float*)X)[idx] = 0.0f;
+        }
         float conv = x_curr * w_reg[hist];
         for (uint32_t i = 0u; i < hist; i++) conv += st[i] * w_reg[i];
         if (hist > 0u) {
@@ -984,6 +992,7 @@ extern "C" __global__ void inkling2_paged_attention_decode_d128_vec(
     const uint8_t* RelStates,
     const float* RelProjT,
     const uint8_t* Sinks,
+    const uint8_t* Gate,
     uint8_t* Out,
     uint32_t num_seqs,
     uint32_t num_q_heads,
@@ -992,6 +1001,7 @@ extern "C" __global__ void inkling2_paged_attention_decode_d128_vec(
     uint32_t max_num_blocks,
     uint32_t sliding_window,
     uint32_t rel_extent,
+    uint32_t has_gate,
     float scale,
     float k_scale,
     float v_scale,
@@ -999,6 +1009,7 @@ extern "C" __global__ void inkling2_paged_attention_decode_d128_vec(
     int kv_dtype,
     int r_dtype,
     int sk_dtype,
+    int gate_dtype,
     int out_dtype
 ) {
     uint32_t qh = blockIdx.x;
@@ -1118,8 +1129,12 @@ extern "C" __global__ void inkling2_paged_attention_decode_d128_vec(
         float inv = (g_sum > 0.0f) ? (1.0f / g_sum) : 0.0f;
         for (uint32_t i = 0u; i < 8u; i++) {
             uint32_t d = d_base + i;
-            float v = s_acc[0][d] * w0 + s_acc[1][d] * w1 + s_acc[2][d] * w2 + s_acc[3][d] * w3;
-            store_elem(Out, q_base + i, out_dtype, v * inv);
+            float v = (s_acc[0][d] * w0 + s_acc[1][d] * w1 + s_acc[2][d] * w2 + s_acc[3][d] * w3) * inv;
+            if (has_gate != 0u) {
+                float gv = load_elem(Gate, q_base + i, gate_dtype);
+                v *= 1.0f / (1.0f + expf(-gv));
+            }
+            store_elem(Out, q_base + i, out_dtype, v);
         }
     }
 }
@@ -1134,6 +1149,7 @@ extern "C" __global__ void inkling2_paged_attention_decode_generic(
     const uint8_t* RelStates,
     const float* RelProjT,
     const uint8_t* Sinks,
+    const uint8_t* Gate,
     uint8_t* Out,
     uint32_t num_seqs,
     uint32_t num_q_heads,
@@ -1144,6 +1160,7 @@ extern "C" __global__ void inkling2_paged_attention_decode_generic(
     uint32_t sliding_window,
     uint32_t d_rel,
     uint32_t rel_extent,
+    uint32_t has_gate,
     float scale,
     float k_scale,
     float v_scale,
@@ -1151,6 +1168,7 @@ extern "C" __global__ void inkling2_paged_attention_decode_generic(
     int kv_dtype,
     int r_dtype,
     int sk_dtype,
+    int gate_dtype,
     int out_dtype
 ) {
     uint32_t qh = blockIdx.x;
@@ -1208,7 +1226,14 @@ extern "C" __global__ void inkling2_paged_attention_decode_generic(
     float inv = (exp_sum > 0.0f) ? (1.0f / exp_sum) : 0.0f;
     for (uint32_t i = 0u; i < 16u; i++) {
         uint32_t d = lane + i * 32u;
-        if (d < head_dim) store_elem(Out, q_base + d, out_dtype, acc[i] * inv);
+        if (d < head_dim) {
+            float v = acc[i] * inv;
+            if (has_gate != 0u) {
+                float gv = load_elem(Gate, q_base + d, gate_dtype);
+                v *= 1.0f / (1.0f + expf(-gv));
+            }
+            store_elem(Out, q_base + d, out_dtype, v);
+        }
     }
 }
 
@@ -1221,6 +1246,7 @@ extern "C" __global__ void inkling2_paged_attention_prefill_kernel(
     const uint8_t* RelStates,
     const float* RelProjT,
     const uint8_t* Sinks,
+    const uint8_t* Gate,
     uint8_t* Out,
     uint32_t total_q,
     uint32_t num_q_heads,
@@ -1231,6 +1257,7 @@ extern "C" __global__ void inkling2_paged_attention_prefill_kernel(
     uint32_t sliding_window,
     uint32_t d_rel,
     uint32_t rel_extent,
+    uint32_t has_gate,
     float scale,
     float k_scale,
     float v_scale,
@@ -1238,6 +1265,7 @@ extern "C" __global__ void inkling2_paged_attention_prefill_kernel(
     int kv_dtype,
     int r_dtype,
     int sk_dtype,
+    int gate_dtype,
     int out_dtype
 ) {
     uint32_t qh = blockIdx.x;
@@ -1298,7 +1326,14 @@ extern "C" __global__ void inkling2_paged_attention_prefill_kernel(
     float inv = (exp_sum > 0.0f) ? (1.0f / exp_sum) : 0.0f;
     for (uint32_t i = 0u; i < 16u; i++) {
         uint32_t d = lane + i * 32u;
-        if (d < head_dim) store_elem(Out, q_base + d, out_dtype, acc[i] * inv);
+        if (d < head_dim) {
+            float v = acc[i] * inv;
+            if (has_gate != 0u) {
+                float gv = load_elem(Gate, q_base + d, gate_dtype);
+                v *= 1.0f / (1.0f + expf(-gv));
+            }
+            store_elem(Out, q_base + d, out_dtype, v);
+        }
     }
 }
 
@@ -1312,6 +1347,7 @@ extern "C" __global__ void inkling2_paged_attention_prefill_d128_vec(
     const uint8_t* RelStates,
     const float* RelProjT,
     const uint8_t* Sinks,
+    const uint8_t* Gate,
     uint8_t* Out,
     uint32_t total_q,
     uint32_t num_q_heads,
@@ -1320,6 +1356,7 @@ extern "C" __global__ void inkling2_paged_attention_prefill_d128_vec(
     uint32_t max_num_blocks,
     uint32_t sliding_window,
     uint32_t rel_extent,
+    uint32_t has_gate,
     float scale,
     float k_scale,
     float v_scale,
@@ -1327,6 +1364,7 @@ extern "C" __global__ void inkling2_paged_attention_prefill_d128_vec(
     int kv_dtype,
     int r_dtype,
     int sk_dtype,
+    int gate_dtype,
     int out_dtype
 ) {
     uint32_t qh = blockIdx.x;
@@ -1447,8 +1485,12 @@ extern "C" __global__ void inkling2_paged_attention_prefill_d128_vec(
         float inv = (g_sum > 0.0f) ? (1.0f / g_sum) : 0.0f;
         for (uint32_t i = 0u; i < 8u; i++) {
             uint32_t d = d_base + i;
-            float v = s_acc[0][d] * w0 + s_acc[1][d] * w1 + s_acc[2][d] * w2 + s_acc[3][d] * w3;
-            store_elem(Out, q_base + i, out_dtype, v * inv);
+            float v = (s_acc[0][d] * w0 + s_acc[1][d] * w1 + s_acc[2][d] * w2 + s_acc[3][d] * w3) * inv;
+            if (has_gate != 0u) {
+                float gv = load_elem(Gate, q_base + i, gate_dtype);
+                v *= 1.0f / (1.0f + expf(-gv));
+            }
+            store_elem(Out, q_base + i, out_dtype, v);
         }
     }
 }
@@ -3782,4 +3824,536 @@ extern "C" __global__ void inkling2_moe_nvfp4_marlin_down_grouped(
         }
     }
 #endif
+}
+
+// ============================================================================
+// Inkling-2 Fused Router+TopK, Fused Message Gate, and Fused AttnRes+RMSNorm
+// ============================================================================
+extern "C" __global__ void inkling2_router_topk_fused_kernel(
+    const uint8_t* X,
+    const uint8_t* GateW,
+    const uint8_t* GateBias,
+    uint32_t* OutIds,
+    float* OutWeights,
+    uint32_t T,
+    uint32_t H,
+    uint32_t E,
+    uint32_t top_k,
+    uint32_t has_bias,
+    uint32_t norm_topk_prob,
+    uint32_t use_sigmoid,
+    float route_scale,
+    int x_dt,
+    int gw_dt,
+    int gb_dt
+) {
+    extern __shared__ float s_x[];
+    __shared__ float s_probs[256];
+    __shared__ float s_sel[256];
+    __shared__ uint8_t s_used[256];
+
+    uint32_t ti = blockIdx.x;
+    uint32_t lane = threadIdx.x;
+    uint32_t wid = threadIdx.y;
+    uint32_t tid = wid * 32u + lane;
+    if (ti >= T || E == 0u || E > 256u) return;
+
+    size_t x_eb = (x_dt == DTYPE_F32) ? 4u : ((x_dt == DTYPE_F16 || x_dt == DTYPE_BF16) ? 2u : 1u);
+    const uint8_t* xr = X + (size_t)ti * H * x_eb;
+    if ((x_dt == DTYPE_BF16 || x_dt == DTYPE_F16) && (H & 7u) == 0u && (((uint64_t)xr & 15u) == 0u)) {
+        uint32_t h8 = H >> 3;
+        const uint4* x4 = (const uint4*)xr;
+        for (uint32_t i = tid; i < h8; i += 512u) {
+            uint4 raw = x4[i];
+            const uint16_t* h = (const uint16_t*)&raw;
+            uint32_t base = i * 8u;
+            if (x_dt == DTYPE_BF16) {
+                for (uint32_t j = 0u; j < 8u; j++) s_x[base + j] = bf16_bits_to_f32(h[j]);
+            } else {
+                for (uint32_t j = 0u; j < 8u; j++) s_x[base + j] = f16_bits_to_f32(h[j]);
+            }
+        }
+    } else if (x_dt == DTYPE_F32 && (H & 3u) == 0u && (((uint64_t)xr & 15u) == 0u)) {
+        uint32_t h4 = H >> 2;
+        const float4* x4 = (const float4*)xr;
+        float4* sx4 = (float4*)s_x;
+        for (uint32_t i = tid; i < h4; i += 512u) {
+            sx4[i] = x4[i];
+        }
+    } else {
+        for (uint32_t c = tid; c < H; c += 512u) {
+            s_x[c] = load_elem(xr, c, x_dt);
+        }
+    }
+    if (tid < E) s_used[tid] = 0u;
+    __syncthreads();
+
+    size_t gw_eb = (gw_dt == DTYPE_F32) ? 4u : ((gw_dt == DTYPE_F16 || gw_dt == DTYPE_BF16) ? 2u : 1u);
+    bool gw_vec4 = (gw_dt == DTYPE_F32) && ((H & 3u) == 0u) && (((uint64_t)GateW & 15u) == 0u);
+    for (uint32_t e = wid; e < E; e += 16u) {
+        float dot = 0.0f;
+        if (gw_vec4) {
+            uint32_t h4 = H >> 2;
+            const float4* gwp = (const float4*)((const float*)GateW + (size_t)e * H);
+            const float4* sx4 = (const float4*)s_x;
+            for (uint32_t i = lane; i < h4; i += 32u) {
+                float4 w = gwp[i];
+                float4 a = sx4[i];
+                dot += w.x * a.x + w.y * a.y + w.z * a.z + w.w * a.w;
+            }
+        } else {
+            const uint8_t* gwr = GateW + (size_t)e * H * gw_eb;
+            for (uint32_t c = lane; c < H; c += 32u) {
+                dot += load_elem(gwr, c, gw_dt) * s_x[c];
+            }
+        }
+        dot = warp_reduce_sum(dot);
+        if (lane == 0u) {
+            if (use_sigmoid != 0u) {
+                float prob = 1.0f / (1.0f + expf(-dot));
+                float bias = (has_bias != 0u) ? load_elem(GateBias, e, gb_dt) : 0.0f;
+                s_probs[e] = prob;
+                s_sel[e] = prob + bias;
+            } else {
+                s_probs[e] = dot;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (use_sigmoid == 0u && wid == 0u) {
+        float max_l = -3.4e38f;
+        for (uint32_t e = lane; e < E; e += 32u) {
+            max_l = fmaxf(max_l, s_probs[e]);
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            max_l = fmaxf(max_l, __shfl_xor_sync(0xFFFFFFFFu, max_l, off));
+        }
+        float sum_e = 0.0f;
+        for (uint32_t e = lane; e < E; e += 32u) {
+            float ev = expf(s_probs[e] - max_l);
+            s_probs[e] = ev;
+            sum_e += ev;
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            sum_e += __shfl_xor_sync(0xFFFFFFFFu, sum_e, off);
+        }
+        float inv_e = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
+        for (uint32_t e = lane; e < E; e += 32u) {
+            float prob = s_probs[e] * inv_e;
+            float bias = (has_bias != 0u) ? load_elem(GateBias, e, gb_dt) : 0.0f;
+            s_probs[e] = prob;
+            s_sel[e] = prob + bias;
+        }
+        __syncwarp();
+    }
+
+    if (wid == 0u) {
+        float sel_w[16];
+        float sum_w = 0.0f;
+        uint32_t k_max = (top_k < E) ? top_k : E;
+        for (uint32_t k = 0u; k < top_k; k++) {
+            float best_v = -3.4e38f;
+            int best_i = 0x7fffffff;
+            for (uint32_t e = lane; e < E; e += 32u) {
+                if (s_used[e] == 0u) {
+                    float v = s_sel[e];
+                    if (v > best_v) {
+                        best_v = v;
+                        best_i = (int)e;
+                    }
+                }
+            }
+            for (int off = 16; off > 0; off >>= 1) {
+                float ov = __shfl_down_sync(0xFFFFFFFFu, best_v, off);
+                int oi = __shfl_down_sync(0xFFFFFFFFu, best_i, off);
+                if (ov > best_v || (ov == best_v && oi < best_i)) {
+                    best_v = ov;
+                    best_i = oi;
+                }
+            }
+            if (lane == 0u) {
+                uint32_t pick = (k < k_max && best_i >= 0 && (uint32_t)best_i < E) ? (uint32_t)best_i : 0u;
+                OutIds[(size_t)ti * top_k + k] = pick;
+                float wv = (k < k_max) ? s_probs[pick] : 0.0f;
+                if (k < 16u) sel_w[k] = wv;
+                sum_w += wv;
+                if (k < k_max) s_used[pick] = 1u;
+            }
+            __syncwarp();
+        }
+        if (lane == 0u) {
+            float scale_out = (norm_topk_prob != 0u && sum_w > 0.0f) ? (route_scale / sum_w) : route_scale;
+            for (uint32_t k = 0u; k < top_k; k++) {
+                float wv = (k < 16u) ? sel_w[k] : s_probs[OutIds[(size_t)ti * top_k + k]];
+                OutWeights[(size_t)ti * top_k + k] = wv * scale_out;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void inkling2_message_gate_fused_kernel(
+    const uint8_t* H_in,
+    const uint8_t* M_in,
+    const uint8_t* DownW,
+    const uint8_t* ForgetW,
+    const uint8_t* GainW,
+    uint8_t* Out,
+    uint32_t T,
+    uint32_t H,
+    uint32_t rank,
+    float eps,
+    int h_dt,
+    int m_dt,
+    int dw_dt,
+    int fw_dt,
+    int gw_dt,
+    int out_dt
+) {
+    extern __shared__ float smem[];
+    float* s_cat = smem;
+    float* s_down = smem + 2u * H;
+    __shared__ float s_h_red[32];
+    __shared__ float s_m_red[32];
+
+    uint32_t ti = blockIdx.x;
+    uint32_t lane = threadIdx.x;
+    uint32_t wid = threadIdx.y;
+    uint32_t tid = wid * 32u + lane;
+    if (ti >= T || H == 0u) return;
+
+    size_t h_eb = (h_dt == DTYPE_F32) ? 4u : ((h_dt == DTYPE_F16 || h_dt == DTYPE_BF16) ? 2u : 1u);
+    size_t m_eb = (m_dt == DTYPE_F32) ? 4u : ((m_dt == DTYPE_F16 || m_dt == DTYPE_BF16) ? 2u : 1u);
+    size_t o_eb = (out_dt == DTYPE_F32) ? 4u : ((out_dt == DTYPE_F16 || out_dt == DTYPE_BF16) ? 2u : 1u);
+    const uint8_t* hr = H_in + (size_t)ti * H * h_eb;
+    const uint8_t* mr = M_in + (size_t)ti * H * m_eb;
+    uint8_t* orow = Out + (size_t)ti * H * o_eb;
+
+    float h_sq = 0.0f;
+    float m_sq = 0.0f;
+    for (uint32_t c = tid; c < H; c += 1024u) {
+        float hv = load_elem(hr, c, h_dt);
+        float mv = load_elem(mr, c, m_dt);
+        s_cat[c] = hv;
+        s_cat[H + c] = mv;
+        h_sq += hv * hv;
+        m_sq += mv * mv;
+    }
+    h_sq = warp_reduce_sum(h_sq);
+    m_sq = warp_reduce_sum(m_sq);
+    if (lane == 0u) {
+        s_h_red[wid] = h_sq;
+        s_m_red[wid] = m_sq;
+    }
+    __syncthreads();
+
+    if (wid == 0u) {
+        float ht = warp_reduce_sum(s_h_red[lane]);
+        float mt = warp_reduce_sum(s_m_red[lane]);
+        if (lane == 0u) {
+            s_h_red[0] = rsqrtf(ht / (float)H + eps);
+            s_m_red[0] = rsqrtf(mt / (float)H + eps);
+        }
+    }
+    __syncthreads();
+
+    float h_inv = s_h_red[0];
+    float m_inv = s_m_red[0];
+    for (uint32_t c = tid; c < H; c += 1024u) {
+        s_cat[c] *= h_inv;
+        s_cat[H + c] *= m_inv;
+    }
+    __syncthreads();
+
+    uint32_t two_h = 2u * H;
+    size_t dw_eb = (dw_dt == DTYPE_F32) ? 4u : ((dw_dt == DTYPE_F16 || dw_dt == DTYPE_BF16) ? 2u : 1u);
+    bool dw_vec8 = (dw_dt == DTYPE_BF16 || dw_dt == DTYPE_F16) && ((two_h & 7u) == 0u) && (((uint64_t)DownW & 15u) == 0u);
+    bool dw_vec4 = (dw_dt == DTYPE_F32) && ((two_h & 3u) == 0u) && (((uint64_t)DownW & 15u) == 0u);
+    for (uint32_t r = wid; r < rank; r += 32u) {
+        float dot = 0.0f;
+        if (dw_vec8) {
+            uint32_t c8_n = two_h >> 3;
+            const uint4* wp = (const uint4*)(DownW + (size_t)r * two_h * 2u);
+            const float4* sc4 = (const float4*)s_cat;
+            for (uint32_t i = lane; i < c8_n; i += 32u) {
+                uint4 raw = wp[i];
+                const uint16_t* h = (const uint16_t*)&raw;
+                float4 a0 = sc4[i * 2u];
+                float4 a1 = sc4[i * 2u + 1u];
+                if (dw_dt == DTYPE_BF16) {
+                    dot += a0.x * bf16_bits_to_f32(h[0]) + a0.y * bf16_bits_to_f32(h[1])
+                         + a0.z * bf16_bits_to_f32(h[2]) + a0.w * bf16_bits_to_f32(h[3])
+                         + a1.x * bf16_bits_to_f32(h[4]) + a1.y * bf16_bits_to_f32(h[5])
+                         + a1.z * bf16_bits_to_f32(h[6]) + a1.w * bf16_bits_to_f32(h[7]);
+                } else {
+                    dot += a0.x * f16_bits_to_f32(h[0]) + a0.y * f16_bits_to_f32(h[1])
+                         + a0.z * f16_bits_to_f32(h[2]) + a0.w * f16_bits_to_f32(h[3])
+                         + a1.x * f16_bits_to_f32(h[4]) + a1.y * f16_bits_to_f32(h[5])
+                         + a1.z * f16_bits_to_f32(h[6]) + a1.w * f16_bits_to_f32(h[7]);
+                }
+            }
+        } else if (dw_vec4) {
+            uint32_t c4_n = two_h >> 2;
+            const float4* wp = (const float4*)((const float*)DownW + (size_t)r * two_h);
+            const float4* sc4 = (const float4*)s_cat;
+            for (uint32_t i = lane; i < c4_n; i += 32u) {
+                float4 w = wp[i];
+                float4 a = sc4[i];
+                dot += w.x * a.x + w.y * a.y + w.z * a.z + w.w * a.w;
+            }
+        } else {
+            const uint8_t* dwr = DownW + (size_t)r * two_h * dw_eb;
+            for (uint32_t c = lane; c < two_h; c += 32u) {
+                dot += load_elem(dwr, c, dw_dt) * s_cat[c];
+            }
+        }
+        dot = warp_reduce_sum(dot);
+        if (lane == 0u) s_down[r] = dot;
+    }
+    __syncthreads();
+
+    bool fg_vec8 = (fw_dt == DTYPE_BF16 || fw_dt == DTYPE_F16)
+        && (gw_dt == fw_dt)
+        && ((rank & 7u) == 0u)
+        && (((uint64_t)ForgetW & 15u) == 0u)
+        && (((uint64_t)GainW & 15u) == 0u);
+    if (fg_vec8) {
+        uint32_t r8_n = rank >> 3;
+        uint32_t sub_id = lane >> 3;
+        uint32_t sub_lane = lane & 7u;
+        for (uint32_t n = wid * 4u + sub_id; n < H; n += 128u) {
+            const uint4* fwp = (const uint4*)(ForgetW + (size_t)n * rank * 2u);
+            const uint4* gwp = (const uint4*)(GainW + (size_t)n * rank * 2u);
+            float fg = 0.0f;
+            float gn = 0.0f;
+            for (uint32_t i = sub_lane; i < r8_n; i += 8u) {
+                uint4 fraw = fwp[i];
+                uint4 graw = gwp[i];
+                const uint16_t* fh = (const uint16_t*)&fraw;
+                const uint16_t* gh = (const uint16_t*)&graw;
+                float4 d0 = *(const float4*)&s_down[i * 8u];
+                float4 d1 = *(const float4*)&s_down[i * 8u + 4u];
+                if (fw_dt == DTYPE_BF16) {
+                    fg += d0.x * bf16_bits_to_f32(fh[0]) + d0.y * bf16_bits_to_f32(fh[1])
+                        + d0.z * bf16_bits_to_f32(fh[2]) + d0.w * bf16_bits_to_f32(fh[3])
+                        + d1.x * bf16_bits_to_f32(fh[4]) + d1.y * bf16_bits_to_f32(fh[5])
+                        + d1.z * bf16_bits_to_f32(fh[6]) + d1.w * bf16_bits_to_f32(fh[7]);
+                    gn += d0.x * bf16_bits_to_f32(gh[0]) + d0.y * bf16_bits_to_f32(gh[1])
+                        + d0.z * bf16_bits_to_f32(gh[2]) + d0.w * bf16_bits_to_f32(gh[3])
+                        + d1.x * bf16_bits_to_f32(gh[4]) + d1.y * bf16_bits_to_f32(gh[5])
+                        + d1.z * bf16_bits_to_f32(gh[6]) + d1.w * bf16_bits_to_f32(gh[7]);
+                } else {
+                    fg += d0.x * f16_bits_to_f32(fh[0]) + d0.y * f16_bits_to_f32(fh[1])
+                        + d0.z * f16_bits_to_f32(fh[2]) + d0.w * f16_bits_to_f32(fh[3])
+                        + d1.x * f16_bits_to_f32(fh[4]) + d1.y * f16_bits_to_f32(fh[5])
+                        + d1.z * f16_bits_to_f32(fh[6]) + d1.w * f16_bits_to_f32(fh[7]);
+                    gn += d0.x * f16_bits_to_f32(gh[0]) + d0.y * f16_bits_to_f32(gh[1])
+                        + d0.z * f16_bits_to_f32(gh[2]) + d0.w * f16_bits_to_f32(gh[3])
+                        + d1.x * f16_bits_to_f32(gh[4]) + d1.y * f16_bits_to_f32(gh[5])
+                        + d1.z * f16_bits_to_f32(gh[6]) + d1.w * f16_bits_to_f32(gh[7]);
+                }
+            }
+            for (int off = 4; off > 0; off >>= 1) {
+                fg += __shfl_down_sync(0xFFFFFFFFu, fg, off, 8);
+                gn += __shfl_down_sync(0xFFFFFFFFu, gn, off, 8);
+            }
+            if (sub_lane == 0u) {
+                float hv = load_elem(hr, n, h_dt);
+                float mv = load_elem(mr, n, m_dt);
+                store_elem(orow, n, out_dt, (1.0f - tanhf(fg)) * hv + tanhf(gn) * mv);
+            }
+        }
+    } else {
+        size_t fw_eb = (fw_dt == DTYPE_F32) ? 4u : ((fw_dt == DTYPE_F16 || fw_dt == DTYPE_BF16) ? 2u : 1u);
+        size_t gw_eb = (gw_dt == DTYPE_F32) ? 4u : ((gw_dt == DTYPE_F16 || gw_dt == DTYPE_BF16) ? 2u : 1u);
+        for (uint32_t n = wid; n < H; n += 32u) {
+            const uint8_t* fwr = ForgetW + (size_t)n * rank * fw_eb;
+            const uint8_t* gwr = GainW + (size_t)n * rank * gw_eb;
+            float fg = 0.0f;
+            float gn = 0.0f;
+            for (uint32_t r = lane; r < rank; r += 32u) {
+                float d = s_down[r];
+                fg += d * load_elem(fwr, r, fw_dt);
+                gn += d * load_elem(gwr, r, gw_dt);
+            }
+            fg = warp_reduce_sum(fg);
+            gn = warp_reduce_sum(gn);
+            if (lane == 0u) {
+                float hv = load_elem(hr, n, h_dt);
+                float mv = load_elem(mr, n, m_dt);
+                store_elem(orow, n, out_dt, (1.0f - tanhf(fg)) * hv + tanhf(gn) * mv);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void inkling2_attn_res_mix_rmsnorm_kernel(
+    const uint8_t* S0,
+    const uint8_t* S1,
+    const uint8_t* S2,
+    const uint8_t* S3,
+    const uint8_t* S4,
+    const uint8_t* S5,
+    uint32_t state_dts,
+    uint32_t K,
+    const uint8_t* Queries,
+    uint32_t Q,
+    const uint8_t* Nw0,
+    const uint8_t* Nw1,
+    const uint8_t* Nw2,
+    const uint8_t* Nw3,
+    uint32_t nw_dts,
+    uint8_t* Out0,
+    uint8_t* Out1,
+    uint8_t* Out2,
+    uint8_t* Out3,
+    uint32_t out_dts,
+    uint32_t T,
+    uint32_t H,
+    float eps,
+    int q_dt
+) {
+    extern __shared__ float s_mix[];
+    __shared__ float s_inv[6];
+    __shared__ float s_w[4][6];
+    __shared__ float s_norm_inv[4];
+    __shared__ float s_red[8];
+
+    uint32_t ti = blockIdx.x;
+    uint32_t tid = threadIdx.x;
+    if (ti >= T || K == 0u || Q == 0u) return;
+
+    const uint8_t* S[6] = { S0, S1, S2, S3, S4, S5 };
+    const uint8_t* Nw[4] = { Nw0, Nw1, Nw2, Nw3 };
+    uint8_t* Outs[4] = { Out0, Out1, Out2, Out3 };
+    float scale = rsqrtf((float)H);
+    size_t row_base = (size_t)ti * H;
+    bool q_vec4 = (q_dt == DTYPE_F32) && ((H & 3u) == 0u) && (((uint64_t)Queries & 15u) == 0u);
+
+    for (uint32_t s = 0u; s < K; s++) {
+        int sdt = (int)((state_dts >> (s * 4u)) & 0xFu);
+        float sq = 0.0f;
+        float dots[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        bool s_vec4 = (sdt == DTYPE_F32) && q_vec4 && (((uint64_t)S[s] & 15u) == 0u);
+        bool s_bf4 = (sdt == DTYPE_BF16) && q_vec4 && (((uint64_t)S[s] & 7u) == 0u);
+
+        if (s_vec4) {
+            uint32_t h4 = H >> 2;
+            const float4* sp = (const float4*)((const float*)S[s] + row_base);
+            for (uint32_t i = tid; i < h4; i += 256u) {
+                float4 sv = sp[i];
+                sq += sv.x * sv.x + sv.y * sv.y + sv.z * sv.z + sv.w * sv.w;
+                for (uint32_t qi = 0u; qi < Q; qi++) {
+                    const float4* qp = (const float4*)((const float*)Queries + (size_t)qi * H);
+                    float4 qv = qp[i];
+                    dots[qi] += qv.x * sv.x + qv.y * sv.y + qv.z * sv.z + qv.w * sv.w;
+                }
+            }
+        } else if (s_bf4) {
+            uint32_t h4 = H >> 2;
+            const uint2* sp = (const uint2*)((const uint16_t*)S[s] + row_base);
+            for (uint32_t i = tid; i < h4; i += 256u) {
+                uint2 raw = sp[i];
+                float v0 = bf16_bits_to_f32((uint16_t)(raw.x & 0xFFFFu));
+                float v1 = bf16_bits_to_f32((uint16_t)(raw.x >> 16));
+                float v2 = bf16_bits_to_f32((uint16_t)(raw.y & 0xFFFFu));
+                float v3 = bf16_bits_to_f32((uint16_t)(raw.y >> 16));
+                sq += v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
+                for (uint32_t qi = 0u; qi < Q; qi++) {
+                    const float4* qp = (const float4*)((const float*)Queries + (size_t)qi * H);
+                    float4 qv = qp[i];
+                    dots[qi] += qv.x * v0 + qv.y * v1 + qv.z * v2 + qv.w * v3;
+                }
+            }
+        } else {
+            size_t s_eb = (sdt == DTYPE_F32) ? 4u : ((sdt == DTYPE_F16 || sdt == DTYPE_BF16) ? 2u : 1u);
+            const uint8_t* sr = S[s] + row_base * s_eb;
+            for (uint32_t h = tid; h < H; h += 256u) {
+                float v = load_elem(sr, h, sdt);
+                sq += v * v;
+                for (uint32_t qi = 0u; qi < Q; qi++) {
+                    dots[qi] += load_elem(Queries, (uint32_t)((size_t)qi * H + h), q_dt) * v;
+                }
+            }
+        }
+
+        float ws = warp_reduce_sum(sq);
+        if ((tid & 31u) == 0u) s_red[tid >> 5] = ws;
+        __syncthreads();
+        if (tid == 0u) {
+            float tot = 0.0f;
+            for (int w = 0; w < 8; w++) tot += s_red[w];
+            s_inv[s] = rsqrtf(tot / (float)H + eps);
+        }
+        __syncthreads();
+        float inv_s = s_inv[s];
+
+        for (uint32_t qi = 0u; qi < Q; qi++) {
+            float wd = warp_reduce_sum(dots[qi]);
+            if ((tid & 31u) == 0u) s_red[tid >> 5] = wd;
+            __syncthreads();
+            if (tid == 0u) {
+                float tot = 0.0f;
+                for (int w = 0; w < 8; w++) tot += s_red[w];
+                s_w[qi][s] = tot * inv_s * scale;
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid < Q) {
+        uint32_t qi = tid;
+        float ml = -1e38f;
+        for (uint32_t s = 0u; s < K; s++) ml = fmaxf(ml, s_w[qi][s]);
+        float se = 0.0f;
+        for (uint32_t s = 0u; s < K; s++) {
+            float e = expf(s_w[qi][s] - ml);
+            s_w[qi][s] = e;
+            se += e;
+        }
+        float ie = 1.0f / se;
+        for (uint32_t s = 0u; s < K; s++) s_w[qi][s] *= ie;
+    }
+    __syncthreads();
+
+    float norm_sq[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint32_t h = tid; h < H; h += 256u) {
+        float u[6];
+        for (uint32_t s = 0u; s < K; s++) {
+            int sdt = (int)((state_dts >> (s * 4u)) & 0xFu);
+            size_t s_eb = (sdt == DTYPE_F32) ? 4u : ((sdt == DTYPE_F16 || sdt == DTYPE_BF16) ? 2u : 1u);
+            u[s] = load_elem(S[s] + row_base * s_eb, h, sdt) * s_inv[s];
+        }
+        for (uint32_t qi = 0u; qi < Q; qi++) {
+            float acc = 0.0f;
+            for (uint32_t s = 0u; s < K; s++) acc += s_w[qi][s] * u[s];
+            s_mix[(size_t)qi * H + h] = acc;
+            norm_sq[qi] += acc * acc;
+        }
+    }
+    for (uint32_t qi = 0u; qi < Q; qi++) {
+        float ws = warp_reduce_sum(norm_sq[qi]);
+        if ((tid & 31u) == 0u) s_red[tid >> 5] = ws;
+        __syncthreads();
+        if (tid == 0u) {
+            float tot = 0.0f;
+            for (int w = 0; w < 8; w++) tot += s_red[w];
+            s_norm_inv[qi] = rsqrtf(tot / (float)H + eps);
+        }
+        __syncthreads();
+    }
+
+    for (uint32_t qi = 0u; qi < Q; qi++) {
+        int nw_dt = (int)((nw_dts >> (qi * 4u)) & 0xFu);
+        int odt = (int)((out_dts >> (qi * 4u)) & 0xFu);
+        size_t o_eb = (odt == DTYPE_F32) ? 4u : ((odt == DTYPE_F16 || odt == DTYPE_BF16) ? 2u : 1u);
+        uint8_t* orow = Outs[qi] + row_base * o_eb;
+        const uint8_t* nwr = Nw[qi];
+        float ni = s_norm_inv[qi];
+        const float* mix_row = s_mix + (size_t)qi * H;
+        for (uint32_t h = tid; h < H; h += 256u) {
+            float v = mix_row[h] * ni * load_elem(nwr, h, nw_dt);
+            store_elem(orow, h, odt, v);
+        }
+    }
 }

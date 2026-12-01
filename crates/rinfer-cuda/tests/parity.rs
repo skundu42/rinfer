@@ -2128,7 +2128,7 @@ mod cuda_parity {
             let crp = upload_f32_as(&cpu, &rp_v, &[rel_ext, d_rel], DType::F32);
             let csk = upload_f32_as(&cpu, &sk_v, &[b, hq], DType::BF16);
             let mut cout = cpu.alloc_zeros(Shape::from_dims(&[b, hq, hd]), DType::BF16).unwrap();
-            cpu.inkling2_paged_attention_decode(&cq, &ckc, &cvc, &cbt, &ccl, &crs, &crp, &csk, scale, Some(12), None, &mut cout).unwrap();
+            cpu.inkling2_paged_attention_decode(&cq, &ckc, &cvc, &cbt, &ccl, &crs, &crp, &csk, scale, Some(12), None, None, &mut cout).unwrap();
 
             let gq = upload_f32_as(&gpu, &q_v, &[b, hq, hd], DType::BF16);
             let gkc = upload_f32_as(&gpu, &kc_v, &[num_blocks, hkv, bs, hd], DType::BF16);
@@ -2139,8 +2139,43 @@ mod cuda_parity {
             let grp = upload_f32_as(&gpu, &rp_v, &[rel_ext, d_rel], DType::F32);
             let gsk = upload_f32_as(&gpu, &sk_v, &[b, hq], DType::BF16);
             let mut gout = gpu.alloc_zeros(Shape::from_dims(&[b, hq, hd]), DType::BF16).unwrap();
-            gpu.inkling2_paged_attention_decode(&gq, &gkc, &gvc, &gbt, &gcl, &grs, &grp, &gsk, scale, Some(12), None, &mut gout).unwrap();
+            gpu.inkling2_paged_attention_decode(&gq, &gkc, &gvc, &gbt, &gcl, &grs, &grp, &gsk, scale, Some(12), None, None, &mut gout).unwrap();
             assert!(max_abs_diff(&cpu, &gpu, &cout, &gout) < 2e-2);
+
+            // Gated paged attention decode parity (gate: Some)
+            let gate_v: Vec<f32> = (0..b * hq * hd).map(|i| ((i % 23) as f32 - 11.0) * 0.25).collect();
+            let cgate = upload_f32_as(&cpu, &gate_v, &[b, hq * hd], DType::BF16);
+            let ggate = upload_f32_as(&gpu, &gate_v, &[b, hq * hd], DType::BF16);
+            cpu.inkling2_paged_attention_decode(&cq, &ckc, &cvc, &cbt, &ccl, &crs, &crp, &csk, scale, Some(12), None, Some(&cgate), &mut cout).unwrap();
+            gpu.inkling2_paged_attention_decode(&gq, &gkc, &gvc, &gbt, &gcl, &grs, &grp, &gsk, scale, Some(12), None, Some(&ggate), &mut gout).unwrap();
+            assert!(max_abs_diff(&cpu, &gpu, &cout, &gout) < 2e-2);
+
+            // Gated paged attention prefill parity (d128 vec + generic)
+            let qsl_p = vec![0i32, 2, 3];
+            let sl_p = vec![10i32, 8];
+            let tp = 3usize;
+            let qp_v: Vec<f32> = (0..tp * hq * hd).map(|i| ((i % 19) as f32 - 9.0) * 0.1).collect();
+            let rsp_v: Vec<f32> = (0..tp * hq * d_rel).map(|i| ((i % 11) as f32 - 5.0) * 0.1).collect();
+            let skp_v: Vec<f32> = (0..tp * hq).map(|i| (i as f32) * 0.2 - 0.5).collect();
+            let gp_v: Vec<f32> = (0..tp * hq * hd).map(|i| ((i % 17) as f32 - 8.0) * 0.2).collect();
+            let cqp = upload_f32_as(&cpu, &qp_v, &[tp, hq, hd], DType::BF16);
+            let cqslp = cpu.from_host_bytes(bytemuck::cast_slice(&qsl_p), Shape::from_dims(&[3]), DType::I32).unwrap();
+            let cslp = cpu.from_host_bytes(bytemuck::cast_slice(&sl_p), Shape::from_dims(&[2]), DType::I32).unwrap();
+            let crsp = upload_f32_as(&cpu, &rsp_v, &[tp, hq, d_rel], DType::BF16);
+            let cskp = upload_f32_as(&cpu, &skp_v, &[tp, hq], DType::BF16);
+            let cgp = upload_f32_as(&cpu, &gp_v, &[tp, hq * hd], DType::BF16);
+            let mut coutp = cpu.alloc_zeros(Shape::from_dims(&[tp, hq, hd]), DType::BF16).unwrap();
+            cpu.inkling2_paged_attention_prefill(&cqp, &ckc, &cvc, &cbt, &cqslp, &cslp, &crsp, &crp, &cskp, scale, Some(12), None, Some(&cgp), &mut coutp).unwrap();
+
+            let gqp = upload_f32_as(&gpu, &qp_v, &[tp, hq, hd], DType::BF16);
+            let gqslp = gpu.from_host_bytes(bytemuck::cast_slice(&qsl_p), Shape::from_dims(&[3]), DType::I32).unwrap();
+            let gslp = gpu.from_host_bytes(bytemuck::cast_slice(&sl_p), Shape::from_dims(&[2]), DType::I32).unwrap();
+            let grsp = upload_f32_as(&gpu, &rsp_v, &[tp, hq, d_rel], DType::BF16);
+            let gskp = upload_f32_as(&gpu, &skp_v, &[tp, hq], DType::BF16);
+            let ggp = upload_f32_as(&gpu, &gp_v, &[tp, hq * hd], DType::BF16);
+            let mut goutp = gpu.alloc_zeros(Shape::from_dims(&[tp, hq, hd]), DType::BF16).unwrap();
+            gpu.inkling2_paged_attention_prefill(&gqp, &gkc, &gvc, &gbt, &gqslp, &gslp, &grsp, &grp, &gskp, scale, Some(12), None, Some(&ggp), &mut goutp).unwrap();
+            assert!(max_abs_diff(&cpu, &gpu, &coutp, &goutp) < 2e-2);
         }
 
         // 5. Fused Inkling2 MoE NVFP4 & MXFP8
@@ -2175,7 +2210,7 @@ mod cuda_parity {
                 &cpu.from_host_bytes(&w2_qd, Shape::from_dims(&[e, h, inter / 2]), DType::U8).unwrap(),
                 &cpu.from_host_bytes(&w2_sc, Shape::from_dims(&[e, h, inter / 16]), DType::F8E4M3).unwrap(),
                 &cpu.from_host_bytes(bytemuck::cast_slice(&w2_es), Shape::from_dims(&[e]), DType::F32).unwrap(),
-                &ceids, &cwts, 4.0, 25.0, &mut cint, &mut cout,
+                &ceids, &cwts, 4.0, 25.0, &mut cint, &mut cout, false,
             ).unwrap();
 
             let gx = upload_f32_as(&gpu, &x_v, &[t, h], DType::BF16);
@@ -2191,7 +2226,7 @@ mod cuda_parity {
                 &gpu.from_host_bytes(&w2_qd, Shape::from_dims(&[e, h, inter / 2]), DType::U8).unwrap(),
                 &gpu.from_host_bytes(&w2_sc, Shape::from_dims(&[e, h, inter / 16]), DType::F8E4M3).unwrap(),
                 &gpu.from_host_bytes(bytemuck::cast_slice(&w2_es), Shape::from_dims(&[e]), DType::F32).unwrap(),
-                &geids, &gwts, 4.0, 25.0, &mut gint, &mut gout,
+                &geids, &gwts, 4.0, 25.0, &mut gint, &mut gout, false,
             ).unwrap();
             assert!(max_abs_diff(&cpu, &gpu, &cout, &gout) < 2e-2);
 
@@ -2206,7 +2241,7 @@ mod cuda_parity {
                 &cpu.from_host_bytes(&w13_ms, Shape::from_dims(&[e, 2 * inter, h / 32]), DType::U8).unwrap(),
                 &cpu.from_host_bytes(&w2_f, Shape::from_dims(&[e, h, inter]), DType::F8E4M3).unwrap(),
                 &cpu.from_host_bytes(&w2_ms, Shape::from_dims(&[e, h, inter / 32]), DType::U8).unwrap(),
-                &ceids, &cwts, 4.0, 25.0, &mut cint, &mut cout,
+                &ceids, &cwts, 4.0, 25.0, &mut cint, &mut cout, false,
             ).unwrap();
             gpu.inkling2_moe_mxfp8(
                 &gx,
@@ -2214,7 +2249,7 @@ mod cuda_parity {
                 &gpu.from_host_bytes(&w13_ms, Shape::from_dims(&[e, 2 * inter, h / 32]), DType::U8).unwrap(),
                 &gpu.from_host_bytes(&w2_f, Shape::from_dims(&[e, h, inter]), DType::F8E4M3).unwrap(),
                 &gpu.from_host_bytes(&w2_ms, Shape::from_dims(&[e, h, inter / 32]), DType::U8).unwrap(),
-                &geids, &gwts, 4.0, 25.0, &mut gint, &mut gout,
+                &geids, &gwts, 4.0, 25.0, &mut gint, &mut gout, false,
             ).unwrap();
             assert!(max_abs_diff(&cpu, &gpu, &cout, &gout) < 2e-2);
 
@@ -2243,7 +2278,7 @@ mod cuda_parity {
                 &cpu.from_host_bytes(&w2_qd, Shape::from_dims(&[e, h, inter / 2]), DType::U8).unwrap(),
                 &cpu.from_host_bytes(&w2_sc, Shape::from_dims(&[e, h, inter / 16]), DType::F8E4M3).unwrap(),
                 &cpu.from_host_bytes(bytemuck::cast_slice(&w2_es), Shape::from_dims(&[e]), DType::F32).unwrap(),
-                &ceids8, &cwts8, 4.0, 25.0, &mut cint8, &mut cout8,
+                &ceids8, &cwts8, 4.0, 25.0, &mut cint8, &mut cout8, false,
             ).unwrap();
             gpu.inkling2_moe_nvfp4(
                 &gx8,
@@ -2253,7 +2288,7 @@ mod cuda_parity {
                 &gpu.from_host_bytes(&w2_qd, Shape::from_dims(&[e, h, inter / 2]), DType::U8).unwrap(),
                 &gpu.from_host_bytes(&w2_sc, Shape::from_dims(&[e, h, inter / 16]), DType::F8E4M3).unwrap(),
                 &gpu.from_host_bytes(bytemuck::cast_slice(&w2_es), Shape::from_dims(&[e]), DType::F32).unwrap(),
-                &geids8, &gwts8, 4.0, 25.0, &mut gint8, &mut gout8,
+                &geids8, &gwts8, 4.0, 25.0, &mut gint8, &mut gout8, false,
             ).unwrap();
             assert!(max_abs_diff(&cpu, &gpu, &cout8, &gout8) < 5e-2);
 
@@ -2263,7 +2298,7 @@ mod cuda_parity {
                 &cpu.from_host_bytes(&w13_ms, Shape::from_dims(&[e, 2 * inter, h / 32]), DType::U8).unwrap(),
                 &cpu.from_host_bytes(&w2_f, Shape::from_dims(&[e, h, inter]), DType::F8E4M3).unwrap(),
                 &cpu.from_host_bytes(&w2_ms, Shape::from_dims(&[e, h, inter / 32]), DType::U8).unwrap(),
-                &ceids8, &cwts8, 4.0, 25.0, &mut cint8, &mut cout8,
+                &ceids8, &cwts8, 4.0, 25.0, &mut cint8, &mut cout8, false,
             ).unwrap();
             gpu.inkling2_moe_mxfp8(
                 &gx8,
@@ -2271,7 +2306,7 @@ mod cuda_parity {
                 &gpu.from_host_bytes(&w13_ms, Shape::from_dims(&[e, 2 * inter, h / 32]), DType::U8).unwrap(),
                 &gpu.from_host_bytes(&w2_f, Shape::from_dims(&[e, h, inter]), DType::F8E4M3).unwrap(),
                 &gpu.from_host_bytes(&w2_ms, Shape::from_dims(&[e, h, inter / 32]), DType::U8).unwrap(),
-                &geids8, &gwts8, 4.0, 25.0, &mut gint8, &mut gout8,
+                &geids8, &gwts8, 4.0, 25.0, &mut gint8, &mut gout8, false,
             ).unwrap();
             assert!(max_abs_diff(&cpu, &gpu, &cout8, &gout8) < 5e-2);
 
@@ -2298,7 +2333,7 @@ mod cuda_parity {
                 &cpu.from_host_bytes(&w13_ms, Shape::from_dims(&[e, 2 * inter, h / 32]), DType::U8).unwrap(),
                 &cpu.from_host_bytes(&w2_f, Shape::from_dims(&[e, h, inter]), DType::F8E4M3).unwrap(),
                 &cpu.from_host_bytes(&w2_ms, Shape::from_dims(&[e, h, inter / 32]), DType::U8).unwrap(),
-                &ceids16, &cwts16, 4.0, 25.0, &mut cint16, &mut cout16,
+                &ceids16, &cwts16, 4.0, 25.0, &mut cint16, &mut cout16, false,
             ).unwrap();
             gpu.inkling2_moe_mxfp8(
                 &gx16,
@@ -2306,9 +2341,30 @@ mod cuda_parity {
                 &gpu.from_host_bytes(&w13_ms, Shape::from_dims(&[e, 2 * inter, h / 32]), DType::U8).unwrap(),
                 &gpu.from_host_bytes(&w2_f, Shape::from_dims(&[e, h, inter]), DType::F8E4M3).unwrap(),
                 &gpu.from_host_bytes(&w2_ms, Shape::from_dims(&[e, h, inter / 32]), DType::U8).unwrap(),
-                &geids16, &gwts16, 4.0, 25.0, &mut gint16, &mut gout16,
+                &geids16, &gwts16, 4.0, 25.0, &mut gint16, &mut gout16, false,
             ).unwrap();
             assert!(max_abs_diff(&cpu, &gpu, &cout16, &gout16) < 5e-2);
+
+            // Direct prezeroed F32 output path (used with fused mlp_sconv clear_x)
+            let mut cout_f32 = cpu.alloc_zeros(Shape::from_dims(&[t16, h]), DType::F32).unwrap();
+            let mut gout_f32 = gpu.alloc_zeros(Shape::from_dims(&[t16, h]), DType::F32).unwrap();
+            cpu.inkling2_moe_mxfp8(
+                &cx16,
+                &cpu.from_host_bytes(&w13_f, Shape::from_dims(&[e, 2 * inter, h]), DType::F8E4M3).unwrap(),
+                &cpu.from_host_bytes(&w13_ms, Shape::from_dims(&[e, 2 * inter, h / 32]), DType::U8).unwrap(),
+                &cpu.from_host_bytes(&w2_f, Shape::from_dims(&[e, h, inter]), DType::F8E4M3).unwrap(),
+                &cpu.from_host_bytes(&w2_ms, Shape::from_dims(&[e, h, inter / 32]), DType::U8).unwrap(),
+                &ceids16, &cwts16, 4.0, 25.0, &mut cint16, &mut cout_f32, true,
+            ).unwrap();
+            gpu.inkling2_moe_mxfp8(
+                &gx16,
+                &gpu.from_host_bytes(&w13_f, Shape::from_dims(&[e, 2 * inter, h]), DType::F8E4M3).unwrap(),
+                &gpu.from_host_bytes(&w13_ms, Shape::from_dims(&[e, 2 * inter, h / 32]), DType::U8).unwrap(),
+                &gpu.from_host_bytes(&w2_f, Shape::from_dims(&[e, h, inter]), DType::F8E4M3).unwrap(),
+                &gpu.from_host_bytes(&w2_ms, Shape::from_dims(&[e, h, inter / 32]), DType::U8).unwrap(),
+                &geids16, &gwts16, 4.0, 25.0, &mut gint16, &mut gout_f32, true,
+            ).unwrap();
+            assert!(max_abs_diff(&cpu, &gpu, &cout_f32, &gout_f32) < 5e-2);
         }
     }
 
@@ -2369,17 +2425,25 @@ mod cuda_parity {
             let cwts = cpu.from_host_bytes(bytemuck::cast_slice(&wts), Shape::from_dims(&[t, top_k]), DType::F32).unwrap();
             let mut cint = cpu.alloc_zeros(Shape::from_dims(&[t * top_k, inter]), DType::F16).unwrap();
             let mut cout = cpu.alloc_zeros(Shape::from_dims(&[t, h]), DType::BF16).unwrap();
-            cpu.inkling2_moe_nvfp4(&cx, &cw13_qd, &cw13_sc, &cw13_es, &cw2_qd, &cw2_sc, &cw2_es, &ceids, &cwts, 4.0, 25.0, &mut cint, &mut cout).unwrap();
+            cpu.inkling2_moe_nvfp4(&cx, &cw13_qd, &cw13_sc, &cw13_es, &cw2_qd, &cw2_sc, &cw2_es, &ceids, &cwts, 4.0, 25.0, &mut cint, &mut cout, false).unwrap();
 
             let gx = upload_f32_as(&gpu, &x_v, &[t, h], DType::BF16);
             let geids = gpu.from_host_bytes(bytemuck::cast_slice(&eids), Shape::from_dims(&[t, top_k]), DType::U32).unwrap();
             let gwts = gpu.from_host_bytes(bytemuck::cast_slice(&wts), Shape::from_dims(&[t, top_k]), DType::F32).unwrap();
             let mut gint = gpu.alloc_zeros(Shape::from_dims(&[t * top_k, inter]), DType::F16).unwrap();
             let mut gout = gpu.alloc_zeros(Shape::from_dims(&[t, h]), DType::BF16).unwrap();
-            gpu.inkling2_moe_nvfp4_marlin(&gx, &gw13_p, &gw13_sp, &gw13_es, &gw2_p, &gw2_sp, &gw2_es, &geids, &gwts, 4.0, 25.0, &mut gint, &mut gout).unwrap();
+            gpu.inkling2_moe_nvfp4_marlin(&gx, &gw13_p, &gw13_sp, &gw13_es, &gw2_p, &gw2_sp, &gw2_es, &geids, &gwts, 4.0, 25.0, &mut gint, &mut gout, false).unwrap();
 
             let diff = max_abs_diff(&cpu, &gpu, &cout, &gout);
             assert!(diff < 6e-2, "inkling2 Marlin NVFP4 T={t} diff={diff}");
+
+            // Direct prezeroed F32 output path (T=1/8/16)
+            let mut cout_f32 = cpu.alloc_zeros(Shape::from_dims(&[t, h]), DType::F32).unwrap();
+            let mut gout_f32 = gpu.alloc_zeros(Shape::from_dims(&[t, h]), DType::F32).unwrap();
+            cpu.inkling2_moe_nvfp4(&cx, &cw13_qd, &cw13_sc, &cw13_es, &cw2_qd, &cw2_sc, &cw2_es, &ceids, &cwts, 4.0, 25.0, &mut cint, &mut cout_f32, true).unwrap();
+            gpu.inkling2_moe_nvfp4_marlin(&gx, &gw13_p, &gw13_sp, &gw13_es, &gw2_p, &gw2_sp, &gw2_es, &geids, &gwts, 4.0, 25.0, &mut gint, &mut gout_f32, true).unwrap();
+            let diff_f32 = max_abs_diff(&cpu, &gpu, &cout_f32, &gout_f32);
+            assert!(diff_f32 < 6e-2, "inkling2 Marlin NVFP4 F32 prezeroed T={t} diff={diff_f32}");
         }
     }
 
@@ -2500,7 +2564,7 @@ mod cuda_parity {
         let r_sv: Vec<f32> = (0..5 * sc_c).map(|i| ((i % 13) as f32 - 6.0) * 0.15).collect();
 
         for dt in [DType::BF16, DType::F16] {
-            let cx_s = upload_f32_as(&cpu, &x_sv, &[5, sc_c], dt);
+            let mut cx_s = upload_f32_as(&cpu, &x_sv, &[5, sc_c], dt);
             let cw_s = upload_f32_as(&cpu, &w_sv, &[sc_c, k_sz], DType::F32);
             let cr_in = upload_f32_as(&cpu, &r_sv, &[5, sc_c], dt);
             let cqsl = cpu.from_host_bytes(bytemuck::cast_slice(&qsl), Shape::from_dims(&[3]), DType::I32).unwrap();
@@ -2508,10 +2572,10 @@ mod cuda_parity {
             let mut cpool = cpu.alloc_zeros(Shape::from_dims(&[max_slots, sc_c, k_sz - 1]), DType::F32).unwrap();
             let mut cres = cpu.alloc_zeros(Shape::from_dims(&[5, sc_c]), DType::F32).unwrap();
             cpu.inkling2_sconv_static_add_residual(
-                &cx_s, &cw_s, &mut cpool, &csl, Some(&cqsl), 2, k_sz, Some(&cr_in), &mut cres, None,
+                &mut cx_s, &cw_s, &mut cpool, &csl, Some(&cqsl), 2, k_sz, Some(&cr_in), &mut cres, None, false,
             ).unwrap();
 
-            let gx_s = upload_f32_as(&gpu, &x_sv, &[5, sc_c], dt);
+            let mut gx_s = upload_f32_as(&gpu, &x_sv, &[5, sc_c], dt);
             let gw_s = upload_f32_as(&gpu, &w_sv, &[sc_c, k_sz], DType::F32);
             let gr_in = upload_f32_as(&gpu, &r_sv, &[5, sc_c], dt);
             let gqsl = gpu.from_host_bytes(bytemuck::cast_slice(&qsl), Shape::from_dims(&[3]), DType::I32).unwrap();
@@ -2519,26 +2583,53 @@ mod cuda_parity {
             let mut gpool = gpu.alloc_zeros(Shape::from_dims(&[max_slots, sc_c, k_sz - 1]), DType::F32).unwrap();
             let mut gres = gpu.alloc_zeros(Shape::from_dims(&[5, sc_c]), DType::F32).unwrap();
             gpu.inkling2_sconv_static_add_residual(
-                &gx_s, &gw_s, &mut gpool, &gsl, Some(&gqsl), 2, k_sz, Some(&gr_in), &mut gres, None,
+                &mut gx_s, &gw_s, &mut gpool, &gsl, Some(&gqsl), 2, k_sz, Some(&gr_in), &mut gres, None, false,
             ).unwrap();
             assert!(max_abs_diff(&cpu, &gpu, &cres, &gres) < 1e-3);
             assert!(max_abs_diff(&cpu, &gpu, &cpool, &gpool) < 1e-4);
 
             // Decode with residual_in = None, out_dt = Some
-            let cx_d = upload_f32_as(&cpu, &x_sv[0..2 * sc_c], &[2, sc_c], dt);
-            let gx_d = upload_f32_as(&gpu, &x_sv[0..2 * sc_c], &[2, sc_c], dt);
+            let mut cx_d = upload_f32_as(&cpu, &x_sv[0..2 * sc_c], &[2, sc_c], dt);
+            let mut gx_d = upload_f32_as(&gpu, &x_sv[0..2 * sc_c], &[2, sc_c], dt);
             let mut cres_d = upload_f32_as(&cpu, &r_sv[0..2 * sc_c], &[2, sc_c], DType::F32);
             let mut gres_d = upload_f32_as(&gpu, &r_sv[0..2 * sc_c], &[2, sc_c], DType::F32);
             let mut cout_d = cpu.alloc_zeros(Shape::from_dims(&[2, sc_c]), dt).unwrap();
             let mut gout_d = gpu.alloc_zeros(Shape::from_dims(&[2, sc_c]), dt).unwrap();
             cpu.inkling2_sconv_static_add_residual(
-                &cx_d, &cw_s, &mut cpool, &csl, None, 2, k_sz, None, &mut cres_d, Some(&mut cout_d),
+                &mut cx_d, &cw_s, &mut cpool, &csl, None, 2, k_sz, None, &mut cres_d, Some(&mut cout_d), false,
             ).unwrap();
             gpu.inkling2_sconv_static_add_residual(
-                &gx_d, &gw_s, &mut gpool, &gsl, None, 2, k_sz, None, &mut gres_d, Some(&mut gout_d),
+                &mut gx_d, &gw_s, &mut gpool, &gsl, None, 2, k_sz, None, &mut gres_d, Some(&mut gout_d), false,
             ).unwrap();
             assert!(max_abs_diff(&cpu, &gpu, &cres_d, &gres_d) < 1e-3);
             assert!(max_abs_diff(&cpu, &gpu, &cout_d, &gout_d) < 2e-2);
+        }
+
+        // 4b. sconv_static_add_residual with F32 X + clear_x = true
+        {
+            let mut cx_f = upload_f32_as(&cpu, &x_sv[0..2 * sc_c], &[2, sc_c], DType::F32);
+            let mut gx_f = upload_f32_as(&gpu, &x_sv[0..2 * sc_c], &[2, sc_c], DType::F32);
+            let cw_s = upload_f32_as(&cpu, &w_sv, &[sc_c, k_sz], DType::F32);
+            let gw_s = upload_f32_as(&gpu, &w_sv, &[sc_c, k_sz], DType::F32);
+            let csl = cpu.from_host_bytes(bytemuck::cast_slice(&slots), Shape::from_dims(&[2]), DType::U32).unwrap();
+            let gsl = gpu.from_host_bytes(bytemuck::cast_slice(&slots), Shape::from_dims(&[2]), DType::U32).unwrap();
+            let mut cpool = cpu.alloc_zeros(Shape::from_dims(&[max_slots, sc_c, k_sz - 1]), DType::F32).unwrap();
+            let mut gpool = gpu.alloc_zeros(Shape::from_dims(&[max_slots, sc_c, k_sz - 1]), DType::F32).unwrap();
+            let mut cres = upload_f32_as(&cpu, &r_sv[0..2 * sc_c], &[2, sc_c], DType::F32);
+            let mut gres = upload_f32_as(&gpu, &r_sv[0..2 * sc_c], &[2, sc_c], DType::F32);
+            let mut cout = cpu.alloc_zeros(Shape::from_dims(&[2, sc_c]), DType::BF16).unwrap();
+            let mut gout = gpu.alloc_zeros(Shape::from_dims(&[2, sc_c]), DType::BF16).unwrap();
+            cpu.inkling2_sconv_static_add_residual(
+                &mut cx_f, &cw_s, &mut cpool, &csl, None, 2, k_sz, None, &mut cres, Some(&mut cout), true,
+            ).unwrap();
+            gpu.inkling2_sconv_static_add_residual(
+                &mut gx_f, &gw_s, &mut gpool, &gsl, None, 2, k_sz, None, &mut gres, Some(&mut gout), true,
+            ).unwrap();
+            assert!(max_abs_diff(&cpu, &gpu, &cres, &gres) < 1e-4);
+            assert!(max_abs_diff(&cpu, &gpu, &cout, &gout) < 2e-2);
+            let gz_bytes = gpu.copy_to_host(&gx_f).unwrap();
+            let gz: &[f32] = bytemuck::cast_slice(&gz_bytes);
+            assert!(gz.iter().all(|&v| v == 0.0), "clear_x did not zero F32 X on GPU");
         }
 
         // 5. inkling2_kv_norm_and_cache (D=128 and D=16, BF16 and F16, with -1 slot skip)
@@ -2567,6 +2658,114 @@ mod cuda_parity {
 
             assert!(max_abs_diff(&cpu, &gpu, &ckc, &gkc) < 2e-2);
             assert!(max_abs_diff(&cpu, &gpu, &cvc, &gvc) < 2e-2);
+        }
+
+        // 6. inkling2_router_topk_fused (T=1 and T=4, E=64, top_k=8, sigmoid + bias + route_scale)
+        {
+            let rt = 4usize;
+            let rh = 256usize;
+            let re = 64usize;
+            let rtopk = 8usize;
+            let rx: Vec<f32> = (0..rt * rh).map(|i| ((i % 23) as f32 - 11.0) * 0.08).collect();
+            let rgw: Vec<f32> = (0..re * rh).map(|i| ((i % 19) as f32 - 9.0) * 0.05).collect();
+            let rgb: Vec<f32> = (0..re).map(|i| (i as f32) * 0.01 - 0.3).collect();
+
+            let crx = upload_f32_as(&cpu, &rx, &[rt, rh], DType::BF16);
+            let crgw = upload_f32_as(&cpu, &rgw, &[re, rh], DType::F32);
+            let crgb = upload_f32_as(&cpu, &rgb, &[re], DType::F32);
+            let mut ceids = cpu.alloc_zeros(Shape::from_dims(&[rt, rtopk]), DType::U32).unwrap();
+            let mut cwts = cpu.alloc_zeros(Shape::from_dims(&[rt, rtopk]), DType::F32).unwrap();
+            cpu.inkling2_router_topk_fused(&crx, &crgw, Some(&crgb), rtopk, true, true, 2.5, &mut ceids, &mut cwts).unwrap();
+
+            let grx = upload_f32_as(&gpu, &rx, &[rt, rh], DType::BF16);
+            let grgw = upload_f32_as(&gpu, &rgw, &[re, rh], DType::F32);
+            let grgb = upload_f32_as(&gpu, &rgb, &[re], DType::F32);
+            let mut geids = gpu.alloc_zeros(Shape::from_dims(&[rt, rtopk]), DType::U32).unwrap();
+            let mut gwts = gpu.alloc_zeros(Shape::from_dims(&[rt, rtopk]), DType::F32).unwrap();
+            gpu.inkling2_router_topk_fused(&grx, &grgw, Some(&grgb), rtopk, true, true, 2.5, &mut geids, &mut gwts).unwrap();
+
+            let c_id_b = cpu.copy_to_host(&ceids).unwrap();
+            let g_id_b = gpu.copy_to_host(&geids).unwrap();
+            assert_eq!(c_id_b, g_id_b, "router_topk_fused expert ids mismatch");
+            assert!(max_abs_diff(&cpu, &gpu, &cwts, &gwts) < 1e-4);
+        }
+
+        // 7. inkling2_message_gate_fused (F32 H/M, BF16 weights, rank=64)
+        {
+            let mgt = 2usize;
+            let mgh = 256usize;
+            let mgr = 64usize;
+            let mghv: Vec<f32> = (0..mgt * mgh).map(|i| ((i % 23) as f32 - 11.0) * 0.08).collect();
+            let mgmv: Vec<f32> = (0..mgt * mgh).map(|i| ((i % 19) as f32 - 9.0) * 0.09).collect();
+            let mgdw: Vec<f32> = (0..mgr * 2 * mgh).map(|i| ((i % 17) as f32 - 8.0) * 0.04).collect();
+            let mgfw: Vec<f32> = (0..mgh * mgr).map(|i| ((i % 13) as f32 - 6.0) * 0.06).collect();
+            let mggw: Vec<f32> = (0..mgh * mgr).map(|i| ((i % 15) as f32 - 7.0) * 0.05).collect();
+
+            let ch = upload_f32_as(&cpu, &mghv, &[mgt, mgh], DType::F32);
+            let cm = upload_f32_as(&cpu, &mgmv, &[mgt, mgh], DType::F32);
+            let cdw = upload_f32_as(&cpu, &mgdw, &[mgr, 2 * mgh], DType::BF16);
+            let cfw = upload_f32_as(&cpu, &mgfw, &[mgh, mgr], DType::BF16);
+            let cgw = upload_f32_as(&cpu, &mggw, &[mgh, mgr], DType::BF16);
+            let mut cout = cpu.alloc_zeros(Shape::from_dims(&[mgt, mgh]), DType::F32).unwrap();
+            cpu.inkling2_message_gate_fused(&ch, &cm, &cdw, &cfw, &cgw, 1e-6, &mut cout).unwrap();
+
+            let gh = upload_f32_as(&gpu, &mghv, &[mgt, mgh], DType::F32);
+            let gm = upload_f32_as(&gpu, &mgmv, &[mgt, mgh], DType::F32);
+            let gdw = upload_f32_as(&gpu, &mgdw, &[mgr, 2 * mgh], DType::BF16);
+            let gfw = upload_f32_as(&gpu, &mgfw, &[mgh, mgr], DType::BF16);
+            let ggw = upload_f32_as(&gpu, &mggw, &[mgh, mgr], DType::BF16);
+            let mut gout = gpu.alloc_zeros(Shape::from_dims(&[mgt, mgh]), DType::F32).unwrap();
+            gpu.inkling2_message_gate_fused(&gh, &gm, &gdw, &gfw, &ggw, 1e-6, &mut gout).unwrap();
+            assert!(max_abs_diff(&cpu, &gpu, &cout, &gout) < 2e-3);
+        }
+
+        // 8. inkling2_attn_res_mix_rmsnorm (Q=3 multi-query and Q=1 single-query, mixed state dtypes)
+        {
+            let art = 3usize;
+            let arh = 256usize;
+            let s0v: Vec<f32> = (0..art * arh).map(|i| ((i % 19) as f32 - 9.0) * 0.1).collect();
+            let s1v: Vec<f32> = (0..art * arh).map(|i| ((i % 23) as f32 - 11.0) * 0.08).collect();
+            let q3v: Vec<f32> = (0..3 * arh).map(|i| ((i % 17) as f32 - 8.0) * 0.09).collect();
+            let nw0v: Vec<f32> = (0..arh).map(|i| 0.8 + (i % 7) as f32 * 0.05).collect();
+            let nw1v: Vec<f32> = (0..arh).map(|i| 0.9 + (i % 5) as f32 * 0.04).collect();
+            let nw2v: Vec<f32> = (0..arh).map(|i| 0.7 + (i % 9) as f32 * 0.03).collect();
+
+            let cs0 = upload_f32_as(&cpu, &s0v, &[art, arh], DType::BF16);
+            let cs1 = upload_f32_as(&cpu, &s1v, &[art, arh], DType::F32);
+            let cq3 = upload_f32_as(&cpu, &q3v, &[3, arh], DType::F32);
+            let cnw0 = upload_f32_as(&cpu, &nw0v, &[arh], DType::BF16);
+            let cnw1 = upload_f32_as(&cpu, &nw1v, &[arh], DType::BF16);
+            let cnw2 = upload_f32_as(&cpu, &nw2v, &[arh], DType::BF16);
+            let mut co0 = cpu.alloc_zeros(Shape::from_dims(&[art, arh]), DType::BF16).unwrap();
+            let mut co1 = cpu.alloc_zeros(Shape::from_dims(&[art, arh]), DType::BF16).unwrap();
+            let mut co2 = cpu.alloc_zeros(Shape::from_dims(&[art, arh]), DType::BF16).unwrap();
+            cpu.inkling2_attn_res_mix_rmsnorm(
+                &[&cs0, &cs1],
+                &cq3,
+                &[&cnw0, &cnw1, &cnw2],
+                1e-6,
+                &mut [&mut co0, &mut co1, &mut co2],
+            ).unwrap();
+
+            let gs0 = upload_f32_as(&gpu, &s0v, &[art, arh], DType::BF16);
+            let gs1 = upload_f32_as(&gpu, &s1v, &[art, arh], DType::F32);
+            let gq3 = upload_f32_as(&gpu, &q3v, &[3, arh], DType::F32);
+            let gnw0 = upload_f32_as(&gpu, &nw0v, &[arh], DType::BF16);
+            let gnw1 = upload_f32_as(&gpu, &nw1v, &[arh], DType::BF16);
+            let gnw2 = upload_f32_as(&gpu, &nw2v, &[arh], DType::BF16);
+            let mut go0 = gpu.alloc_zeros(Shape::from_dims(&[art, arh]), DType::BF16).unwrap();
+            let mut go1 = gpu.alloc_zeros(Shape::from_dims(&[art, arh]), DType::BF16).unwrap();
+            let mut go2 = gpu.alloc_zeros(Shape::from_dims(&[art, arh]), DType::BF16).unwrap();
+            gpu.inkling2_attn_res_mix_rmsnorm(
+                &[&gs0, &gs1],
+                &gq3,
+                &[&gnw0, &gnw1, &gnw2],
+                1e-6,
+                &mut [&mut go0, &mut go1, &mut go2],
+            ).unwrap();
+            assert!(max_abs_diff(&cpu, &gpu, &co0, &go0) < 2e-2);
+            assert!(max_abs_diff(&cpu, &gpu, &co1, &go1) < 2e-2);
+            assert!(max_abs_diff(&cpu, &gpu, &co2, &go2) < 2e-2);
         }
     }
 

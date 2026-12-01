@@ -179,7 +179,7 @@ pub fn sconv_static(
 
 #[allow(clippy::too_many_arguments)]
 pub fn sconv_static_add_residual(
-    x: &Tensor,
+    x: &mut Tensor,
     weight: &Tensor,
     conv_pool: &mut Tensor,
     seq_slots: &Tensor,
@@ -189,6 +189,7 @@ pub fn sconv_static_add_residual(
     residual_in: Option<&Tensor>,
     residual_f32: &mut Tensor,
     out_dt: Option<&mut Tensor>,
+    clear_x: bool,
 ) -> Result<()> {
     if residual_f32.dtype != DType::F32 {
         return Err(RinferError::InvalidArgument(
@@ -203,7 +204,6 @@ pub fn sconv_static_add_residual(
     let hist = kernel_size.saturating_sub(1);
     let x_dt = x.dtype;
     let w_dt = weight.dtype;
-    let xb = cpu_bytes(x)?;
     let wb = cpu_bytes(weight)?;
     let slots_b = cpu_bytes(seq_slots)?;
     let qsl_b: Option<Vec<u8>> = match query_start_loc {
@@ -214,6 +214,7 @@ pub fn sconv_static_add_residual(
         Some(r) => Some((cpu_bytes(r)?.to_vec(), r.dtype)),
         None => None,
     };
+    let xb = cpu_bytes_mut(x)?;
     let pool_b = cpu_bytes_mut(conv_pool)?;
     let res_f32_b = cpu_bytes_mut(residual_f32)?;
     let out_dt_val = out_dt.as_ref().map(|o| o.dtype);
@@ -222,6 +223,7 @@ pub fn sconv_static_add_residual(
         None => None,
     };
     let res_scale = 1.0 / (kernel_size as f32 + 1.0).sqrt();
+    let do_clear = clear_x && x_dt == DType::F32;
 
     for s in 0..num_seqs {
         let slot = read_u32(slots_b, s) as usize;
@@ -233,6 +235,9 @@ pub fn sconv_static_add_residual(
             for c in 0..channels {
                 let idx = tok * channels + c;
                 let x_curr = read_f32_elem(xb, idx, x_dt);
+                if do_clear {
+                    write_f32_raw(xb, idx, 0.0);
+                }
                 let p_base = (slot * channels + c) * hist;
                 let w_base = c * kernel_size;
                 let mut conv = 0.0f32;
@@ -521,6 +526,7 @@ pub fn sigmoid_mul(a: &Tensor, gate: &Tensor, out: &mut Tensor) -> Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub fn paged_attention_decode(
     q: &Tensor,
     k_cache: &Tensor,
@@ -533,6 +539,7 @@ pub fn paged_attention_decode(
     scale: f32,
     sliding_window: Option<usize>,
     kv_scale: Option<(f32, f32)>,
+    gate: Option<&Tensor>,
     out: &mut Tensor,
 ) -> Result<()> {
     let num_seqs = q.shape.dim(0)?;
@@ -554,6 +561,10 @@ pub fn paged_attention_decode(
     let rsb = cpu_bytes(rel_states)?;
     let rpb = cpu_bytes(rel_proj_t)?;
     let skb = cpu_bytes(sinks)?;
+    let gate_b = match gate {
+        Some(g) => Some((cpu_bytes(g)?, g.dtype)),
+        None => None,
+    };
     let (q_dt, kv_dt, rs_dt, rp_dt, sk_dt, out_dt) = (
         q.dtype,
         k_cache.dtype,
@@ -609,7 +620,12 @@ pub fn paged_attention_decode(
             }
             let inv = if exp_sum > 0.0 { 1.0 / exp_sum } else { 0.0 };
             for (d, &a) in acc.iter().enumerate() {
-                write_f32_elem(ob, q_base + d, out_dt, a * inv);
+                let mut v = a * inv;
+                if let Some((gb, gdt)) = gate_b {
+                    let gv = read_f32_elem(gb, q_base + d, gdt);
+                    v *= 1.0 / (1.0 + (-gv).exp());
+                }
+                write_f32_elem(ob, q_base + d, out_dt, v);
             }
         }
     }
@@ -630,6 +646,7 @@ pub fn paged_attention_prefill(
     scale: f32,
     sliding_window: Option<usize>,
     kv_scale: Option<(f32, f32)>,
+    gate: Option<&Tensor>,
     out: &mut Tensor,
 ) -> Result<()> {
     let total_q = q.shape.dim(0)?;
@@ -656,6 +673,10 @@ pub fn paged_attention_prefill(
     let rsb = cpu_bytes(rel_states)?;
     let rpb = cpu_bytes(rel_proj_t)?;
     let skb = cpu_bytes(sinks)?;
+    let gate_b = match gate {
+        Some(g) => Some((cpu_bytes(g)?, g.dtype)),
+        None => None,
+    };
     let (q_dt, kv_dt, rs_dt, rp_dt, sk_dt, out_dt) = (
         q.dtype,
         k_cache.dtype,
@@ -718,7 +739,12 @@ pub fn paged_attention_prefill(
                 }
                 let inv = if exp_sum > 0.0 { 1.0 / exp_sum } else { 0.0 };
                 for (d, &a) in acc.iter().enumerate() {
-                    write_f32_elem(ob, q_base + d, out_dt, a * inv);
+                    let mut v = a * inv;
+                    if let Some((gb, gdt)) = gate_b {
+                        let gv = read_f32_elem(gb, q_base + d, gdt);
+                        v *= 1.0 / (1.0 + (-gv).exp());
+                    }
+                    write_f32_elem(ob, q_base + d, out_dt, v);
                 }
             }
         }
@@ -741,6 +767,7 @@ pub fn moe_nvfp4(
     up_softcap: f32,
     inter_buf: &mut Tensor,
     out: &mut Tensor,
+    _out_prezeroed: bool,
 ) -> Result<()> {
     let t = x.shape.dim(0)?;
     let hidden = x.shape.dim(1)?;
@@ -865,6 +892,7 @@ pub fn moe_mxfp8(
     up_softcap: f32,
     inter_buf: &mut Tensor,
     out: &mut Tensor,
+    _out_prezeroed: bool,
 ) -> Result<()> {
     let t = x.shape.dim(0)?;
     let hidden = x.shape.dim(1)?;
@@ -1325,6 +1353,288 @@ pub fn gated_deltanet_batched(
                     let val = o_h[vd] * rms_inv * nw[vd] * silu_z;
                     write_f32_elem(ob, dst_base + vd, odt, val);
                 }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn router_topk_fused(
+    x: &Tensor,
+    gate_weight: &Tensor,
+    gate_bias: Option<&Tensor>,
+    top_k: usize,
+    norm_topk_prob: bool,
+    use_sigmoid: bool,
+    route_scale: f32,
+    out_expert_ids: &mut Tensor,
+    out_weights: &mut Tensor,
+) -> Result<()> {
+    let t = x.shape.dim(0)?;
+    let h = x.shape.dim(1)?;
+    let e_cnt = gate_weight.shape.dim(0)?;
+    if t == 0 || e_cnt == 0 {
+        return Ok(());
+    }
+    let x_dt = x.dtype;
+    let gw_dt = gate_weight.dtype;
+    let gb_dt = gate_bias.map(|b| b.dtype).unwrap_or(DType::F32);
+    let xb = cpu_bytes(x)?;
+    let gwb = cpu_bytes(gate_weight)?;
+    let gbb = gate_bias.map(cpu_bytes).transpose()?;
+    let oid_b = cpu_bytes_mut(out_expert_ids)?;
+    let owt_b = cpu_bytes_mut(out_weights)?;
+
+    let mut x_row = vec![0.0f32; h];
+    let mut probs = vec![0.0f32; e_cnt];
+    let mut sel = vec![0.0f32; e_cnt];
+    let mut used = vec![false; e_cnt];
+    let k_max = top_k.min(e_cnt);
+
+    for ti in 0..t {
+        let xr = ti * h;
+        for (c, dst) in x_row.iter_mut().enumerate() {
+            *dst = read_f32_elem(xb, xr + c, x_dt);
+        }
+        for (e, prob_dst) in probs.iter_mut().enumerate() {
+            let wr = e * h;
+            let mut dot = 0.0f32;
+            for (c, &xv) in x_row.iter().enumerate() {
+                dot += xv * read_f32_elem(gwb, wr + c, gw_dt);
+            }
+            *prob_dst = dot;
+        }
+        if use_sigmoid {
+            for e in 0..e_cnt {
+                let p = 1.0f32 / (1.0f32 + (-probs[e]).exp());
+                let bias = gbb.map(|b| read_f32_elem(b, e, gb_dt)).unwrap_or(0.0);
+                probs[e] = p;
+                sel[e] = p + bias;
+            }
+        } else {
+            let max_l = probs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum_e = 0.0f32;
+            for p in probs.iter_mut() {
+                let ev = (*p - max_l).exp();
+                *p = ev;
+                sum_e += ev;
+            }
+            let inv_e = if sum_e > 0.0 { 1.0 / sum_e } else { 0.0 };
+            for e in 0..e_cnt {
+                let p = probs[e] * inv_e;
+                let bias = gbb.map(|b| read_f32_elem(b, e, gb_dt)).unwrap_or(0.0);
+                probs[e] = p;
+                sel[e] = p + bias;
+            }
+        }
+
+        used.fill(false);
+        let mut sum_w = 0.0f32;
+        for k in 0..top_k {
+            let mut best_v = f32::NEG_INFINITY;
+            let mut best_i = 0usize;
+            for e in 0..e_cnt {
+                if !used[e] && sel[e] > best_v {
+                    best_v = sel[e];
+                    best_i = e;
+                }
+            }
+            let dst = ti * top_k + k;
+            if k < k_max {
+                used[best_i] = true;
+                let w = probs[best_i];
+                oid_b[dst * 4..(dst + 1) * 4].copy_from_slice(&(best_i as u32).to_le_bytes());
+                write_f32_raw(owt_b, dst, w);
+                sum_w += w;
+            } else {
+                oid_b[dst * 4..(dst + 1) * 4].copy_from_slice(&0u32.to_le_bytes());
+                write_f32_raw(owt_b, dst, 0.0);
+            }
+        }
+        let scale_out = if norm_topk_prob && sum_w > 0.0 {
+            route_scale / sum_w
+        } else {
+            route_scale
+        };
+        for k in 0..top_k {
+            let dst = ti * top_k + k;
+            let w = read_f32_raw(owt_b, dst) * scale_out;
+            write_f32_raw(owt_b, dst, w);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn message_gate_fused(
+    h: &Tensor,
+    m: &Tensor,
+    down_w: &Tensor,
+    forget_w: &Tensor,
+    gain_w: &Tensor,
+    eps: f32,
+    out: &mut Tensor,
+) -> Result<()> {
+    let t = h.shape.dim(0)?;
+    let hs = h.shape.dim(1)?;
+    let rank = down_w.shape.dim(0)?;
+    if t == 0 || hs == 0 {
+        return Ok(());
+    }
+    let (h_dt, m_dt, dw_dt, fw_dt, gw_dt, o_dt) = (
+        h.dtype,
+        m.dtype,
+        down_w.dtype,
+        forget_w.dtype,
+        gain_w.dtype,
+        out.dtype,
+    );
+    let hb = cpu_bytes(h)?;
+    let mb = cpu_bytes(m)?;
+    let dwb = cpu_bytes(down_w)?;
+    let fwb = cpu_bytes(forget_w)?;
+    let gwb = cpu_bytes(gain_w)?;
+    let ob = cpu_bytes_mut(out)?;
+
+    let mut cat = vec![0.0f32; 2 * hs];
+    let mut down = vec![0.0f32; rank];
+    for ti in 0..t {
+        let row = ti * hs;
+        let mut h_sq = 0.0f32;
+        let mut m_sq = 0.0f32;
+        for c in 0..hs {
+            let hv = read_f32_elem(hb, row + c, h_dt);
+            let mv = read_f32_elem(mb, row + c, m_dt);
+            h_sq += hv * hv;
+            m_sq += mv * mv;
+            cat[c] = hv;
+            cat[hs + c] = mv;
+        }
+        let h_inv = 1.0f32 / (h_sq / (hs as f32) + eps).sqrt();
+        let m_inv = 1.0f32 / (m_sq / (hs as f32) + eps).sqrt();
+        for c in 0..hs {
+            cat[c] *= h_inv;
+            cat[hs + c] *= m_inv;
+        }
+        for (r, d_dst) in down.iter_mut().enumerate() {
+            let wr = r * 2 * hs;
+            let mut dot = 0.0f32;
+            for (c, &cv) in cat.iter().enumerate() {
+                dot += cv * read_f32_elem(dwb, wr + c, dw_dt);
+            }
+            *d_dst = dot;
+        }
+        for n in 0..hs {
+            let wr = n * rank;
+            let mut fg = 0.0f32;
+            let mut gn = 0.0f32;
+            for (r, &dv) in down.iter().enumerate() {
+                fg += dv * read_f32_elem(fwb, wr + r, fw_dt);
+                gn += dv * read_f32_elem(gwb, wr + r, gw_dt);
+            }
+            let hv = read_f32_elem(hb, row + n, h_dt);
+            let mv = read_f32_elem(mb, row + n, m_dt);
+            write_f32_elem(ob, row + n, o_dt, (1.0 - fg.tanh()) * hv + gn.tanh() * mv);
+        }
+    }
+    Ok(())
+}
+
+pub fn attn_res_mix_rmsnorm(
+    states: &[&Tensor],
+    queries: &Tensor,
+    norm_weights: &[&Tensor],
+    eps: f32,
+    outs: &mut [&mut Tensor],
+) -> Result<()> {
+    let k = states.len();
+    if k == 0 {
+        return Err(RinferError::InvalidArgument("attn_res_mix_rmsnorm requires >= 1 state".into()));
+    }
+    let t = states[0].shape.dim(0)?;
+    let h = states[0].shape.dim(1)?;
+    let q_cnt = queries.shape.dim(0)?;
+    if norm_weights.len() != q_cnt || outs.len() != q_cnt {
+        return Err(RinferError::InvalidArgument(
+            "attn_res_mix_rmsnorm expects norm_weights.len() == outs.len() == Q".into(),
+        ));
+    }
+    if t == 0 || q_cnt == 0 {
+        return Ok(());
+    }
+    let qb = cpu_bytes(queries)?;
+    let q_dt = queries.dtype;
+    let state_bytes: Vec<(&[u8], DType)> = states
+        .iter()
+        .map(|s| Ok((cpu_bytes(s)?, s.dtype)))
+        .collect::<Result<_>>()?;
+    let nw_bytes: Vec<(&[u8], DType)> = norm_weights
+        .iter()
+        .map(|w| Ok((cpu_bytes(w)?, w.dtype)))
+        .collect::<Result<_>>()?;
+    let out_dts: Vec<DType> = outs.iter().map(|o| o.dtype).collect();
+    let mut out_bytes: Vec<&mut [u8]> = Vec::with_capacity(q_cnt);
+    for o in outs.iter_mut() {
+        out_bytes.push(cpu_bytes_mut(o)?);
+    }
+
+    let scale = 1.0 / (h as f32).sqrt();
+    let mut norm_u = vec![0.0f32; k * h];
+    let mut logits = vec![0.0f32; k];
+    let mut mix = vec![0.0f32; h];
+
+    for ti in 0..t {
+        for (si, (sb, sdt)) in state_bytes.iter().enumerate() {
+            let base = ti * h;
+            let mut sq = 0.0f32;
+            for hi in 0..h {
+                let v = read_f32_elem(sb, base + hi, *sdt);
+                norm_u[si * h + hi] = v;
+                sq += v * v;
+            }
+            let inv = 1.0 / (sq / h as f32 + eps).sqrt();
+            for hi in 0..h {
+                norm_u[si * h + hi] *= inv;
+            }
+        }
+        for qi in 0..q_cnt {
+            let q_base = qi * h;
+            let mut max_l = f32::NEG_INFINITY;
+            for si in 0..k {
+                let mut dot = 0.0f32;
+                for hi in 0..h {
+                    dot += read_f32_elem(qb, q_base + hi, q_dt) * norm_u[si * h + hi];
+                }
+                let l = dot * scale;
+                logits[si] = l;
+                if l > max_l {
+                    max_l = l;
+                }
+            }
+            let mut sum_e = 0.0f32;
+            for si in 0..k {
+                let e = (logits[si] - max_l).exp();
+                logits[si] = e;
+                sum_e += e;
+            }
+            let inv_e = 1.0 / sum_e;
+            let mut nsq = 0.0f32;
+            for hi in 0..h {
+                let mut acc = 0.0f32;
+                for si in 0..k {
+                    acc += (logits[si] * inv_e) * norm_u[si * h + hi];
+                }
+                mix[hi] = acc;
+                nsq += acc * acc;
+            }
+            let norm_inv = 1.0 / (nsq / h as f32 + eps).sqrt();
+            let (nwb, nw_dt) = nw_bytes[qi];
+            let odt = out_dts[qi];
+            let out_base = ti * h;
+            for (hi, &mv) in mix.iter().enumerate() {
+                let v = mv * norm_inv * read_f32_elem(nwb, hi, nw_dt);
+                write_f32_elem(out_bytes[qi], out_base + hi, odt, v);
             }
         }
     }
