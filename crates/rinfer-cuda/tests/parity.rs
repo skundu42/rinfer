@@ -2596,7 +2596,7 @@ mod cuda_parity {
                 in_features: k,
             };
             for dt in [DType::BF16, DType::F16] {
-                for m in [1usize, 4, 16, 64] {
+                for m in [1usize, 2, 4, 8, 16, 32, 64, 128, 135] {
                     let a_v: Vec<f32> = (0..m * k).map(|i| ((i % 29) as f32 - 14.0) * 0.06).collect();
                     let ca = upload_f32_as(&cpu, &a_v, &[m, k], dt);
                     let ga = upload_f32_as(&gpu, &a_v, &[m, k], dt);
@@ -2643,7 +2643,7 @@ mod cuda_parity {
             };
 
             for dt in [DType::BF16, DType::F16] {
-                for m in [1usize, 4, 16, 64, 135] {
+                for m in [1usize, 2, 4, 8, 16, 32, 64, 128, 135] {
                     let a_v: Vec<f32> = (0..m * k)
                         .map(|i| (((i * 17 + 5) % 41) as f32 - 20.0) * 0.015)
                         .collect();

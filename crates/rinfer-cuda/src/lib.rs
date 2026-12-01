@@ -1329,6 +1329,15 @@ mod cuda_backend {
                         && bc == 128
                         && (k & 127) == 0
                         && ((a_p | wp) & 15) == 0;
+                    let a_ws_opt = if m >= 2 && b128_ok && self.rt.sm_version >= 89 {
+                        let sc_cols = k / 128;
+                        self.rt.ensure_fp8_a_ws(
+                            (m as usize) * (k as usize),
+                            (m as usize) * (sc_cols as usize),
+                        )?
+                    } else {
+                        None
+                    };
                     if m == 1 && b128_ok {
                         let (kname, grid_x) = if n <= 16384 {
                             ("quant_matmul_fp8_vec1_b128_4w", n)
@@ -1356,48 +1365,82 @@ mod cuda_backend {
                                 .arg(&odt)
                                 .launch(cfg)
                         }
-                    } else if (2..=8).contains(&m) && b128_ok {
-                        let (kname, grid_x) = if n <= 16384 {
-                            ("quant_matmul_fp8_vec_m_b128_4w", n)
-                        } else {
-                            ("quant_matmul_fp8_vec_m_b128_1w", n.div_ceil(4))
-                        };
-                        let f = self.rt.func(kname)?;
-                        let cfg = LaunchConfig {
-                            grid_dim: (grid_x, 1, 1),
-                            block_dim: (32, 4, 1),
-                            shared_mem_bytes: 0,
-                        };
+                    } else if let Some(ref a_ws) = a_ws_opt {
+                        let sc_cols = k / 128;
+                        let aq_ptr = a_ws.a_q.device_ptr(&self.rt.stream).0;
+                        let asc_ptr = a_ws.a_scales.device_ptr(&self.rt.stream).0;
+                        let fq = self.rt.func("quantize_a_fp8_b128_kernel")?;
                         unsafe {
                             self.rt
                                 .stream
-                                .launch_builder(&f)
+                                .launch_builder(&fq)
                                 .arg(&a_p)
-                                .arg(&wp)
-                                .arg(&sp)
-                                .arg(&c_p)
+                                .arg(&aq_ptr)
+                                .arg(&asc_ptr)
                                 .arg(&m)
-                                .arg(&n)
                                 .arg(&k)
                                 .arg(&adt)
-                                .arg(&sdt)
-                                .arg(&odt)
-                                .launch(cfg)
+                                .launch(LaunchConfig {
+                                    grid_dim: (sc_cols, m, 1),
+                                    block_dim: (32, 1, 1),
+                                    shared_mem_bytes: 0,
+                                })
                         }
-                    } else if b128_ok && self.rt.sm_version >= 89 && m <= 16 {
+                        .map_err(|e| RinferError::BackendError(format!("cuda quantize_a_fp8_b128: {e:?}")))?;
+
                         let n_tiles = n.div_ceil(64);
-                        let sc_cols = k / 128;
-                        let want_sk = if n_tiles < 256 {
-                            4u32.min(sc_cols).max(1)
+                        let (kname, m_tiles, want_sk) = if m <= 16 {
+                            let target_sk = if n_tiles < 256 {
+                                256u32.div_ceil(n_tiles)
+                            } else {
+                                1
+                            };
+                            let sk = if target_sk > 4 {
+                                8
+                            } else if target_sk > 1 {
+                                4
+                            } else {
+                                1
+                            };
+                            (
+                                "quant_gemm_fp8_tc_sm89_small_m_splitk",
+                                1u32,
+                                sk.min(sc_cols).max(1),
+                            )
                         } else {
-                            1
+                            let use_bm32 = m <= 48;
+                            let bm = if use_bm32 { 32u32 } else { 64u32 };
+                            let mt = m.div_ceil(bm);
+                            let total_tiles = n_tiles * mt;
+                            let target_sk = if total_tiles < 256 {
+                                256u32.div_ceil(total_tiles)
+                            } else {
+                                1
+                            };
+                            let sk = if target_sk > 2 {
+                                4
+                            } else if target_sk > 1 {
+                                2
+                            } else {
+                                1
+                            };
+                            (
+                                if use_bm32 {
+                                    "quant_gemm_fp8_tc_sm89_bm32"
+                                } else {
+                                    "quant_gemm_fp8_tc_sm89"
+                                },
+                                mt,
+                                sk.min(sc_cols).max(1),
+                            )
                         };
-                        let need_elems = (m as usize) * (n as usize);
+
                         let ws_guard = if want_sk > 1 {
-                            self.rt.ensure_fp8_splitk_ws(need_elems)?
+                            self.rt.ensure_fp8_splitk_ws((m as usize) * (n as usize))?
                         } else {
                             None
                         };
+                        let f = self.rt.func(kname)?;
                         if let Some(ref ws) = ws_guard {
                             let ws_ptr = ws.0.device_ptr(&self.rt.stream).0;
                             let total = m * n;
@@ -1416,12 +1459,12 @@ mod cuda_backend {
                             }
                             .map_err(|e| RinferError::BackendError(format!("cuda fp8_zero_f32: {e:?}")))?;
 
-                            let f = self.rt.func("quant_gemm_fp8_tc_sm89_small_m_splitk")?;
                             unsafe {
                                 self.rt
                                     .stream
                                     .launch_builder(&f)
-                                    .arg(&a_p)
+                                    .arg(&aq_ptr)
+                                    .arg(&asc_ptr)
                                     .arg(&wp)
                                     .arg(&sp)
                                     .arg(&ws_ptr)
@@ -1430,16 +1473,15 @@ mod cuda_backend {
                                     .arg(&n)
                                     .arg(&k)
                                     .arg(&want_sk)
-                                    .arg(&adt)
                                     .arg(&sdt)
                                     .arg(&odt)
                                     .launch(LaunchConfig {
-                                        grid_dim: (n_tiles, want_sk, 1),
+                                        grid_dim: (n_tiles, m_tiles, want_sk),
                                         block_dim: (32, 4, 1),
                                         shared_mem_bytes: 0,
                                     })
                             }
-                            .map_err(|e| RinferError::BackendError(format!("cuda quant_gemm_fp8_tc_sm89_small_m_splitk: {e:?}")))?;
+                            .map_err(|e| RinferError::BackendError(format!("cuda {kname}: {e:?}")))?;
 
                             let fc = self.rt.func("fp8_cast_f32_to_out_kernel")?;
                             unsafe {
@@ -1459,12 +1501,12 @@ mod cuda_backend {
                         } else {
                             let sk1: u32 = 1;
                             let ws_null: u64 = 0;
-                            let f = self.rt.func("quant_gemm_fp8_tc_sm89_small_m_splitk")?;
                             unsafe {
                                 self.rt
                                     .stream
                                     .launch_builder(&f)
-                                    .arg(&a_p)
+                                    .arg(&aq_ptr)
+                                    .arg(&asc_ptr)
                                     .arg(&wp)
                                     .arg(&sp)
                                     .arg(&ws_null)
@@ -1473,20 +1515,24 @@ mod cuda_backend {
                                     .arg(&n)
                                     .arg(&k)
                                     .arg(&sk1)
-                                    .arg(&adt)
                                     .arg(&sdt)
                                     .arg(&odt)
                                     .launch(LaunchConfig {
-                                        grid_dim: (n_tiles, 1, 1),
+                                        grid_dim: (n_tiles, m_tiles, 1),
                                         block_dim: (32, 4, 1),
                                         shared_mem_bytes: 0,
                                     })
                             }
                         }
-                    } else if b128_ok && self.rt.sm_version >= 89 {
-                        let f = self.rt.func("quant_gemm_fp8_tc_sm89")?;
+                    } else if (2..=8).contains(&m) && b128_ok {
+                        let (kname, grid_x) = if n <= 16384 {
+                            ("quant_matmul_fp8_vec_m_b128_4w", n)
+                        } else {
+                            ("quant_matmul_fp8_vec_m_b128_1w", n.div_ceil(4))
+                        };
+                        let f = self.rt.func(kname)?;
                         let cfg = LaunchConfig {
-                            grid_dim: (n.div_ceil(64), m.div_ceil(64), 1),
+                            grid_dim: (grid_x, 1, 1),
                             block_dim: (32, 4, 1),
                             shared_mem_bytes: 0,
                         };

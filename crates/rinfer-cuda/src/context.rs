@@ -180,6 +180,13 @@ mod cuda_ctx {
         pub out_f32_cap: usize,
     }
 
+    pub struct Fp8AWorkspace {
+        pub a_q: CudaSlice<u8>,
+        pub a_scales: CudaSlice<u8>,
+        pub q_cap: usize,
+        pub sc_cap: usize,
+    }
+
     pub struct CudaRuntime {
         pub device_id: DeviceId,
         pub sm_version: i32,
@@ -199,6 +206,7 @@ mod cuda_ctx {
         pub ink2_prefill_meta: Mutex<Option<(CudaSlice<u8>, usize)>>,
         pub gdn_o_f32: Mutex<Option<(CudaSlice<u8>, usize)>>,
         pub fp8_splitk_f32: Mutex<(CudaSlice<u8>, usize)>,
+        pub fp8_a_ws: Mutex<Fp8AWorkspace>,
         pub pool: Arc<BufferPool<CudaRawAlloc>>,
         pub decode_graphs: DecodeGraphCache,
         pub marlin_cache: crate::marlin::MarlinWeightCache,
@@ -309,10 +317,18 @@ mod cuda_ctx {
             let attn_split_sum = stream
                 .alloc_zeros::<u8>(attn_split_meta_cap * std::mem::size_of::<f32>())
                 .map_err(|e| RinferError::OutOfMemory(format!("CUDA attn_split_sum: {e:?}")))?;
-            let fp8_splitk_cap: usize = 16 * 32_768;
+            let fp8_splitk_cap: usize = 2048 * 1024;
             let fp8_splitk_f32 = stream
                 .alloc_zeros::<u8>(fp8_splitk_cap * std::mem::size_of::<f32>())
                 .map_err(|e| RinferError::OutOfMemory(format!("CUDA fp8_splitk_f32: {e:?}")))?;
+            let fp8_a_q_cap: usize = 2048 * 17_408;
+            let fp8_a_sc_cap: usize = 2048 * 136;
+            let fp8_a_q = stream
+                .alloc_zeros::<u8>(fp8_a_q_cap)
+                .map_err(|e| RinferError::OutOfMemory(format!("CUDA fp8_a_q: {e:?}")))?;
+            let fp8_a_scales = stream
+                .alloc_zeros::<u8>(fp8_a_sc_cap * std::mem::size_of::<f32>())
+                .map_err(|e| RinferError::OutOfMemory(format!("CUDA fp8_a_scales: {e:?}")))?;
 
             let modules = vec![
                 compile_or_load_ptx(&ctx, GEMV_QUANT_CU, sm_version)?,
@@ -348,6 +364,12 @@ mod cuda_ctx {
                 ink2_prefill_meta: Mutex::new(None),
                 gdn_o_f32: Mutex::new(Some((gdn_init_buf, gdn_init_cap))),
                 fp8_splitk_f32: Mutex::new((fp8_splitk_f32, fp8_splitk_cap)),
+                fp8_a_ws: Mutex::new(Fp8AWorkspace {
+                    a_q: fp8_a_q,
+                    a_scales: fp8_a_scales,
+                    q_cap: fp8_a_q_cap,
+                    sc_cap: fp8_a_sc_cap,
+                }),
                 pool: Arc::new(BufferPool::new(pool_budget)),
                 decode_graphs: DecodeGraphCache::default(),
                 marlin_cache: crate::marlin::MarlinWeightCache::default(),
@@ -519,12 +541,44 @@ mod cuda_ctx {
                 if self.is_capturing() {
                     return Ok(None);
                 }
-                let new_cap = need_elems.max(16 * 32_768);
+                let new_cap = need_elems.max(2048 * 1024);
                 let buf = self
                     .stream
                     .alloc_zeros::<u8>(new_cap * std::mem::size_of::<f32>())
                     .map_err(|e| RinferError::OutOfMemory(format!("CUDA fp8_splitk_f32: {e:?}")))?;
                 *guard = (buf, new_cap);
+            }
+            Ok(Some(guard))
+        }
+
+        pub fn ensure_fp8_a_ws(
+            &self,
+            need_q_bytes: usize,
+            need_sc_elems: usize,
+        ) -> Result<Option<parking_lot::MutexGuard<'_, Fp8AWorkspace>>> {
+            let mut guard = self.fp8_a_ws.lock();
+            if guard.q_cap < need_q_bytes || guard.sc_cap < need_sc_elems {
+                if self.is_capturing() {
+                    return Ok(None);
+                }
+                if guard.q_cap < need_q_bytes {
+                    let new_q_cap = need_q_bytes.max(2048 * 17_408);
+                    let buf = self
+                        .stream
+                        .alloc_zeros::<u8>(new_q_cap)
+                        .map_err(|e| RinferError::OutOfMemory(format!("CUDA fp8_a_q: {e:?}")))?;
+                    guard.a_q = buf;
+                    guard.q_cap = new_q_cap;
+                }
+                if guard.sc_cap < need_sc_elems {
+                    let new_sc_cap = need_sc_elems.max(2048 * 136);
+                    let buf = self
+                        .stream
+                        .alloc_zeros::<u8>(new_sc_cap * std::mem::size_of::<f32>())
+                        .map_err(|e| RinferError::OutOfMemory(format!("CUDA fp8_a_scales: {e:?}")))?;
+                    guard.a_scales = buf;
+                    guard.sc_cap = new_sc_cap;
+                }
             }
             Ok(Some(guard))
         }

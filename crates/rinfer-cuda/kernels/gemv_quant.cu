@@ -2718,59 +2718,145 @@ extern "C" __global__ void fp8_cast_f32_to_out_kernel(
     if (i < N) fp8_store_elem64(Dst, (size_t)i, out_dt, Src[i]);
 }
 
-__device__ __forceinline__ void fp8_tc_quantize_a_row_sm89(
-    uint8_t* smem_row,
-    float* smem_scale,
-    const uint8_t* __restrict__ src_row,
-    bool row_valid,
-    uint32_t k0,
-    uint32_t lane,
+extern "C" __global__ void quantize_a_fp8_b128_kernel(
+    const uint8_t* __restrict__ A,
+    uint8_t* __restrict__ OutFp8,
+    float* __restrict__ OutScales,
+    uint32_t M,
+    uint32_t K,
     int a_dtype
 ) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-    if (!row_valid) {
-        *(uint32_t*)(smem_row + lane * 4u) = 0u;
-        if (lane == 0u) *smem_scale = 0.0f;
-        return;
-    }
+    uint32_t kb = blockIdx.x;
+    uint32_t m = blockIdx.y;
+    uint32_t sc_cols = K >> 7;
+    if (m >= M || kb >= sc_cols) return;
+    uint32_t lane = threadIdx.x;
+    uint32_t k0 = kb << 7;
+    size_t elem_off = (size_t)m * K + k0 + lane * 4u;
+
     float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
     if (a_dtype == DTYPE_BF16) {
-        uint2 r = *(const uint2*)(src_row + ((size_t)k0 + lane * 4u) * 2u);
+        uint2 r = *(const uint2*)(A + elem_off * 2u);
         v0 = __uint_as_float(r.x << 16);
         v1 = __uint_as_float(r.x & 0xFFFF0000u);
         v2 = __uint_as_float(r.y << 16);
         v3 = __uint_as_float(r.y & 0xFFFF0000u);
     } else if (a_dtype == DTYPE_F16) {
-        uint2 r = *(const uint2*)(src_row + ((size_t)k0 + lane * 4u) * 2u);
+        uint2 r = *(const uint2*)(A + elem_off * 2u);
         v0 = f16_bits_to_f32((uint16_t)(r.x & 0xFFFFu));
         v1 = f16_bits_to_f32((uint16_t)(r.x >> 16));
         v2 = f16_bits_to_f32((uint16_t)(r.y & 0xFFFFu));
         v3 = f16_bits_to_f32((uint16_t)(r.y >> 16));
     } else {
-        uint4 r = *(const uint4*)(src_row + ((size_t)k0 + lane * 4u) * 4u);
+        uint4 r = *(const uint4*)(A + elem_off * 4u);
         v0 = __uint_as_float(r.x);
         v1 = __uint_as_float(r.y);
         v2 = __uint_as_float(r.z);
         v3 = __uint_as_float(r.w);
     }
+
     float lmax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
     float rmax = warp_allreduce_max(lmax);
     float sc = fmaxf(rmax / 448.0f, 1e-12f);
     float inv = 1.0f / sc;
-    if (lane == 0u) *smem_scale = sc;
-    uint16_t lo16, hi16;
+    if (lane == 0u) {
+        OutScales[(size_t)m * sc_cols + kb] = sc;
+    }
+
     float f0 = v0 * inv, f1 = v1 * inv, f2 = v2 * inv, f3 = v3 * inv;
+    uint32_t packed;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint16_t lo16, hi16;
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(lo16) : "f"(f1), "f"(f0));
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(hi16) : "f"(f3), "f"(f2));
-    *(uint32_t*)(smem_row + lane * 4u) = (uint32_t)lo16 | ((uint32_t)hi16 << 16);
+    packed = (uint32_t)lo16 | ((uint32_t)hi16 << 16);
 #else
-    (void)smem_row; (void)smem_scale; (void)src_row; (void)row_valid;
-    (void)k0; (void)lane; (void)a_dtype;
+    uint32_t b0 = (uint32_t)float_to_fp8_e4m3(f0);
+    uint32_t b1 = (uint32_t)float_to_fp8_e4m3(f1);
+    uint32_t b2 = (uint32_t)float_to_fp8_e4m3(f2);
+    uint32_t b3 = (uint32_t)float_to_fp8_e4m3(f3);
+    packed = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+#endif
+    *(uint32_t*)(OutFp8 + elem_off) = packed;
+}
+
+__device__ __forceinline__ void fp8_tc_load_fp8_tile(
+    uint8_t* smem_dst,
+    const uint8_t* __restrict__ src,
+    uint32_t row,
+    uint32_t rows,
+    uint32_t col,
+    uint32_t cols
+) {
+    if (row < rows && col + 16u <= cols) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        uint32_t smem_addr = (uint32_t)__cvta_generic_to_shared(smem_dst);
+        const uint64_t* sp = (const uint64_t*)(src + (size_t)row * cols + col);
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(sp));
+        return;
+#endif
+    }
+    *(uint4*)smem_dst = make_uint4(0u, 0u, 0u, 0u);
+}
+
+__device__ __forceinline__ void fp8_mma_m16n8k32(
+    float d[4],
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+          "f"(d[0]), "f"(d[1]), "f"(d[2]), "f"(d[3])
+    );
+#else
+    (void)d; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
 #endif
 }
 
+__device__ __forceinline__ void fp8_tc_store_m16n8(
+    float* __restrict__ C_f32,
+    uint8_t* __restrict__ C,
+    uint32_t r0,
+    uint32_t c0,
+    uint32_t M,
+    uint32_t N,
+    uint32_t split_k,
+    int out_dtype,
+    const float acc[4]
+) {
+    uint32_t r1 = r0 + 8u;
+    if (split_k > 1u) {
+        if (r0 < M) {
+            size_t b0 = (size_t)r0 * N;
+            if (c0 < N) atomicAdd(&C_f32[b0 + c0], acc[0]);
+            if (c0 + 1u < N) atomicAdd(&C_f32[b0 + c0 + 1u], acc[1]);
+        }
+        if (r1 < M) {
+            size_t b1 = (size_t)r1 * N;
+            if (c0 < N) atomicAdd(&C_f32[b1 + c0], acc[2]);
+            if (c0 + 1u < N) atomicAdd(&C_f32[b1 + c0 + 1u], acc[3]);
+        }
+    } else {
+        if (r0 < M) {
+            size_t b0 = (size_t)r0 * N;
+            if (c0 < N) fp8_store_elem64(C, b0 + c0, out_dtype, acc[0]);
+            if (c0 + 1u < N) fp8_store_elem64(C, b0 + c0 + 1u, out_dtype, acc[1]);
+        }
+        if (r1 < M) {
+            size_t b1 = (size_t)r1 * N;
+            if (c0 < N) fp8_store_elem64(C, b1 + c0, out_dtype, acc[2]);
+            if (c0 + 1u < N) fp8_store_elem64(C, b1 + c0 + 1u, out_dtype, acc[3]);
+        }
+    }
+}
+
 extern "C" __global__ void quant_gemm_fp8_tc_sm89_small_m_splitk(
-    const uint8_t* __restrict__ A,
+    const uint8_t* __restrict__ A_fp8,
+    const float* __restrict__ A_scales,
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ scale_inv,
     float* __restrict__ C_f32,
@@ -2779,12 +2865,11 @@ extern "C" __global__ void quant_gemm_fp8_tc_sm89_small_m_splitk(
     uint32_t N,
     uint32_t K,
     uint32_t split_k,
-    int a_dtype,
     int scale_dtype,
     int out_dtype
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-    uint32_t sk_id = blockIdx.y;
+    uint32_t sk_id = blockIdx.z;
     uint32_t sc_cols = K >> 7;
     if (sk_id >= sc_cols) return;
     uint32_t col0 = blockIdx.x * 64u;
@@ -2796,30 +2881,18 @@ extern "C" __global__ void quant_gemm_fp8_tc_sm89_small_m_splitk(
 
     __shared__ uint8_t As[2][16][144];
     __shared__ uint8_t Bs[2][64][144];
-    __shared__ float a_scale[2][16];
 
-    size_t a_stride = (size_t)K * ((a_dtype == DTYPE_F32) ? 4u : 2u);
+    uint32_t ar = tid >> 3;
+    uint32_t ac = (tid & 7u) << 4;
     uint32_t k0_init = sk_id << 7;
+    fp8_tc_load_fp8_tile(&As[0][ar][ac], A_fp8, ar, M, k0_init + ac, K);
     for (uint32_t p = 0u; p < 4u; p++) {
         uint32_t ch = tid + p * 128u;
         uint32_t br = ch >> 3;
         uint32_t bc = (ch & 7u) << 4;
-        fp8_tc_load_b_tile(&Bs[0][br][bc], W, col0 + br, N, k0_init + bc, K);
+        fp8_tc_load_fp8_tile(&Bs[0][br][bc], W, col0 + br, N, k0_init + bc, K);
     }
     asm volatile("cp.async.commit_group;\n");
-
-    for (uint32_t j = 0u; j < 4u; j++) {
-        uint32_t r = wid * 4u + j;
-        fp8_tc_quantize_a_row_sm89(
-            &As[0][r][0],
-            &a_scale[0][r],
-            (r < M) ? (A + (size_t)r * a_stride) : A,
-            r < M,
-            k0_init,
-            lane,
-            a_dtype
-        );
-    }
 
     uint32_t grp = lane >> 2;
     uint32_t t4 = lane & 3u;
@@ -2838,11 +2911,12 @@ extern "C" __global__ void quant_gemm_fp8_tc_sm89_small_m_splitk(
         uint32_t next_kb = kb + split_k;
         if (next_kb < sc_cols) {
             uint32_t nk = next_kb << 7;
+            fp8_tc_load_fp8_tile(&As[next_stage][ar][ac], A_fp8, ar, M, nk + ac, K);
             for (uint32_t p = 0u; p < 4u; p++) {
                 uint32_t ch = tid + p * 128u;
                 uint32_t br = ch >> 3;
                 uint32_t bc = (ch & 7u) << 4;
-                fp8_tc_load_b_tile(&Bs[next_stage][br][bc], W, col0 + br, N, nk + bc, K);
+                fp8_tc_load_fp8_tile(&Bs[next_stage][br][bc], W, col0 + br, N, nk + bc, K);
             }
         }
         asm volatile("cp.async.commit_group;\n");
@@ -2858,28 +2932,18 @@ extern "C" __global__ void quant_gemm_fp8_tc_sm89_small_m_splitk(
 
             uint32_t b0_lo = *(const uint32_t*)&Bs[stage][n_warp + grp][ko + t4 * 4u];
             uint32_t b0_hi = *(const uint32_t*)&Bs[stage][n_warp + grp][ko + 16u + t4 * 4u];
-            asm volatile(
-                "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
-                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
-                : "=f"(blk0[0]), "=f"(blk0[1]), "=f"(blk0[2]), "=f"(blk0[3])
-                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0_lo), "r"(b0_hi),
-                  "f"(blk0[0]), "f"(blk0[1]), "f"(blk0[2]), "f"(blk0[3])
-            );
+            fp8_mma_m16n8k32(blk0, a0, a1, a2, a3, b0_lo, b0_hi);
 
             uint32_t b1_lo = *(const uint32_t*)&Bs[stage][n_warp + 8u + grp][ko + t4 * 4u];
             uint32_t b1_hi = *(const uint32_t*)&Bs[stage][n_warp + 8u + grp][ko + 16u + t4 * 4u];
-            asm volatile(
-                "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
-                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
-                : "=f"(blk1[0]), "=f"(blk1[1]), "=f"(blk1[2]), "=f"(blk1[3])
-                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b1_lo), "r"(b1_hi),
-                  "f"(blk1[0]), "f"(blk1[1]), "f"(blk1[2]), "f"(blk1[3])
-            );
+            fp8_mma_m16n8k32(blk1, a0, a1, a2, a3, b1_lo, b1_hi);
         }
 
         float wsc = load_elem(sc_row, kb, scale_dtype);
-        float s0 = a_scale[stage][grp] * wsc;
-        float s1 = a_scale[stage][grp + 8u] * wsc;
+        float asc0 = (grp < M) ? A_scales[(size_t)grp * sc_cols + kb] : 0.0f;
+        float asc1 = (grp + 8u < M) ? A_scales[(size_t)(grp + 8u) * sc_cols + kb] : 0.0f;
+        float s0 = asc0 * wsc;
+        float s1 = asc1 * wsc;
         acc0[0] += blk0[0] * s0; acc0[1] += blk0[1] * s0;
         acc0[2] += blk0[2] * s1; acc0[3] += blk0[3] * s1;
         acc1[0] += blk1[0] * s0; acc1[1] += blk1[1] * s0;
@@ -2888,19 +2952,6 @@ extern "C" __global__ void quant_gemm_fp8_tc_sm89_small_m_splitk(
         blk1[0] = 0.0f; blk1[1] = 0.0f; blk1[2] = 0.0f; blk1[3] = 0.0f;
 
         if (next_kb < sc_cols) {
-            uint32_t nk = next_kb << 7;
-            for (uint32_t j = 0u; j < 4u; j++) {
-                uint32_t r = wid * 4u + j;
-                fp8_tc_quantize_a_row_sm89(
-                    &As[next_stage][r][0],
-                    &a_scale[next_stage][r],
-                    (r < M) ? (A + (size_t)r * a_stride) : A,
-                    r < M,
-                    nk,
-                    lane,
-                    a_dtype
-                );
-            }
             __syncthreads();
         }
         stage = next_stage;
@@ -2908,58 +2959,161 @@ extern "C" __global__ void quant_gemm_fp8_tc_sm89_small_m_splitk(
     asm volatile("cp.async.wait_all;\n");
 
     uint32_t c0 = col0 + n_warp + t4 * 2u;
-    uint32_t c1 = c0 + 8u;
-    if (split_k > 1u) {
-        if (grp < M) {
-            size_t r0 = (size_t)grp * N;
-            if (c0 < N) atomicAdd(&C_f32[r0 + c0], acc0[0]);
-            if (c0 + 1u < N) atomicAdd(&C_f32[r0 + c0 + 1u], acc0[1]);
-            if (c1 < N) atomicAdd(&C_f32[r0 + c1], acc1[0]);
-            if (c1 + 1u < N) atomicAdd(&C_f32[r0 + c1 + 1u], acc1[1]);
-        }
-        if ((grp + 8u) < M) {
-            size_t r1 = (size_t)(grp + 8u) * N;
-            if (c0 < N) atomicAdd(&C_f32[r1 + c0], acc0[2]);
-            if (c0 + 1u < N) atomicAdd(&C_f32[r1 + c0 + 1u], acc0[3]);
-            if (c1 < N) atomicAdd(&C_f32[r1 + c1], acc1[2]);
-            if (c1 + 1u < N) atomicAdd(&C_f32[r1 + c1 + 1u], acc1[3]);
-        }
-    } else {
-        if (grp < M) {
-            size_t r0 = (size_t)grp * N;
-            if (c0 < N) fp8_store_elem64(C, r0 + c0, out_dtype, acc0[0]);
-            if (c0 + 1u < N) fp8_store_elem64(C, r0 + c0 + 1u, out_dtype, acc0[1]);
-            if (c1 < N) fp8_store_elem64(C, r0 + c1, out_dtype, acc1[0]);
-            if (c1 + 1u < N) fp8_store_elem64(C, r0 + c1 + 1u, out_dtype, acc1[1]);
-        }
-        if ((grp + 8u) < M) {
-            size_t r1 = (size_t)(grp + 8u) * N;
-            if (c0 < N) fp8_store_elem64(C, r1 + c0, out_dtype, acc0[2]);
-            if (c0 + 1u < N) fp8_store_elem64(C, r1 + c0 + 1u, out_dtype, acc0[3]);
-            if (c1 < N) fp8_store_elem64(C, r1 + c1, out_dtype, acc1[2]);
-            if (c1 + 1u < N) fp8_store_elem64(C, r1 + c1 + 1u, out_dtype, acc1[3]);
-        }
-    }
+    fp8_tc_store_m16n8(C_f32, C, grp, c0, M, N, split_k, out_dtype, acc0);
+    fp8_tc_store_m16n8(C_f32, C, grp, c0 + 8u, M, N, split_k, out_dtype, acc1);
 #else
-    (void)A; (void)W; (void)scale_inv; (void)C_f32; (void)C;
-    (void)M; (void)N; (void)K; (void)split_k;
-    (void)a_dtype; (void)scale_dtype; (void)out_dtype;
+    (void)A_fp8; (void)A_scales; (void)W; (void)scale_inv; (void)C_f32; (void)C;
+    (void)M; (void)N; (void)K; (void)split_k; (void)scale_dtype; (void)out_dtype;
 #endif
 }
 
-extern "C" __global__ void quant_gemm_fp8_tc_sm89(
-    const uint8_t* __restrict__ A,
+extern "C" __global__ void quant_gemm_fp8_tc_sm89_bm32(
+    const uint8_t* __restrict__ A_fp8,
+    const float* __restrict__ A_scales,
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ scale_inv,
+    float* __restrict__ C_f32,
     uint8_t* __restrict__ C,
     uint32_t M,
     uint32_t N,
     uint32_t K,
-    int a_dtype,
+    uint32_t split_k,
     int scale_dtype,
     int out_dtype
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint32_t sk_id = blockIdx.z;
+    uint32_t sc_cols = K >> 7;
+    if (sk_id >= sc_cols) return;
+    uint32_t col0 = blockIdx.x * 64u;
+    uint32_t row0 = blockIdx.y * 32u;
+    if (col0 >= N || row0 >= M) return;
+
+    uint32_t lane = threadIdx.x;
+    uint32_t wid = threadIdx.y;
+    uint32_t tid = wid * 32u + lane;
+
+    __shared__ uint8_t As[2][32][144];
+    __shared__ uint8_t Bs[2][64][144];
+
+    uint32_t k0_init = sk_id << 7;
+    for (uint32_t p = 0u; p < 2u; p++) {
+        uint32_t ch = tid + p * 128u;
+        uint32_t ar = ch >> 3;
+        uint32_t ac = (ch & 7u) << 4;
+        fp8_tc_load_fp8_tile(&As[0][ar][ac], A_fp8, row0 + ar, M, k0_init + ac, K);
+    }
+    for (uint32_t p = 0u; p < 4u; p++) {
+        uint32_t ch = tid + p * 128u;
+        uint32_t br = ch >> 3;
+        uint32_t bc = (ch & 7u) << 4;
+        fp8_tc_load_fp8_tile(&Bs[0][br][bc], W, col0 + br, N, k0_init + bc, K);
+    }
+    asm volatile("cp.async.commit_group;\n");
+
+    uint32_t grp = lane >> 2;
+    uint32_t t4 = lane & 3u;
+    uint32_t wm = wid >> 1;
+    uint32_t wn = wid & 1u;
+    uint32_t m_warp = wm * 16u;
+    uint32_t n_warp = wn * 32u;
+    uint32_t rb = col0 >> 7;
+    const uint8_t* __restrict__ sc_row = scale_inv + (size_t)rb * sc_cols * ((scale_dtype == DTYPE_F32) ? 4u : 2u);
+
+    float acc[4][4];
+    float blk[4][4];
+    for (int ni = 0; ni < 4; ni++) {
+        for (int r = 0; r < 4; r++) { acc[ni][r] = 0.0f; blk[ni][r] = 0.0f; }
+    }
+
+    uint32_t stage = 0u;
+    for (uint32_t kb = sk_id; kb < sc_cols; kb += split_k) {
+        uint32_t next_stage = stage ^ 1u;
+        uint32_t next_kb = kb + split_k;
+        if (next_kb < sc_cols) {
+            uint32_t nk = next_kb << 7;
+            for (uint32_t p = 0u; p < 2u; p++) {
+                uint32_t ch = tid + p * 128u;
+                uint32_t ar = ch >> 3;
+                uint32_t ac = (ch & 7u) << 4;
+                fp8_tc_load_fp8_tile(&As[next_stage][ar][ac], A_fp8, row0 + ar, M, nk + ac, K);
+            }
+            for (uint32_t p = 0u; p < 4u; p++) {
+                uint32_t ch = tid + p * 128u;
+                uint32_t br = ch >> 3;
+                uint32_t bc = (ch & 7u) << 4;
+                fp8_tc_load_fp8_tile(&Bs[next_stage][br][bc], W, col0 + br, N, nk + bc, K);
+            }
+        }
+        asm volatile("cp.async.commit_group;\n");
+        asm volatile("cp.async.wait_group 1;\n");
+        __syncthreads();
+
+        uint32_t mr = m_warp + grp;
+        for (uint32_t ks = 0u; ks < 4u; ks++) {
+            uint32_t ko = ks * 32u;
+            uint32_t a0 = *(const uint32_t*)&As[stage][mr][ko + t4 * 4u];
+            uint32_t a1 = *(const uint32_t*)&As[stage][mr + 8u][ko + t4 * 4u];
+            uint32_t a2 = *(const uint32_t*)&As[stage][mr][ko + 16u + t4 * 4u];
+            uint32_t a3 = *(const uint32_t*)&As[stage][mr + 8u][ko + 16u + t4 * 4u];
+            for (int ni = 0; ni < 4; ni++) {
+                uint32_t nr = n_warp + (uint32_t)ni * 8u + grp;
+                uint32_t b0 = *(const uint32_t*)&Bs[stage][nr][ko + t4 * 4u];
+                uint32_t b1 = *(const uint32_t*)&Bs[stage][nr][ko + 16u + t4 * 4u];
+                fp8_mma_m16n8k32(blk[ni], a0, a1, a2, a3, b0, b1);
+            }
+        }
+
+        float wsc = load_elem(sc_row, kb, scale_dtype);
+        uint32_t gm0 = row0 + mr;
+        float asc0 = (gm0 < M) ? A_scales[(size_t)gm0 * sc_cols + kb] : 0.0f;
+        float asc1 = (gm0 + 8u < M) ? A_scales[(size_t)(gm0 + 8u) * sc_cols + kb] : 0.0f;
+        float s0 = asc0 * wsc;
+        float s1 = asc1 * wsc;
+        for (int ni = 0; ni < 4; ni++) {
+            acc[ni][0] += blk[ni][0] * s0;
+            acc[ni][1] += blk[ni][1] * s0;
+            acc[ni][2] += blk[ni][2] * s1;
+            acc[ni][3] += blk[ni][3] * s1;
+            blk[ni][0] = 0.0f; blk[ni][1] = 0.0f; blk[ni][2] = 0.0f; blk[ni][3] = 0.0f;
+        }
+
+        if (next_kb < sc_cols) {
+            __syncthreads();
+        }
+        stage = next_stage;
+    }
+    asm volatile("cp.async.wait_all;\n");
+
+    uint32_t r0 = row0 + m_warp + grp;
+    for (int ni = 0; ni < 4; ni++) {
+        uint32_t c0 = col0 + n_warp + (uint32_t)ni * 8u + t4 * 2u;
+        fp8_tc_store_m16n8(C_f32, C, r0, c0, M, N, split_k, out_dtype, acc[ni]);
+    }
+#else
+    (void)A_fp8; (void)A_scales; (void)W; (void)scale_inv; (void)C_f32; (void)C;
+    (void)M; (void)N; (void)K; (void)split_k; (void)scale_dtype; (void)out_dtype;
+#endif
+}
+
+extern "C" __global__ void quant_gemm_fp8_tc_sm89(
+    const uint8_t* __restrict__ A_fp8,
+    const float* __restrict__ A_scales,
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ scale_inv,
+    float* __restrict__ C_f32,
+    uint8_t* __restrict__ C,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t split_k,
+    int scale_dtype,
+    int out_dtype
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint32_t sk_id = blockIdx.z;
+    uint32_t sc_cols = K >> 7;
+    if (sk_id >= sc_cols) return;
     uint32_t col0 = blockIdx.x * 64u;
     uint32_t row0 = blockIdx.y * 64u;
     if (col0 >= N || row0 >= M) return;
@@ -2968,32 +3122,18 @@ extern "C" __global__ void quant_gemm_fp8_tc_sm89(
     uint32_t wid = threadIdx.y;
     uint32_t tid = wid * 32u + lane;
 
-    __shared__ uint8_t As[64][144];
+    __shared__ uint8_t As[2][64][144];
     __shared__ uint8_t Bs[2][64][144];
-    __shared__ float a_scale[64];
 
-    size_t a_stride = (size_t)K * ((a_dtype == DTYPE_F32) ? 4u : 2u);
+    uint32_t k0_init = sk_id << 7;
     for (uint32_t p = 0u; p < 4u; p++) {
         uint32_t ch = tid + p * 128u;
-        uint32_t br = ch >> 3;
-        uint32_t bc = (ch & 7u) << 4;
-        fp8_tc_load_b_tile(&Bs[0][br][bc], W, col0 + br, N, bc, K);
+        uint32_t r = ch >> 3;
+        uint32_t c = (ch & 7u) << 4;
+        fp8_tc_load_fp8_tile(&As[0][r][c], A_fp8, row0 + r, M, k0_init + c, K);
+        fp8_tc_load_fp8_tile(&Bs[0][r][c], W, col0 + r, N, k0_init + c, K);
     }
     asm volatile("cp.async.commit_group;\n");
-
-    for (uint32_t j = 0u; j < 16u; j++) {
-        uint32_t r = wid * 16u + j;
-        uint32_t gm = row0 + r;
-        fp8_tc_quantize_a_row_sm89(
-            &As[r][0],
-            &a_scale[r],
-            (gm < M) ? (A + (size_t)gm * a_stride) : A,
-            gm < M,
-            0u,
-            lane,
-            a_dtype
-        );
-    }
 
     uint32_t grp = lane >> 2;
     uint32_t t4 = lane & 3u;
@@ -3001,7 +3141,6 @@ extern "C" __global__ void quant_gemm_fp8_tc_sm89(
     uint32_t wn = wid & 1u;
     uint32_t m_warp = wm * 32u;
     uint32_t n_warp = wn * 32u;
-    uint32_t sc_cols = K >> 7;
     uint32_t rb = col0 >> 7;
     const uint8_t* __restrict__ sc_row = scale_inv + (size_t)rb * sc_cols * ((scale_dtype == DTYPE_F32) ? 4u : 2u);
 
@@ -3014,16 +3153,17 @@ extern "C" __global__ void quant_gemm_fp8_tc_sm89(
     }
 
     uint32_t stage = 0u;
-    for (uint32_t kb = 0u; kb < sc_cols; kb++) {
+    for (uint32_t kb = sk_id; kb < sc_cols; kb += split_k) {
         uint32_t next_stage = stage ^ 1u;
-        uint32_t next_kb = kb + 1u;
+        uint32_t next_kb = kb + split_k;
         if (next_kb < sc_cols) {
             uint32_t nk = next_kb << 7;
             for (uint32_t p = 0u; p < 4u; p++) {
                 uint32_t ch = tid + p * 128u;
-                uint32_t br = ch >> 3;
-                uint32_t bc = (ch & 7u) << 4;
-                fp8_tc_load_b_tile(&Bs[next_stage][br][bc], W, col0 + br, N, nk + bc, K);
+                uint32_t r = ch >> 3;
+                uint32_t c = (ch & 7u) << 4;
+                fp8_tc_load_fp8_tile(&As[next_stage][r][c], A_fp8, row0 + r, M, nk + c, K);
+                fp8_tc_load_fp8_tile(&Bs[next_stage][r][c], W, col0 + r, N, nk + c, K);
             }
         }
         asm volatile("cp.async.commit_group;\n");
@@ -3035,32 +3175,28 @@ extern "C" __global__ void quant_gemm_fp8_tc_sm89(
             uint32_t a0[2], a1[2], a2[2], a3[2];
             for (int mi = 0; mi < 2; mi++) {
                 uint32_t mr = m_warp + (uint32_t)mi * 16u + grp;
-                a0[mi] = *(const uint32_t*)&As[mr][ko + t4 * 4u];
-                a1[mi] = *(const uint32_t*)&As[mr + 8u][ko + t4 * 4u];
-                a2[mi] = *(const uint32_t*)&As[mr][ko + 16u + t4 * 4u];
-                a3[mi] = *(const uint32_t*)&As[mr + 8u][ko + 16u + t4 * 4u];
+                a0[mi] = *(const uint32_t*)&As[stage][mr][ko + t4 * 4u];
+                a1[mi] = *(const uint32_t*)&As[stage][mr + 8u][ko + t4 * 4u];
+                a2[mi] = *(const uint32_t*)&As[stage][mr][ko + 16u + t4 * 4u];
+                a3[mi] = *(const uint32_t*)&As[stage][mr + 8u][ko + 16u + t4 * 4u];
             }
             for (int ni = 0; ni < 4; ni++) {
                 uint32_t nr = n_warp + (uint32_t)ni * 8u + grp;
                 uint32_t b0 = *(const uint32_t*)&Bs[stage][nr][ko + t4 * 4u];
                 uint32_t b1 = *(const uint32_t*)&Bs[stage][nr][ko + 16u + t4 * 4u];
                 for (int mi = 0; mi < 2; mi++) {
-                    asm volatile(
-                        "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
-                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
-                        : "=f"(blk[mi][ni][0]), "=f"(blk[mi][ni][1]), "=f"(blk[mi][ni][2]), "=f"(blk[mi][ni][3])
-                        : "r"(a0[mi]), "r"(a1[mi]), "r"(a2[mi]), "r"(a3[mi]), "r"(b0), "r"(b1),
-                          "f"(blk[mi][ni][0]), "f"(blk[mi][ni][1]), "f"(blk[mi][ni][2]), "f"(blk[mi][ni][3])
-                    );
+                    fp8_mma_m16n8k32(blk[mi][ni], a0[mi], a1[mi], a2[mi], a3[mi], b0, b1);
                 }
             }
         }
 
         float wsc = load_elem(sc_row, kb, scale_dtype);
         for (int mi = 0; mi < 2; mi++) {
-            uint32_t mr = m_warp + (uint32_t)mi * 16u + grp;
-            float s0 = a_scale[mr] * wsc;
-            float s1 = a_scale[mr + 8u] * wsc;
+            uint32_t gm0 = row0 + m_warp + (uint32_t)mi * 16u + grp;
+            float asc0 = (gm0 < M) ? A_scales[(size_t)gm0 * sc_cols + kb] : 0.0f;
+            float asc1 = (gm0 + 8u < M) ? A_scales[(size_t)(gm0 + 8u) * sc_cols + kb] : 0.0f;
+            float s0 = asc0 * wsc;
+            float s1 = asc1 * wsc;
             for (int ni = 0; ni < 4; ni++) {
                 acc[mi][ni][0] += blk[mi][ni][0] * s0;
                 acc[mi][ni][1] += blk[mi][ni][1] * s0;
@@ -3075,20 +3211,6 @@ extern "C" __global__ void quant_gemm_fp8_tc_sm89(
 
         if (next_kb < sc_cols) {
             __syncthreads();
-            uint32_t nk = next_kb << 7;
-            for (uint32_t j = 0u; j < 16u; j++) {
-                uint32_t r = wid * 16u + j;
-                uint32_t gm = row0 + r;
-                fp8_tc_quantize_a_row_sm89(
-                    &As[r][0],
-                    &a_scale[r],
-                    (gm < M) ? (A + (size_t)gm * a_stride) : A,
-                    gm < M,
-                    nk,
-                    lane,
-                    a_dtype
-                );
-            }
         }
         stage = next_stage;
     }
@@ -3096,23 +3218,14 @@ extern "C" __global__ void quant_gemm_fp8_tc_sm89(
 
     for (int mi = 0; mi < 2; mi++) {
         uint32_t r0 = row0 + m_warp + (uint32_t)mi * 16u + grp;
-        uint32_t r1 = r0 + 8u;
         for (int ni = 0; ni < 4; ni++) {
             uint32_t c0 = col0 + n_warp + (uint32_t)ni * 8u + t4 * 2u;
-            if (r0 < M) {
-                if (c0 < N) fp8_store_elem64(C, (size_t)r0 * N + c0, out_dtype, acc[mi][ni][0]);
-                if (c0 + 1u < N) fp8_store_elem64(C, (size_t)r0 * N + c0 + 1u, out_dtype, acc[mi][ni][1]);
-            }
-            if (r1 < M) {
-                if (c0 < N) fp8_store_elem64(C, (size_t)r1 * N + c0, out_dtype, acc[mi][ni][2]);
-                if (c0 + 1u < N) fp8_store_elem64(C, (size_t)r1 * N + c0 + 1u, out_dtype, acc[mi][ni][3]);
-            }
+            fp8_tc_store_m16n8(C_f32, C, r0, c0, M, N, split_k, out_dtype, acc[mi][ni]);
         }
     }
 #else
-    (void)A; (void)W; (void)scale_inv; (void)C;
-    (void)M; (void)N; (void)K;
-    (void)a_dtype; (void)scale_dtype; (void)out_dtype;
+    (void)A_fp8; (void)A_scales; (void)W; (void)scale_inv; (void)C_f32; (void)C;
+    (void)M; (void)N; (void)K; (void)split_k; (void)scale_dtype; (void)out_dtype;
 #endif
 }
 
