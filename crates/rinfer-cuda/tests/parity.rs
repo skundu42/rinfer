@@ -1637,10 +1637,10 @@ mod cuda_parity {
             }
         }
 
-        // 2. paged_attention_v1_vec (ctx=96) and paged_attention_v2_vec (ctx=640 > 512) for head_dim in {64, 128, 256}
+        // 2. paged_attention_v1_vec (ctx<=512) and paged_attention_v2_vec (ctx>512) including odd ctx_len
         for dt in [DType::F16, DType::BF16] {
             for head_dim in [64usize, 128usize, 256usize] {
-                for ctx_len in [96usize, 640usize] {
+                for ctx_len in [1usize, 33usize, 96usize, 129usize, 513usize, 640usize] {
                     let block_size = 16usize;
                     let num_blocks = ctx_len.div_ceil(block_size);
                     let num_q_heads = 4usize;
@@ -1687,6 +1687,50 @@ mod cuda_parity {
                         assert!(diff < tol, "cuda paged_attn_vec dt={dt} d={head_dim} ctx={ctx_len} hint={use_hint}: diff={diff}");
                     }
                 }
+            }
+        }
+
+        // 3. Vectorized F8E4M3 KV cache decode parity (odd ctx_len across v1_vec and v2_vec)
+        for head_dim in [64usize, 128usize, 256usize] {
+            for ctx_len in [33usize, 129usize, 513usize] {
+                let block_size = 16usize;
+                let num_blocks = ctx_len.div_ceil(block_size);
+                let num_q_heads = 4usize;
+                let num_kv_heads = 2usize;
+                let bt_vals: Vec<i32> = (0..num_blocks as i32).rev().collect();
+                let kc_vals: Vec<f32> = (0..num_blocks * num_kv_heads * block_size * head_dim)
+                    .map(|i| ((i % 29) as f32 - 14.0) * 0.04)
+                    .collect();
+                let vc_vals: Vec<f32> = (0..num_blocks * num_kv_heads * block_size * head_dim)
+                    .map(|i| ((i % 17) as f32 - 8.0) * 0.04)
+                    .collect();
+                let q_vals: Vec<f32> = (0..num_q_heads * head_dim)
+                    .map(|i| ((i % 13) as f32 - 6.0) * 0.06)
+                    .collect();
+
+                let cq = upload_f32_as(&cpu, &q_vals, &[1, num_q_heads, head_dim], DType::BF16);
+                let ckc = upload_f32_as(&cpu, &kc_vals, &[num_blocks, num_kv_heads, block_size, head_dim], DType::F8E4M3);
+                let cvc = upload_f32_as(&cpu, &vc_vals, &[num_blocks, num_kv_heads, block_size, head_dim], DType::F8E4M3);
+                let cbt = cpu.from_host_bytes(bytemuck::cast_slice(&bt_vals), Shape::from_dims(&[1, num_blocks]), DType::I32).unwrap();
+                let ccl = cpu.from_host_bytes(bytemuck::cast_slice(&[ctx_len as i32]), Shape::from_dims(&[1]), DType::I32).unwrap();
+                let mut cout = cpu.alloc_zeros(Shape::from_dims(&[1, num_q_heads, head_dim]), DType::BF16).unwrap();
+                cpu.paged_attention_decode(&cq, &ckc, &cvc, &cbt, &ccl, 1.0 / (head_dim as f32).sqrt(), None, None, None, &mut cout).unwrap();
+
+                let gq = upload_f32_as(&gpu, &q_vals, &[1, num_q_heads, head_dim], DType::BF16);
+                let gkc = upload_f32_as(&gpu, &kc_vals, &[num_blocks, num_kv_heads, block_size, head_dim], DType::F8E4M3);
+                let gvc = upload_f32_as(&gpu, &vc_vals, &[num_blocks, num_kv_heads, block_size, head_dim], DType::F8E4M3);
+                let gbt = gpu.from_host_bytes(bytemuck::cast_slice(&bt_vals), Shape::from_dims(&[1, num_blocks]), DType::I32).unwrap();
+                let gcl = gpu.from_host_bytes(bytemuck::cast_slice(&[ctx_len as i32]), Shape::from_dims(&[1]), DType::I32).unwrap();
+                let mut gout = gpu.alloc_zeros(Shape::from_dims(&[1, num_q_heads, head_dim]), DType::BF16).unwrap();
+
+                gpu.set_step_attention_hints(rinfer_core::StepAttentionHints {
+                    decode_max_ctx: Some(ctx_len),
+                    prefill_max_q_len: None,
+                    prefill_num_seqs: None,
+                });
+                gpu.paged_attention_decode(&gq, &gkc, &gvc, &gbt, &gcl, 1.0 / (head_dim as f32).sqrt(), None, None, None, &mut gout).unwrap();
+                let diff = max_abs_diff(&cpu, &gpu, &cout, &gout);
+                assert!(diff < 5e-2, "cuda paged_attn_vec fp8 d={head_dim} ctx={ctx_len}: diff={diff}");
             }
         }
     }
@@ -1909,7 +1953,7 @@ mod cuda_parity {
         let mut co = cpu.alloc_zeros(Shape::from_dims(&[1, 32]), DType::F16).unwrap();
         cpu.matmul(&ca, &cb, &mut co).unwrap();
 
-        let ga = upload_f32_as(&gpu, &a_vals, &[1, 64], DType::F16);
+        let mut ga = upload_f32_as(&gpu, &a_vals, &[1, 64], DType::F16);
         let gb = upload_f32_as(&gpu, &b_vals, &[32, 64], DType::F16);
         let mut go = gpu.alloc_zeros(Shape::from_dims(&[1, 32]), DType::F16).unwrap();
         assert!(gpu.supports_cuda_graphs());
@@ -1919,5 +1963,15 @@ mod cuda_parity {
         assert!(gpu.has_captured_graph(42));
         assert!(gpu.replay_graph(42).unwrap());
         assert!(max_abs_diff(&cpu, &gpu, &co, &go) < 5e-2);
+
+        // Update bound input buffer in-place and replay the captured graph again
+        let a2_vals: Vec<f32> = (0..64).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect();
+        let ca2 = upload_f32_as(&cpu, &a2_vals, &[1, 64], DType::F16);
+        let mut co2 = cpu.alloc_zeros(Shape::from_dims(&[1, 32]), DType::F16).unwrap();
+        cpu.matmul(&ca2, &cb, &mut co2).unwrap();
+        let a2_f16: Vec<half::f16> = a2_vals.iter().map(|&v| half::f16::from_f32(v)).collect();
+        gpu.write_host_bytes_unsynced(&mut ga, bytemuck::cast_slice(&a2_f16)).unwrap();
+        assert!(gpu.replay_graph(42).unwrap());
+        assert!(max_abs_diff(&cpu, &gpu, &co2, &go) < 5e-2);
     }
 }

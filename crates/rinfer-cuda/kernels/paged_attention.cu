@@ -708,7 +708,7 @@ extern "C" __global__ void kv_slot_transfer_kernel(
 }
 
 // ============================================================================
-// Vectorized 128-bit (uint4) PagedAttention Decode (F16 / BF16, D in {64, 128, 256})
+// Vectorized 8-element PagedAttention Decode (F16 / BF16 / F8E4M3, D in {64, 128, 256})
 // Processes multiple KV tokens per step via sub-warps and butterfly online-softmax merge.
 // ============================================================================
 __device__ __forceinline__ void load_vec8_to_f32(
@@ -716,6 +716,12 @@ __device__ __forceinline__ void load_vec8_to_f32(
     int dtype,
     float* out
 ) {
+    if (dtype == DTYPE_F8E4M3) {
+        uint2 raw = *reinterpret_cast<const uint2*>(ptr);
+        const uint8_t* b = reinterpret_cast<const uint8_t*>(&raw);
+        for (uint32_t i = 0u; i < 8u; i++) out[i] = fp8_e4m3_to_float(b[i]);
+        return;
+    }
     uint4 raw = *reinterpret_cast<const uint4*>(ptr);
     const uint16_t* h = reinterpret_cast<const uint16_t*>(&raw);
     if (dtype == DTYPE_F16) {
@@ -757,6 +763,10 @@ extern "C" __global__ void paged_attention_v1_vec(
     uint32_t sub_id = lane / group_lanes;
     uint32_t sub_lane = lane & (group_lanes - 1u);
     uint32_t d_base = sub_lane * 8u;
+    uint32_t sub_mask = (group_lanes == 32u)
+        ? 0xFFFFFFFFu
+        : (((1u << group_lanes) - 1u) << (sub_id * group_lanes));
+    size_t elem_bytes = (kv_dtype == DTYPE_F8E4M3) ? 1u : 2u;
 
     uint32_t gqa = num_q_heads / num_kv_heads;
     uint32_t kvh = qh / gqa;
@@ -776,32 +786,36 @@ extern "C" __global__ void paged_attention_v1_vec(
     float exp_sum = 0.0f;
     const int* seq_bt = block_tables + seq * max_num_blocks;
 
-    for (uint32_t kv_pos = kv_start + sub_id; kv_pos < ctx_len; kv_pos += tokens_per_step) {
-        uint32_t phys_blk = (uint32_t)seq_bt[kv_pos / block_size];
-        uint32_t blk_off = kv_pos % block_size;
-        size_t kv_off = ((size_t)((phys_blk * num_kv_heads + kvh) * block_size + blk_off) * head_dim + d_base) * 2u;
+    for (uint32_t kv_base = kv_start; kv_base < ctx_len; kv_base += tokens_per_step) {
+        uint32_t kv_pos = kv_base + sub_id;
+        if (kv_pos < ctx_len) {
+            uint32_t phys_blk = (uint32_t)seq_bt[kv_pos / block_size];
+            uint32_t blk_off = kv_pos % block_size;
+            size_t kv_off = ((size_t)((phys_blk * num_kv_heads + kvh) * block_size + blk_off) * head_dim + d_base) * elem_bytes;
 
-        float k_vec[8];
-        load_vec8_to_f32(k_cache + kv_off, kv_dtype, k_vec);
-        float pd = 0.0f;
-        for (uint32_t i = 0u; i < 8u; i++) pd += q_reg[i] * k_vec[i];
-        for (uint32_t off = group_lanes >> 1; off > 0u; off >>= 1) {
-            pd += __shfl_xor_sync(0xFFFFFFFFu, pd, off);
+            float k_vec[8];
+            load_vec8_to_f32(k_cache + kv_off, kv_dtype, k_vec);
+            float pd = 0.0f;
+            for (uint32_t i = 0u; i < 8u; i++) pd += q_reg[i] * k_vec[i];
+            for (uint32_t off = group_lanes >> 1; off > 0u; off >>= 1) {
+                pd += __shfl_xor_sync(sub_mask, pd, off);
+            }
+            float logit = pd * scale * k_scale;
+            if (logit_softcap > 0.0f) logit = logit_softcap * tanhf(logit / logit_softcap);
+
+            float new_max = fmaxf(max_logit, logit);
+            float resc = (max_logit > -1e37f) ? expf(max_logit - new_max) : 0.0f;
+            float prob = expf(logit - new_max);
+            exp_sum = exp_sum * resc + prob;
+            max_logit = new_max;
+
+            float v_vec[8];
+            load_vec8_to_f32(v_cache + kv_off, kv_dtype, v_vec);
+            float pv = prob * v_scale;
+            for (uint32_t i = 0u; i < 8u; i++) acc[i] = acc[i] * resc + pv * v_vec[i];
         }
-        float logit = pd * scale * k_scale;
-        if (logit_softcap > 0.0f) logit = logit_softcap * tanhf(logit / logit_softcap);
-
-        float new_max = fmaxf(max_logit, logit);
-        float resc = (max_logit > -1e37f) ? expf(max_logit - new_max) : 0.0f;
-        float prob = expf(logit - new_max);
-        exp_sum = exp_sum * resc + prob;
-        max_logit = new_max;
-
-        float v_vec[8];
-        load_vec8_to_f32(v_cache + kv_off, kv_dtype, v_vec);
-        float pv = prob * v_scale;
-        for (uint32_t i = 0u; i < 8u; i++) acc[i] = acc[i] * resc + pv * v_vec[i];
     }
+    __syncwarp();
 
     for (uint32_t step = group_lanes; step < 32u; step <<= 1) {
         float peer_max = __shfl_xor_sync(0xFFFFFFFFu, max_logit, step);
@@ -876,6 +890,10 @@ extern "C" __global__ void paged_attention_v2_vec(
     uint32_t sub_id = lane / group_lanes;
     uint32_t sub_lane = lane & (group_lanes - 1u);
     uint32_t d_base = sub_lane * 8u;
+    uint32_t sub_mask = (group_lanes == 32u)
+        ? 0xFFFFFFFFu
+        : (((1u << group_lanes) - 1u) << (sub_id * group_lanes));
+    size_t elem_bytes = (kv_dtype == DTYPE_F8E4M3) ? 1u : 2u;
 
     uint32_t gqa = num_q_heads / num_kv_heads;
     uint32_t kvh = qh / gqa;
@@ -892,32 +910,36 @@ extern "C" __global__ void paged_attention_v2_vec(
     float exp_sum = 0.0f;
     const int* seq_bt = block_tables + seq * max_num_blocks;
 
-    for (uint32_t kv_pos = part_start + sub_id; kv_pos < part_end; kv_pos += tokens_per_step) {
-        uint32_t phys_blk = (uint32_t)seq_bt[kv_pos / block_size];
-        uint32_t blk_off = kv_pos % block_size;
-        size_t kv_off = ((size_t)((phys_blk * num_kv_heads + kvh) * block_size + blk_off) * head_dim + d_base) * 2u;
+    for (uint32_t kv_base = part_start; kv_base < part_end; kv_base += tokens_per_step) {
+        uint32_t kv_pos = kv_base + sub_id;
+        if (kv_pos < part_end) {
+            uint32_t phys_blk = (uint32_t)seq_bt[kv_pos / block_size];
+            uint32_t blk_off = kv_pos % block_size;
+            size_t kv_off = ((size_t)((phys_blk * num_kv_heads + kvh) * block_size + blk_off) * head_dim + d_base) * elem_bytes;
 
-        float k_vec[8];
-        load_vec8_to_f32(k_cache + kv_off, kv_dtype, k_vec);
-        float pd = 0.0f;
-        for (uint32_t i = 0u; i < 8u; i++) pd += q_reg[i] * k_vec[i];
-        for (uint32_t off = group_lanes >> 1; off > 0u; off >>= 1) {
-            pd += __shfl_xor_sync(0xFFFFFFFFu, pd, off);
+            float k_vec[8];
+            load_vec8_to_f32(k_cache + kv_off, kv_dtype, k_vec);
+            float pd = 0.0f;
+            for (uint32_t i = 0u; i < 8u; i++) pd += q_reg[i] * k_vec[i];
+            for (uint32_t off = group_lanes >> 1; off > 0u; off >>= 1) {
+                pd += __shfl_xor_sync(sub_mask, pd, off);
+            }
+            float logit = pd * scale * k_scale;
+            if (logit_softcap > 0.0f) logit = logit_softcap * tanhf(logit / logit_softcap);
+
+            float new_max = fmaxf(max_logit, logit);
+            float resc = (max_logit > -1e37f) ? expf(max_logit - new_max) : 0.0f;
+            float prob = expf(logit - new_max);
+            exp_sum = exp_sum * resc + prob;
+            max_logit = new_max;
+
+            float v_vec[8];
+            load_vec8_to_f32(v_cache + kv_off, kv_dtype, v_vec);
+            float pv = prob * v_scale;
+            for (uint32_t i = 0u; i < 8u; i++) acc[i] = acc[i] * resc + pv * v_vec[i];
         }
-        float logit = pd * scale * k_scale;
-        if (logit_softcap > 0.0f) logit = logit_softcap * tanhf(logit / logit_softcap);
-
-        float new_max = fmaxf(max_logit, logit);
-        float resc = (max_logit > -1e37f) ? expf(max_logit - new_max) : 0.0f;
-        float prob = expf(logit - new_max);
-        exp_sum = exp_sum * resc + prob;
-        max_logit = new_max;
-
-        float v_vec[8];
-        load_vec8_to_f32(v_cache + kv_off, kv_dtype, v_vec);
-        float pv = prob * v_scale;
-        for (uint32_t i = 0u; i < 8u; i++) acc[i] = acc[i] * resc + pv * v_vec[i];
     }
+    __syncwarp();
 
     for (uint32_t step = group_lanes; step < 32u; step <<= 1) {
         float peer_max = __shfl_xor_sync(0xFFFFFFFFu, max_logit, step);

@@ -2151,7 +2151,7 @@ mod cuda_backend {
                 dtype_code(out.dtype)?,
             );
 
-            let use_vec = matches!(k_cache.dtype, DType::F16 | DType::BF16)
+            let use_vec = matches!(k_cache.dtype, DType::F16 | DType::BF16 | DType::F8E4M3)
                 && matches!(head_dim, 64 | 128 | 256);
 
             if max_ctx <= partition_size || self.rt.is_capturing() {
