@@ -13,7 +13,7 @@ compile_error!(
 
 #[cfg(feature = "cuda-runtime")]
 mod cuda_backend {
-    use crate::context::{cuda_buf, cuda_ptr, CudaBuffer, CudaRuntime};
+    use crate::context::{cuda_alloc_id, cuda_buf, cuda_ptr, CudaBuffer, CudaRuntime};
     use cudarc::cublas::{result as cublas_res, sys as cublas_sys};
     use cudarc::cublaslt::{result as lt_res, sys as lt_sys};
     use cudarc::driver::{CudaEvent, DevicePtr, LaunchConfig, PushKernelArg};
@@ -330,22 +330,27 @@ mod cuda_backend {
         fn dispatch_marlin_w4a16(
             &self,
             a: &Tensor,
-            qweight_ptr: u64,
-            scales_ptr: u64,
-            aux_ptr: u64,
+            qweight: &Tensor,
+            scales: &Tensor,
+            aux: &Tensor,
             m: u32,
             n: u32,
             k: u32,
             gs: u32,
             scheme_tag: u8,
-            sc_dtype: DType,
-            aux_dtype: DType,
             out: &mut Tensor,
         ) -> Result<()> {
+            let sc_dtype = scales.dtype;
+            let aux_dtype = aux.dtype;
             let key = crate::marlin::MarlinCacheKey {
-                qweight_ptr,
-                scales_ptr,
-                aux_ptr,
+                qweight_ptr: cuda_ptr(qweight)?,
+                scales_ptr: cuda_ptr(scales)?,
+                aux_ptr: cuda_ptr(aux)?,
+                qweight_alloc_id: cuda_alloc_id(qweight)?,
+                scales_alloc_id: cuda_alloc_id(scales)?,
+                aux_alloc_id: cuda_alloc_id(aux)?,
+                sc_dtype: dtype_code(sc_dtype)?,
+                aux_dtype: dtype_code(aux_dtype)?,
                 out_features: n as usize,
                 in_features: k as usize,
                 group_size: gs as usize,
@@ -971,16 +976,14 @@ mod cuda_backend {
                     {
                         self.dispatch_marlin_w4a16(
                             a,
-                            qw,
-                            sc,
-                            qz,
+                            qweight,
+                            scales,
+                            qzeros,
                             m,
                             n,
                             k,
                             gs,
                             0,
-                            scales.dtype,
-                            DType::U32,
                             out,
                         )?;
                         return Ok(());
@@ -1054,16 +1057,14 @@ mod cuda_backend {
                     {
                         self.dispatch_marlin_w4a16(
                             a,
-                            qw,
-                            sc,
-                            qz,
+                            qweight,
+                            scales,
+                            qzeros,
                             m,
                             n,
                             k,
                             gs,
                             1,
-                            scales.dtype,
-                            DType::U32,
                             out,
                         )?;
                         return Ok(());
@@ -1228,16 +1229,14 @@ mod cuda_backend {
                     {
                         self.dispatch_marlin_w4a16(
                             a,
-                            qp,
-                            sp,
-                            bp,
+                            qweight,
+                            scales,
+                            biases,
                             m,
                             n,
                             k,
                             gs,
                             2,
-                            scales.dtype,
-                            biases.dtype,
                             out,
                         )?;
                         return Ok(());

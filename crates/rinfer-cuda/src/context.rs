@@ -27,9 +27,12 @@ mod cuda_ctx {
         pub bucket: usize,
     }
 
+    static NEXT_ALLOC_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
     #[derive(Debug)]
     pub struct CudaBuffer {
         alloc: Option<CudaRawAlloc>,
+        alloc_id: u64,
         len_bytes: usize,
         device_id: DeviceId,
         pool: Arc<BufferPool<CudaRawAlloc>>,
@@ -53,13 +56,19 @@ mod cuda_ctx {
                     CudaRawAlloc { slice, bucket }
                 }
             };
+            let alloc_id = NEXT_ALLOC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(Self {
                 alloc: Some(alloc),
+                alloc_id,
                 len_bytes,
                 device_id,
                 pool,
                 stream,
             })
+        }
+
+        pub fn alloc_id(&self) -> u64 {
+            self.alloc_id
         }
 
         pub fn slice(&self) -> &CudaSlice<u8> {
@@ -344,14 +353,12 @@ mod cuda_ctx {
     }
 
     pub fn cuda_ptr(t: &Tensor) -> Result<u64> {
-        let cb = t
-            .buffer
-            .downcast_ref::<CudaBuffer>()
-            .ok_or_else(|| RinferError::DeviceMismatch {
-                expected: "cuda".into(),
-                got: t.device().to_string(),
-            })?;
+        let cb = cuda_buf(t)?;
         Ok(cb.device_ptr_u64(t.byte_offset))
+    }
+
+    pub fn cuda_alloc_id(t: &Tensor) -> Result<u64> {
+        Ok(cuda_buf(t)?.alloc_id())
     }
 
     pub fn cuda_buf(t: &Tensor) -> Result<&CudaBuffer> {

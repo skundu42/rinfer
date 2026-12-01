@@ -34,44 +34,15 @@ __device__ __forceinline__ uint16_t f32_to_bf16_bits(float f) {
 }
 
 __device__ __forceinline__ float f16_bits_to_f32(uint16_t h) {
-    uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16;
-    uint32_t exp = (h >> 10) & 0x1Fu;
-    uint32_t man = h & 0x03FFu;
-    uint32_t out;
-    if (exp == 0) {
-        if (man == 0) {
-            out = sign;
-        } else {
-            int shift = 0;
-            while ((man & 0x0400u) == 0) {
-                man <<= 1;
-                shift++;
-            }
-            man &= 0x03FFu;
-            uint32_t e = (127 - 14 - shift) << 23;
-            out = sign | e | (man << 13);
-        }
-    } else if (exp == 31) {
-        out = sign | 0x7F800000u | (man << 13);
-    } else {
-        out = sign | ((exp + 112) << 23) | (man << 13);
-    }
-    return __uint_as_float(out);
+    float out;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(out) : "h"(h));
+    return out;
 }
 
 __device__ __forceinline__ uint16_t f32_to_f16_bits(float f) {
-    uint32_t x = __float_as_uint(f);
-    uint32_t sign = (x >> 16) & 0x8000u;
-    int exp = ((x >> 23) & 0xFF) - 127 + 15;
-    uint32_t man = x & 0x007FFFFFu;
-    if (exp <= 0) {
-        if (exp < -10) return (uint16_t)sign;
-        man = (man | 0x00800000u) >> (1 - exp);
-        return (uint16_t)(sign | ((man + 0x1000u) >> 13));
-    } else if (exp >= 31) {
-        return (uint16_t)(sign | 0x7C00u);
-    }
-    return (uint16_t)(sign | (exp << 10) | ((man + 0x1000u) >> 13));
+    uint16_t out;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(out) : "f"(f));
+    return out;
 }
 
 __device__ __forceinline__ float fp8_e4m3_to_float(uint8_t bits) {
