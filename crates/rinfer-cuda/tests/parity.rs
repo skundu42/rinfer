@@ -1895,4 +1895,29 @@ mod cuda_parity {
         gpu.paged_attention_cascade_suffix_merge(&gq_cas, &gkc_f, &gvc_f, &g_cas_bt, &g_cas_cl, prefix_len, &p_out, &p_lse, scale, None, None, &mut g_cas).unwrap();
         assert!(max_abs_diff(&cpu, &gpu, &c_cas_ref, &g_cas) < 1e-4);
     }
+
+    #[test]
+    fn parity_cuda_graph_capture_and_replay() {
+        let Ok(gpu) = CudaBackend::new(0) else {
+            return;
+        };
+        let cpu = CpuBackend::new();
+        let a_vals: Vec<f32> = (0..64).map(|i| ((i % 13) as f32 - 6.0) * 0.1).collect();
+        let b_vals: Vec<f32> = (0..32 * 64).map(|i| ((i % 11) as f32 - 5.0) * 0.1).collect();
+        let ca = upload_f32_as(&cpu, &a_vals, &[1, 64], DType::F16);
+        let cb = upload_f32_as(&cpu, &b_vals, &[32, 64], DType::F16);
+        let mut co = cpu.alloc_zeros(Shape::from_dims(&[1, 32]), DType::F16).unwrap();
+        cpu.matmul(&ca, &cb, &mut co).unwrap();
+
+        let ga = upload_f32_as(&gpu, &a_vals, &[1, 64], DType::F16);
+        let gb = upload_f32_as(&gpu, &b_vals, &[32, 64], DType::F16);
+        let mut go = gpu.alloc_zeros(Shape::from_dims(&[1, 32]), DType::F16).unwrap();
+        assert!(gpu.supports_cuda_graphs());
+        gpu.begin_graph_capture().unwrap();
+        gpu.matmul(&ga, &gb, &mut go).unwrap();
+        assert!(gpu.end_graph_capture(42).unwrap());
+        assert!(gpu.has_captured_graph(42));
+        assert!(gpu.replay_graph(42).unwrap());
+        assert!(max_abs_diff(&cpu, &gpu, &co, &go) < 5e-2);
+    }
 }

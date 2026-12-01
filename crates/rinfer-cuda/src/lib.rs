@@ -2154,7 +2154,7 @@ mod cuda_backend {
             let use_vec = matches!(k_cache.dtype, DType::F16 | DType::BF16)
                 && matches!(head_dim, 64 | 128 | 256);
 
-            if max_ctx <= partition_size {
+            if max_ctx <= partition_size || self.rt.is_capturing() {
                 let kname = if use_vec {
                     "paged_attention_v1_vec"
                 } else {

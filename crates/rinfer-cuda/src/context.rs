@@ -219,7 +219,9 @@ mod cuda_ctx {
                 .unwrap_or(0);
             let sm_version = major * 10 + minor;
 
-            let stream = ctx.default_stream();
+            let stream = ctx
+                .new_stream()
+                .map_err(|e| RinferError::BackendError(format!("CudaContext::new_stream: {e:?}")))?;
             let d2h_stream = ctx
                 .new_stream()
                 .map_err(|e| RinferError::BackendError(format!("CudaContext::new_stream: {e:?}")))?;
@@ -281,6 +283,9 @@ mod cuda_ctx {
         }
 
         pub fn end_step_and_sync(&self) -> Result<()> {
+            if self.decode_graphs.capturing.swap(false, Ordering::AcqRel) {
+                let _ = self.stream.end_capture(sys::CUgraphInstantiate_flags(0));
+            }
             let mut d = self.step_depth.lock();
             if *d > 0 {
                 *d -= 1;
@@ -296,6 +301,9 @@ mod cuda_ctx {
         }
 
         pub fn commit_step_async(&self) -> Result<Option<(CudaEvent, u64)>> {
+            if self.decode_graphs.capturing.swap(false, Ordering::AcqRel) {
+                let _ = self.stream.end_capture(sys::CUgraphInstantiate_flags(0));
+            }
             let mut d = self.step_depth.lock();
             if *d > 0 {
                 *d -= 1;
@@ -318,6 +326,9 @@ mod cuda_ctx {
         }
 
         pub fn begin_graph_capture(&self) -> Result<()> {
+            if self.decode_graphs.capturing.swap(false, Ordering::AcqRel) {
+                let _ = self.stream.end_capture(sys::CUgraphInstantiate_flags(0));
+            }
             self.stream
                 .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
                 .map_err(|e| RinferError::BackendError(format!("cuda begin_capture: {e:?}")))?;
