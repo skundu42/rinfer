@@ -10,8 +10,8 @@ pub mod tokenizer;
 
 pub use disagg::{DecodeKvClient, DisaggKvTransfer, EngineRole, PrefillKvServer};
 pub use distributed::{
-    make_backend, EncoderExecutor, ModelExecutor, MultiDeviceExecutor, ParallelConfig,
-    SingleDeviceExecutor,
+    make_backend, EncoderExecutor, Inkling2LoopExecutor, ModelExecutor, MultiDeviceExecutor,
+    ParallelConfig, SingleDeviceExecutor,
 };
 pub use dp::DataParallelRouter;
 pub use engine::{

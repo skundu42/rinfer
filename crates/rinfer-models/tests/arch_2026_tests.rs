@@ -152,7 +152,7 @@ fn run_cpu_vs_metal_parity(cfg: ModelConfig, label: &str) {
 
 #[test]
 fn test_parse_cached_2026_hf_configs() {
-    assert_eq!(supported_families().len(), 27);
+    assert_eq!(supported_families().len(), 28);
 
     // Qwen 3.5 / 3.6 / 3.8 Next
     for repo in [

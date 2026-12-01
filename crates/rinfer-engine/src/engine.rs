@@ -1,6 +1,7 @@
 use crate::disagg::{DisaggKvTransfer, EngineRole};
 use crate::distributed::{
-    EncoderExecutor, ModelExecutor, MultiDeviceExecutor, ParallelConfig, SingleDeviceExecutor,
+    EncoderExecutor, Inkling2LoopExecutor, ModelExecutor, MultiDeviceExecutor, ParallelConfig,
+    SingleDeviceExecutor,
 };
 use crate::guided::GuidedConstraint;
 use crate::sampler::{
@@ -931,7 +932,17 @@ impl InferenceEngine {
         };
 
         let world = cfg.parallel.tp_size * cfg.parallel.pp_size * cfg.parallel.ep_size.max(1);
-        let executor: Box<dyn ModelExecutor> = if world <= 1 {
+        let executor: Box<dyn ModelExecutor> = if model_cfg.is_inkling2_loop() {
+            Box::new(Inkling2LoopExecutor::new_with_mode(
+                model_cfg.clone(),
+                &source,
+                cfg.device,
+                cfg.kv_dtype,
+                cfg.kv_cache_mode,
+                cfg.gpu_memory_utilization,
+                cfg.max_kv_blocks,
+            )?)
+        } else if world <= 1 {
             Box::new(SingleDeviceExecutor::new_with_mode(
                 model_cfg.clone(),
                 &source,
@@ -957,7 +968,10 @@ impl InferenceEngine {
             )?)
         };
 
-        let vision: Option<Arc<dyn VisionEncoder>> = match &resolved {
+        let vision: Option<Arc<dyn VisionEncoder>> = if model_cfg.is_inkling2_loop() {
+            None
+        } else {
+            match &resolved {
             ResolvedModel::SafetensorsDir(dir) => {
                 match rinfer_vision::VisionModel::try_load_from_dir(
                     dir,
@@ -974,6 +988,7 @@ impl InferenceEngine {
                 }
             }
             ResolvedModel::GgufFile(_) => None,
+            }
         };
 
         let audio: Option<Arc<dyn AudioEncoder>> = match &resolved {
@@ -1253,7 +1268,7 @@ impl InferenceEngine {
                     cfg.max_num_batched_tokens,
                     num_kv_blocks,
                     block_size,
-                    cfg.enable_prefix_cache,
+                    cfg.enable_prefix_cache && !executor.config().is_inkling2_loop(),
                 );
                 if let Some(ref dir) = cfg.kv_offload_dir {
                     let max_b = (cfg.kv_offload_max_gb.max(0.001) * 1024.0 * 1024.0 * 1024.0) as usize;
@@ -1593,12 +1608,13 @@ impl InferenceEngine {
                                 let res = if let Some(m_spec) = target {
                                     reload_single_executor(&m_spec, &cfg_reload).map(|new_exec| {
                                         let np = new_exec.kv_pool();
+                                        let apc = cfg_reload.enable_prefix_cache && !new_exec.config().is_inkling2_loop();
                                         scheduler = ContinuousScheduler::new(
                                             cfg_reload.max_num_seqs,
                                             cfg_reload.max_num_batched_tokens,
                                             np.num_blocks,
                                             np.block_size,
-                                            cfg_reload.enable_prefix_cache,
+                                            apc,
                                         );
                                         executor = new_exec;
                                     })
@@ -2511,6 +2527,17 @@ fn reload_single_executor(
             _ => unreachable!(),
         },
     };
+    if model_cfg.is_inkling2_loop() {
+        return Ok(Box::new(Inkling2LoopExecutor::new_with_mode(
+            model_cfg,
+            &source,
+            cfg.device,
+            cfg.kv_dtype,
+            cfg.kv_cache_mode,
+            cfg.gpu_memory_utilization,
+            cfg.max_kv_blocks,
+        )?));
+    }
     Ok(Box::new(SingleDeviceExecutor::new(
         model_cfg,
         &source,

@@ -715,4 +715,212 @@ pub trait ComputeBackend: Send + Sync {
         src_slots: &[i32],
         dst_slots: &[i32],
     ) -> Result<()>;
+
+    // ---- Inkling-2 Loop architecture operations ----
+
+    /// Scales each `[T, H, D]` vector by optional `scale [H, D]`, clips its L2 norm to `threshold`,
+    /// and optionally scales by `1 + log_alpha * ln(max((pos + 1) / log_n_floor, 1))`.
+    #[allow(clippy::too_many_arguments)]
+    fn inkling2_l2_clip_scale(
+        &self,
+        _x: &mut Tensor,
+        _scale: Option<&Tensor>,
+        _positions: Option<&Tensor>,
+        _threshold: f32,
+        _log_alpha: f32,
+        _log_n_floor: f32,
+    ) -> Result<()> {
+        Err(crate::error::RinferError::Unsupported(
+            "inkling2_l2_clip_scale not implemented".into(),
+        ))
+    }
+
+    /// Unweighted RMSNorm along the last dimension: `out = x * rsqrt(mean(x^2) + eps)`.
+    fn inkling2_unweighted_rmsnorm(
+        &self,
+        _x: &Tensor,
+        _eps: f32,
+        _out: &mut Tensor,
+    ) -> Result<()> {
+        Err(crate::error::RinferError::Unsupported(
+            "inkling2_unweighted_rmsnorm not implemented".into(),
+        ))
+    }
+
+    /// Static depthwise causal short convolution (`weight [C, K]`, tap 0 = oldest `t-(K-1)`, tap K-1 = current)
+    /// with residual scaling `(conv + x) / sqrt(K + 1)`, updating `conv_pool [max_slots, C, K - 1]` F32.
+    #[allow(clippy::too_many_arguments)]
+    fn inkling2_sconv_static(
+        &self,
+        _x: &Tensor,
+        _weight: &Tensor,
+        _conv_pool: &mut Tensor,
+        _seq_slots: &Tensor,
+        _query_start_loc: Option<&Tensor>,
+        _num_seqs: usize,
+        _kernel_size: usize,
+        _out: &mut Tensor,
+    ) -> Result<()> {
+        Err(crate::error::RinferError::Unsupported(
+            "inkling2_sconv_static not implemented".into(),
+        ))
+    }
+
+    /// Dynamic depthwise causal short convolution (`static_w [K, C]`, `dyn_w [T, H, K]`, tap 0 = current `t`)
+    /// with residual scaling `(conv + x) / sqrt(2*K + 1)`, updating `conv_pool [max_slots, C, K - 1]` F32.
+    #[allow(clippy::too_many_arguments)]
+    fn inkling2_sconv_dynamic(
+        &self,
+        _x: &Tensor,
+        _static_w: &Tensor,
+        _dyn_w: &Tensor,
+        _conv_pool: &mut Tensor,
+        _seq_slots: &Tensor,
+        _query_start_loc: Option<&Tensor>,
+        _num_seqs: usize,
+        _num_heads: usize,
+        _kernel_size: usize,
+        _out: &mut Tensor,
+    ) -> Result<()> {
+        Err(crate::error::RinferError::Unsupported(
+            "inkling2_sconv_dynamic not implemented".into(),
+        ))
+    }
+
+    /// Block Attention Residual mixing over `states` (`1..=6` tensors of `[T, H]`) using `queries [Q, H]` F32,
+    /// writing normalized softmax-weighted mixtures into `out [Q, T, H]` F32.
+    fn inkling2_attn_res_mix(
+        &self,
+        _states: &[&Tensor],
+        _queries: &Tensor,
+        _eps: f32,
+        _out: &mut Tensor,
+    ) -> Result<()> {
+        Err(crate::error::RinferError::Unsupported(
+            "inkling2_attn_res_mix not implemented".into(),
+        ))
+    }
+
+    /// Cross-pass gated residual message mix:
+    /// `out = (1 - tanh(forget_pre)) * hidden + tanh(gain_pre) * message` in F32.
+    fn inkling2_message_gate(
+        &self,
+        _hidden: &Tensor,
+        _message: &Tensor,
+        _forget_pre: &Tensor,
+        _gain_pre: &Tensor,
+        _out: &mut Tensor,
+    ) -> Result<()> {
+        Err(crate::error::RinferError::Unsupported(
+            "inkling2_message_gate not implemented".into(),
+        ))
+    }
+
+    /// Sigmoid output gating: `out = a * sigmoid(gate)`.
+    fn inkling2_sigmoid_mul(
+        &self,
+        _a: &Tensor,
+        _gate: &Tensor,
+        _out: &mut Tensor,
+    ) -> Result<()> {
+        Err(crate::error::RinferError::Unsupported(
+            "inkling2_sigmoid_mul not implemented".into(),
+        ))
+    }
+
+    /// Inkling-2 PagedAttention decode with learned relative position bias + per-token attention sinks.
+    #[allow(clippy::too_many_arguments)]
+    fn inkling2_paged_attention_decode(
+        &self,
+        _q: &Tensor,
+        _k_cache: &Tensor,
+        _v_cache: &Tensor,
+        _block_tables: &Tensor,
+        _context_lens: &Tensor,
+        _rel_states: &Tensor,
+        _rel_proj_t: &Tensor,
+        _sinks: &Tensor,
+        _scale: f32,
+        _sliding_window: Option<usize>,
+        _kv_scale: Option<(f32, f32)>,
+        _out: &mut Tensor,
+    ) -> Result<()> {
+        Err(crate::error::RinferError::Unsupported(
+            "inkling2_paged_attention_decode not implemented".into(),
+        ))
+    }
+
+    /// Inkling-2 causal PagedAttention prefill with learned relative position bias + per-token attention sinks.
+    #[allow(clippy::too_many_arguments)]
+    fn inkling2_paged_attention_prefill(
+        &self,
+        _q: &Tensor,
+        _k_cache: &Tensor,
+        _v_cache: &Tensor,
+        _block_tables: &Tensor,
+        _query_start_loc: &Tensor,
+        _seq_lens: &Tensor,
+        _rel_states: &Tensor,
+        _rel_proj_t: &Tensor,
+        _sinks: &Tensor,
+        _scale: f32,
+        _sliding_window: Option<usize>,
+        _kv_scale: Option<(f32, f32)>,
+        _out: &mut Tensor,
+    ) -> Result<()> {
+        Err(crate::error::RinferError::Unsupported(
+            "inkling2_paged_attention_prefill not implemented".into(),
+        ))
+    }
+
+    /// Fused Inkling-2 NVFP4 MoE (interleaved gate/up + softcapped SwiGLU + down + weighted reduce).
+    #[allow(clippy::too_many_arguments)]
+    fn inkling2_moe_nvfp4(
+        &self,
+        _x: &Tensor,
+        _w13_qdata: &Tensor,
+        _w13_scales: &Tensor,
+        _w13_expert_scales: &Tensor,
+        _w2_qdata: &Tensor,
+        _w2_scales: &Tensor,
+        _w2_expert_scales: &Tensor,
+        _expert_ids: &Tensor,
+        _weights: &Tensor,
+        _gate_softcap: f32,
+        _up_softcap: f32,
+        _inter_buf: &mut Tensor,
+        _out: &mut Tensor,
+    ) -> Result<()> {
+        Err(crate::error::RinferError::Unsupported(
+            "inkling2_moe_nvfp4 not implemented".into(),
+        ))
+    }
+
+    /// Fused Inkling-2 MXFP8 MoE (interleaved gate/up + softcapped SwiGLU + down + weighted reduce).
+    #[allow(clippy::too_many_arguments)]
+    fn inkling2_moe_mxfp8(
+        &self,
+        _x: &Tensor,
+        _w13_fp8: &Tensor,
+        _w13_scales: &Tensor,
+        _w2_fp8: &Tensor,
+        _w2_scales: &Tensor,
+        _expert_ids: &Tensor,
+        _weights: &Tensor,
+        _gate_softcap: f32,
+        _up_softcap: f32,
+        _inter_buf: &mut Tensor,
+        _out: &mut Tensor,
+    ) -> Result<()> {
+        Err(crate::error::RinferError::Unsupported(
+            "inkling2_moe_mxfp8 not implemented".into(),
+        ))
+    }
+
+    /// In-place tanh logit/activation softcap: `x = cap * tanh(x / cap)`.
+    fn softcap_inplace(&self, _x: &mut Tensor, _cap: f32) -> Result<()> {
+        Err(crate::error::RinferError::Unsupported(
+            "softcap_inplace not implemented".into(),
+        ))
+    }
 }

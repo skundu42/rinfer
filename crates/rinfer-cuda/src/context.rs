@@ -20,6 +20,7 @@ mod cuda_ctx {
     const GEMV_QUANT_CU: &str = include_str!("../kernels/gemv_quant.cu");
     const PAGED_ATTN_CU: &str = include_str!("../kernels/paged_attention.cu");
     const ELEMENTWISE_CU: &str = include_str!("../kernels/elementwise.cu");
+    const INKLING2_CU: &str = include_str!("../kernels/inkling2.cu");
 
     #[derive(Debug)]
     pub struct CudaRawAlloc {
@@ -293,6 +294,7 @@ mod cuda_ctx {
                 compile_or_load_ptx(&ctx, GEMV_QUANT_CU, sm_version)?,
                 compile_or_load_ptx(&ctx, PAGED_ATTN_CU, sm_version)?,
                 compile_or_load_ptx(&ctx, ELEMENTWISE_CU, sm_version)?,
+                compile_or_load_ptx(&ctx, INKLING2_CU, sm_version)?,
             ];
 
             let total = ctx.total_mem().unwrap_or(8 * 1024 * 1024 * 1024);

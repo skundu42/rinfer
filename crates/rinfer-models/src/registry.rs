@@ -25,6 +25,7 @@ pub enum ArchitectureFamily {
     Cohere2,
     Jamba,
     Phi4,
+    Inkling2Loop,
     Bert,
     Roberta,
     ModernBert,
@@ -57,6 +58,7 @@ impl ArchitectureFamily {
             ArchitectureFamily::Cohere2 => "Cohere Command-A / 2",
             ArchitectureFamily::Jamba => "AI21 Jamba",
             ArchitectureFamily::Phi4 => "Phi-3 / Phi-4",
+            ArchitectureFamily::Inkling2Loop => "Inkling-2 Loop",
             ArchitectureFamily::Bert => "BERT / BGE Embedding",
             ArchitectureFamily::Roberta => "RoBERTa",
             ArchitectureFamily::ModernBert => "ModernBERT",
@@ -241,6 +243,13 @@ pub const SUPPORTED_FAMILIES: &[ModelFamilyInfo] = &[
         key_features: "Phi-4 reasoning & multimodal",
     },
     ModelFamilyInfo {
+        family: ArchitectureFamily::Inkling2Loop,
+        model_types: &["inkling2_loop", "inkling2_loop_text", "inkling2", "inkling2_text"],
+        token_mixers: "NoPE SWA/Full + RelBias + Sinks + ShortConv",
+        channel_mixers: "128-Exp Top-8 Softcapped SwiGLU MoE (NVFP4/MXFP8)",
+        key_features: "3-pass looped middle core, Block Attention Residuals, Cross-Pass Message Gates",
+    },
+    ModelFamilyInfo {
         family: ArchitectureFamily::Bert,
         model_types: &["bert", "nomic_bert", "mpnet"],
         token_mixers: "Bidirectional MHA",
@@ -356,6 +365,8 @@ pub fn classify_model(model_type: &str, architectures: &[String]) -> Architectur
         ArchitectureFamily::Cohere2
     } else if mt.contains("jamba") || arch_joined.contains("jamba") {
         ArchitectureFamily::Jamba
+    } else if mt.contains("inkling2") || arch_joined.contains("inkling2") {
+        ArchitectureFamily::Inkling2Loop
     } else if mt.contains("phi") || arch_joined.contains("phi") {
         ArchitectureFamily::Phi4
     } else if mt.contains("smol") || mt.contains("idefics3") {

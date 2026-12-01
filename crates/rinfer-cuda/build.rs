@@ -26,7 +26,10 @@ fn main() {
         return;
     }
 
-    for cu in ["gemv_quant.cu", "paged_attention.cu", "elementwise.cu"] {
+    let arch = env::var("RINFER_CUDA_ARCH").unwrap_or_else(|_| "sm_89".to_string());
+    let arch_flag = format!("-arch={arch}");
+
+    for cu in ["gemv_quant.cu", "paged_attention.cu", "elementwise.cu", "inkling2.cu"] {
         let src = kdir.join(cu);
         println!("cargo:rerun-if-changed={}", src.display());
         let ptx = out_dir.join(format!("{cu}.ptx"));
@@ -36,7 +39,7 @@ fn main() {
                 "-O3",
                 "-std=c++17",
                 "--use_fast_math",
-                "-arch=sm_89",
+                arch_flag.as_str(),
                 "-I",
                 kdir.to_str().unwrap(),
                 src.to_str().unwrap(),

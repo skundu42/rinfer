@@ -9,8 +9,8 @@ use rinfer_kv::{KvBlockPool, KvCacheManager, SeqHybridState, DEFAULT_BLOCK_SIZE}
 #[cfg(target_os = "macos")]
 use rinfer_metal::MetalBackend;
 use rinfer_models::{
-    BertEncoderModel, DecoderTransformer, ForwardBatch, GpuSampleRequest, ModelConfig,
-    PoolingType, TextModel,
+    BertEncoderModel, DecoderTransformer, ForwardBatch, GpuSampleRequest, Inkling2LoopModel,
+    ModelConfig, PoolingType, TextModel,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -637,6 +637,126 @@ impl ModelExecutor for SingleDeviceExecutor {
     }
     fn has_classifier(&self) -> bool {
         self.model.has_score_head()
+    }
+    fn allocate_kv_seq(
+        &mut self,
+        kv_mgr: &mut KvCacheManager,
+        seq_id: u64,
+        tokens: &[u32],
+        mm_hashes: Option<&[Option<u128>]>,
+    ) -> Result<usize> {
+        kv_mgr.allocate_sequence_with_disk_offload(
+            seq_id,
+            tokens,
+            mm_hashes,
+            &mut self.kv_pool,
+            self.backend.as_ref(),
+        )
+    }
+}
+
+pub struct Inkling2LoopExecutor {
+    pub model: Inkling2LoopModel,
+    pub backend: Arc<dyn ComputeBackend>,
+    pub kv_pool: KvBlockPool,
+    swapped_blocks: HashMap<u64, Vec<(Vec<u8>, Vec<u8>)>>,
+}
+
+impl Inkling2LoopExecutor {
+    pub fn new_with_mode(
+        config: ModelConfig,
+        source: &WeightSource,
+        device: DeviceId,
+        kv_dtype: DType,
+        kv_cache_mode: KvCacheMode,
+        gpu_mem_util: f32,
+        max_kv_blocks: Option<usize>,
+    ) -> Result<Self> {
+        let backend = make_backend(device)?;
+        let model = Inkling2LoopModel::load(config, source, Arc::clone(&backend))?;
+        let layer_specs = model.kv_layer_specs_with_mode(kv_cache_mode);
+        let num_blocks = KvBlockPool::estimate_num_blocks_per_layer(
+            backend.as_ref(),
+            &layer_specs,
+            DEFAULT_BLOCK_SIZE,
+            kv_dtype,
+            gpu_mem_util,
+            max_kv_blocks,
+        );
+        let kv_pool = KvBlockPool::allocate_per_layer(
+            backend.as_ref(),
+            &layer_specs,
+            num_blocks,
+            DEFAULT_BLOCK_SIZE,
+            kv_dtype,
+        )?;
+        Ok(Self {
+            model,
+            backend,
+            kv_pool,
+            swapped_blocks: HashMap::new(),
+        })
+    }
+}
+
+impl ModelExecutor for Inkling2LoopExecutor {
+    fn config(&self) -> &ModelConfig {
+        self.model.config()
+    }
+    fn primary_backend(&self) -> &Arc<dyn ComputeBackend> {
+        &self.backend
+    }
+    fn kv_pool(&self) -> &KvBlockPool {
+        &self.kv_pool
+    }
+    fn kv_pool_mut(&mut self) -> &mut KvBlockPool {
+        &mut self.kv_pool
+    }
+    fn forward_batch(&mut self, batch: &ForwardBatch) -> Result<Vec<f32>> {
+        let logits_t = self.model.forward(batch, &mut self.kv_pool)?;
+        let bytes = self.backend.copy_to_host(&logits_t)?;
+        Ok(bytemuck::cast_slice(&bytes).to_vec())
+    }
+    fn forward_batch_greedy(&mut self, batch: &ForwardBatch) -> Result<Vec<u32>> {
+        self.model.forward_greedy(batch, &mut self.kv_pool)
+    }
+    fn forward_batch_sampled(
+        &mut self,
+        batch: &ForwardBatch,
+        sample_req: &GpuSampleRequest,
+    ) -> Result<Vec<u32>> {
+        self.model.forward_sampled(batch, &mut self.kv_pool, sample_req)
+    }
+    fn forward_batch_sampled_async(
+        &mut self,
+        batch: &ForwardBatch,
+        sample_req: &GpuSampleRequest,
+    ) -> Result<(Option<Tensor>, Box<dyn StepHandle>)> {
+        self.model
+            .forward_sampled_async(batch, &mut self.kv_pool, sample_req)
+    }
+    fn embed_tokens_f32(&self, token_ids: &[u32]) -> Result<Vec<f32>> {
+        self.model.embed_tokens_f32(token_ids)
+    }
+    fn swap_out_seq(&mut self, seq_id: u64, blocks: &[u32]) -> Result<()> {
+        let extracted = self.kv_pool.extract_blocks(self.backend.as_ref(), blocks)?;
+        self.swapped_blocks.insert(seq_id, extracted);
+        Ok(())
+    }
+    fn swap_in_seq(&mut self, seq_id: u64, blocks: &[u32]) -> Result<()> {
+        let layer_bytes = self.swapped_blocks.remove(&seq_id).ok_or_else(|| {
+            RinferError::InvalidArgument(format!("missing swapped KV bytes for seq_id {seq_id}"))
+        })?;
+        self.kv_pool
+            .restore_blocks(self.backend.as_ref(), blocks, &layer_bytes)
+    }
+    fn free_seq_state(&mut self, seq_id: u64) {
+        self.model.free_conv_slot(seq_id);
+        self.kv_pool.hybrid_states.remove_seq(seq_id);
+        self.swapped_blocks.remove(&seq_id);
+    }
+    fn release_scratchpad(&mut self) {
+        self.model.release_scratchpad();
     }
     fn allocate_kv_seq(
         &mut self,

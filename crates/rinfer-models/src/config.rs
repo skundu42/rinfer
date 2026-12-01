@@ -76,6 +76,33 @@ struct RawGenConfig {
     top_k: Option<usize>,
 }
 
+/// Architecture parameters specific to Thinking Machines Inkling-2 Loop models.
+#[derive(Debug, Clone)]
+pub struct Inkling2LoopConfig {
+    pub padded_vocab_size: usize,
+    pub unpadded_vocab_size: usize,
+    pub local_layer_ids: Vec<usize>,
+    pub swa_num_attention_heads: usize,
+    pub swa_num_key_value_heads: usize,
+    pub swa_head_dim: usize,
+    pub sliding_window_size: usize,
+    pub d_rel: usize,
+    pub rel_extent: usize,
+    pub log_scaling_n_floor: f32,
+    pub log_scaling_alpha: f32,
+    pub qk_l2_clip_threshold: f32,
+    pub rel_l2_clip_threshold: f32,
+    pub sconv_kernel_size: usize,
+    pub n_layers_per_attn_res_block: usize,
+    pub mlp_gate_softcap: f32,
+    pub mlp_up_softcap: f32,
+    pub loop_start: usize,
+    pub loop_end: usize,
+    pub loop_num_passes: usize,
+    pub loop_gate_rank: usize,
+    pub route_scale: f32,
+}
+
 /// Unified LLM architecture configuration parsed from HF `config.json` or GGUF metadata,
 /// supporting all 2026 vLLM families (Qwen3.5/3.6/3.8, Gemma 4, DeepSeek-V3/V4, GLM-5, Kimi K2/K3,
 /// Llama 4, GPT-OSS, Nemotron-3/H, Granite 4, MiniMax-M2/M3, Mistral-3, ERNIE-4.5/5, Cohere2).
@@ -171,6 +198,9 @@ pub struct ModelConfig {
     pub moe_layer_freq: usize,
     pub first_k_dense_replace: usize,
     pub parallel_dense_and_moe: bool,
+
+    // Inkling-2 Loop
+    pub inkling2: Option<Inkling2LoopConfig>,
 }
 
 impl Default for ModelConfig {
@@ -255,6 +285,7 @@ impl Default for ModelConfig {
             moe_layer_freq: 1,
             first_k_dense_replace: 0,
             parallel_dense_and_moe: false,
+            inkling2: None,
         }
     }
 }
@@ -262,6 +293,20 @@ impl Default for ModelConfig {
 impl ModelConfig {
     pub fn family(&self) -> ArchitectureFamily {
         classify_model(&self.model_type, &self.architectures)
+    }
+
+    pub fn is_inkling2_loop(&self) -> bool {
+        self.inkling2.is_some()
+    }
+
+    /// Logical number of KV/conv layers executed per forward pass (unrolling middle-cycle loops).
+    pub fn logical_num_layers(&self) -> usize {
+        if let Some(ref ic) = self.inkling2 {
+            let extra = ic.loop_num_passes.saturating_sub(1) * ic.loop_end.saturating_sub(ic.loop_start);
+            self.num_hidden_layers + extra
+        } else {
+            self.num_hidden_layers
+        }
     }
 
     pub fn effective_layer_kind(&self, global_layer: usize) -> LayerKind {
@@ -440,7 +485,9 @@ impl ModelConfig {
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
 
-        let vocab_size = get_usize(text_val, &root, "vocab_size")?;
+        let raw_vocab_size = get_usize(text_val, &root, "vocab_size")?;
+        let unpadded_vocab_size = get_opt_usize(text_val, &root, "unpadded_vocab_size")
+            .unwrap_or(raw_vocab_size);
         let hidden_size = get_usize(text_val, &root, "hidden_size")?;
         let num_hidden_layers = get_usize(text_val, &root, "num_hidden_layers")?;
         let num_attention_heads = get_usize(text_val, &root, "num_attention_heads")?;
@@ -463,6 +510,11 @@ impl ModelConfig {
             if !text_mt.is_empty() && root_mt.is_empty() { text_mt } else { &model_type },
             &architectures,
         );
+        let vocab_size = if family == ArchitectureFamily::Inkling2Loop {
+            unpadded_vocab_size
+        } else {
+            raw_vocab_size
+        };
         let is_gemma2_or_3 = matches!(family, ArchitectureFamily::Gemma2 | ArchitectureFamily::Gemma3);
         let use_gemma4_norms = family == ArchitectureFamily::Gemma4;
         // Gemma 2 & Gemma 3 center norm weights at 0 (adding +1.0); Gemma 4 uses standard weight scale 1.0 (offset 0.0)
@@ -496,8 +548,9 @@ impl ModelConfig {
         };
 
         let tie_word_embeddings = get_opt_bool(text_val, &root, "tie_word_embeddings").unwrap_or(false);
-        let max_position_embeddings =
-            get_opt_usize(text_val, &root, "max_position_embeddings").unwrap_or(32768);
+        let max_position_embeddings = get_opt_usize(text_val, &root, "max_position_embeddings")
+            .or_else(|| get_opt_usize(text_val, &root, "model_max_length"))
+            .unwrap_or(32768);
 
         // Support flat rope_theta, flat rope_parameters, AND nested rope_parameters.{sliding_attention,full_attention}
         let rope_params_obj = text_val
@@ -560,10 +613,13 @@ impl ModelConfig {
                     | ArchitectureFamily::Mistral
                     | ArchitectureFamily::GptOss
                     | ArchitectureFamily::Cohere2
+                    | ArchitectureFamily::Inkling2Loop
             )
             || text_val.get("sliding_window").is_some()
+            || text_val.get("sliding_window_size").is_some()
         {
             get_opt_usize(text_val, &root, "sliding_window")
+                .or_else(|| get_opt_usize(text_val, &root, "sliding_window_size"))
         } else {
             None
         };
@@ -666,7 +722,7 @@ impl ModelConfig {
             .get("scoring_func")
             .or_else(|| root.get("scoring_func"))
             .and_then(|v| v.as_str())
-            .unwrap_or("softmax");
+            .unwrap_or(if family == ArchitectureFamily::Inkling2Loop { "sigmoid" } else { "softmax" });
         let moe_router_kind = if scoring_func.eq_ignore_ascii_case("sigmoid") {
             RouterKind::Sigmoid
         } else {
@@ -674,12 +730,17 @@ impl ModelConfig {
         };
         let moe_has_e_score_correction_bias = matches!(
             family,
-            ArchitectureFamily::DeepSeekV3 | ArchitectureFamily::GlmMoeDsa | ArchitectureFamily::Kimi
-        ) || get_opt_bool(text_val, &root, "use_e_score_correction_bias").unwrap_or(false);
+            ArchitectureFamily::DeepSeekV3
+                | ArchitectureFamily::GlmMoeDsa
+                | ArchitectureFamily::Kimi
+                | ArchitectureFamily::Inkling2Loop
+        ) || get_opt_bool(text_val, &root, "use_e_score_correction_bias").unwrap_or(false)
+            || get_opt_bool(text_val, &root, "use_gate_bias").unwrap_or(false);
         let moe_norm_topk_prob =
             get_opt_bool(text_val, &root, "norm_topk_prob").unwrap_or(true);
-        let moe_routed_scaling_factor =
-            get_opt_f32(text_val, &root, "routed_scaling_factor").unwrap_or(1.0);
+        let moe_routed_scaling_factor = get_opt_f32(text_val, &root, "routed_scaling_factor")
+            .or_else(|| get_opt_f32(text_val, &root, "route_scale"))
+            .unwrap_or(1.0);
         let moe_swiglu_limit = get_opt_f32(text_val, &root, "swiglu_limit");
         let moe_layer_freq = get_opt_usize(text_val, &root, "moe_layer_freq")
             .or_else(|| get_opt_usize(text_val, &root, "interleave_moe_layer_step"))
@@ -732,6 +793,45 @@ impl ModelConfig {
             get_opt_usize(&root, text_val, "vision_start_token_id").map(|v| v as u32);
         let vision_end_token_id =
             get_opt_usize(&root, text_val, "vision_end_token_id").map(|v| v as u32);
+
+        let inkling2 = if family == ArchitectureFamily::Inkling2Loop {
+            let local_layer_ids: Vec<usize> = text_val
+                .get("local_layer_ids")
+                .or_else(|| root.get("local_layer_ids"))
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let lc = text_val.get("loop_config").or_else(|| root.get("loop_config"));
+            let loop_start = lc.and_then(|v| v.get("core_start")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let loop_end = lc.and_then(|v| v.get("core_end")).and_then(|v| v.as_u64()).unwrap_or(num_hidden_layers as u64) as usize;
+            let loop_num_passes = lc.and_then(|v| v.get("num_passes")).and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            let loop_gate_rank = lc.and_then(|v| v.get("gate_rank")).and_then(|v| v.as_u64()).unwrap_or(64) as usize;
+            Some(Inkling2LoopConfig {
+                padded_vocab_size: raw_vocab_size,
+                unpadded_vocab_size,
+                local_layer_ids,
+                swa_num_attention_heads: get_opt_usize(text_val, &root, "swa_num_attention_heads").unwrap_or(num_attention_heads),
+                swa_num_key_value_heads: get_opt_usize(text_val, &root, "swa_num_key_value_heads").unwrap_or(num_key_value_heads),
+                swa_head_dim: get_opt_usize(text_val, &root, "swa_head_dim").unwrap_or(head_dim),
+                sliding_window_size: get_opt_usize(text_val, &root, "sliding_window_size").unwrap_or(1024),
+                d_rel: get_opt_usize(text_val, &root, "d_rel").unwrap_or(16),
+                rel_extent: get_opt_usize(text_val, &root, "rel_extent").unwrap_or(1024),
+                log_scaling_n_floor: get_opt_f32(text_val, &root, "log_scaling_n_floor").unwrap_or(8192.0),
+                log_scaling_alpha: get_opt_f32(text_val, &root, "log_scaling_alpha").unwrap_or(0.1),
+                qk_l2_clip_threshold: get_opt_f32(text_val, &root, "qk_l2_clip_threshold").unwrap_or(22.627417),
+                rel_l2_clip_threshold: get_opt_f32(text_val, &root, "rel_l2_clip_threshold").unwrap_or(8.0),
+                sconv_kernel_size: get_opt_usize(text_val, &root, "sconv_kernel_size").unwrap_or(4),
+                n_layers_per_attn_res_block: get_opt_usize(text_val, &root, "n_layers_per_attn_res_block").unwrap_or(6),
+                mlp_gate_softcap: get_opt_f32(text_val, &root, "mlp_gate_softcap").unwrap_or(4.0),
+                mlp_up_softcap: get_opt_f32(text_val, &root, "mlp_up_softcap").unwrap_or(25.0),
+                loop_start,
+                loop_end,
+                loop_num_passes,
+                loop_gate_rank,
+                route_scale: moe_routed_scaling_factor,
+            })
+        } else {
+            None
+        };
 
         Ok(Self {
             model_type,
@@ -813,6 +913,7 @@ impl ModelConfig {
             moe_layer_freq,
             first_k_dense_replace,
             parallel_dense_and_moe,
+            inkling2,
         })
     }
 
@@ -952,6 +1053,34 @@ fn parse_layer_types(
     no_rope_interval: Option<usize>,
     has_mla: bool,
 ) -> Vec<LayerKind> {
+    if let Some(arr) = text_val
+        .get("local_layer_ids")
+        .or_else(|| root.get("local_layer_ids"))
+        .and_then(|v| v.as_array())
+    {
+        if family == ArchitectureFamily::Inkling2Loop {
+            let mut is_local = vec![false; num_layers];
+            for item in arr {
+                if let Some(idx) = item.as_u64() {
+                    let i = idx as usize;
+                    if i < num_layers {
+                        is_local[i] = true;
+                    }
+                }
+            }
+            return is_local
+                .into_iter()
+                .map(|loc| {
+                    if loc {
+                        LayerKind::SlidingAttention
+                    } else {
+                        LayerKind::FullAttention
+                    }
+                })
+                .collect();
+        }
+    }
+
     if let Some(arr) = text_val
         .get("layer_types")
         .or_else(|| root.get("layer_types"))

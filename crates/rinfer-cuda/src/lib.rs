@@ -4932,6 +4932,898 @@ mod cuda_backend {
             }
             Ok(())
         }
+
+        fn inkling2_l2_clip_scale(
+            &self,
+            x: &mut Tensor,
+            scale: Option<&Tensor>,
+            positions: Option<&Tensor>,
+            threshold: f32,
+            log_alpha: f32,
+            log_n_floor: f32,
+        ) -> Result<()> {
+            let t = x.shape.dim(0)? as u32;
+            let h = x.shape.dim(1)? as u32;
+            let d = x.shape.dim(2)? as u32;
+            if t == 0 || h == 0 || d == 0 {
+                return Ok(());
+            }
+            let xp = cuda_ptr(x)?;
+            let (scp, has_sc, sc_dt) = match scale {
+                Some(s) => (cuda_ptr(s)?, 1u32, dtype_code(s.dtype)?),
+                None => (xp, 0u32, 0i32),
+            };
+            let (pp, has_pos) = match positions {
+                Some(p) => (cuda_ptr(p)?, 1u32),
+                None => (xp, 0u32),
+            };
+            let xdt = dtype_code(x.dtype)?;
+            let f = self.rt.func("inkling2_l2_clip_scale_kernel")?;
+            let cfg = LaunchConfig {
+                grid_dim: (h, t, 1),
+                block_dim: (32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&xp)
+                    .arg(&scp)
+                    .arg(&pp)
+                    .arg(&t)
+                    .arg(&h)
+                    .arg(&d)
+                    .arg(&has_sc)
+                    .arg(&has_pos)
+                    .arg(&threshold)
+                    .arg(&log_alpha)
+                    .arg(&log_n_floor)
+                    .arg(&xdt)
+                    .arg(&sc_dt)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda inkling2_l2_clip_scale: {e:?}")))?;
+            Ok(())
+        }
+
+        fn inkling2_unweighted_rmsnorm(
+            &self,
+            x: &Tensor,
+            eps: f32,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let rank = x.shape.rank();
+            if rank == 0 {
+                return Err(RinferError::ShapeMismatch("empty rank for inkling2_unweighted_rmsnorm".into()));
+            }
+            let cols = x.shape.dim(rank - 1)?;
+            let rows = x.numel() / cols.max(1);
+            if rows == 0 || cols == 0 {
+                return Ok(());
+            }
+            let (xp, op) = (cuda_ptr(x)?, cuda_ptr(out)?);
+            let (rows_u, cols_u) = (rows as u32, cols as u32);
+            let (xdt, odt) = (dtype_code(x.dtype)?, dtype_code(out.dtype)?);
+            let f = self.rt.func("inkling2_unweighted_rmsnorm_kernel")?;
+            let cfg = LaunchConfig {
+                grid_dim: (rows_u, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&xp)
+                    .arg(&op)
+                    .arg(&rows_u)
+                    .arg(&cols_u)
+                    .arg(&eps)
+                    .arg(&xdt)
+                    .arg(&odt)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda inkling2_unweighted_rmsnorm: {e:?}")))?;
+            Ok(())
+        }
+
+        fn inkling2_sconv_static(
+            &self,
+            x: &Tensor,
+            weight: &Tensor,
+            conv_pool: &mut Tensor,
+            seq_slots: &Tensor,
+            query_start_loc: Option<&Tensor>,
+            num_seqs: usize,
+            kernel_size: usize,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let t = x.shape.dim(0)?;
+            let c = x.shape.dim(1)?;
+            if num_seqs == 0 || t == 0 || c == 0 {
+                return Ok(());
+            }
+            let (xp, wp, cp, ssp, op) = (
+                cuda_ptr(x)?,
+                cuda_ptr(weight)?,
+                cuda_ptr(conv_pool)?,
+                cuda_ptr(seq_slots)?,
+                cuda_ptr(out)?,
+            );
+            let (nseq_u, cu, ku) = (num_seqs as u32, c as u32, kernel_size as u32);
+            let (xdt, wdt, odt) = (
+                dtype_code(x.dtype)?,
+                dtype_code(weight.dtype)?,
+                dtype_code(out.dtype)?,
+            );
+            let cfg = LaunchConfig {
+                grid_dim: (cu.div_ceil(256), nseq_u, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            if let Some(qsl) = query_start_loc {
+                let qslp = cuda_ptr(qsl)?;
+                let f = self.rt.func("inkling2_sconv_static_prefill_kernel")?;
+                unsafe {
+                    self.rt
+                        .stream
+                        .launch_builder(&f)
+                        .arg(&xp)
+                        .arg(&wp)
+                        .arg(&cp)
+                        .arg(&ssp)
+                        .arg(&qslp)
+                        .arg(&op)
+                        .arg(&nseq_u)
+                        .arg(&cu)
+                        .arg(&ku)
+                        .arg(&xdt)
+                        .arg(&wdt)
+                        .arg(&odt)
+                        .launch(cfg)
+                }
+                .map_err(|e| RinferError::BackendError(format!("cuda inkling2_sconv_static_prefill: {e:?}")))?;
+            } else {
+                let f = self.rt.func("inkling2_sconv_static_decode_kernel")?;
+                unsafe {
+                    self.rt
+                        .stream
+                        .launch_builder(&f)
+                        .arg(&xp)
+                        .arg(&wp)
+                        .arg(&cp)
+                        .arg(&ssp)
+                        .arg(&op)
+                        .arg(&nseq_u)
+                        .arg(&cu)
+                        .arg(&ku)
+                        .arg(&xdt)
+                        .arg(&wdt)
+                        .arg(&odt)
+                        .launch(cfg)
+                }
+                .map_err(|e| RinferError::BackendError(format!("cuda inkling2_sconv_static_decode: {e:?}")))?;
+            }
+            Ok(())
+        }
+
+        fn inkling2_sconv_dynamic(
+            &self,
+            x: &Tensor,
+            static_w: &Tensor,
+            dyn_w: &Tensor,
+            conv_pool: &mut Tensor,
+            seq_slots: &Tensor,
+            query_start_loc: Option<&Tensor>,
+            num_seqs: usize,
+            num_heads: usize,
+            kernel_size: usize,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let t = x.shape.dim(0)?;
+            let c = x.shape.dim(1)?;
+            if num_seqs == 0 || t == 0 || c == 0 {
+                return Ok(());
+            }
+            let (xp, swp, dwp, cp, ssp, op) = (
+                cuda_ptr(x)?,
+                cuda_ptr(static_w)?,
+                cuda_ptr(dyn_w)?,
+                cuda_ptr(conv_pool)?,
+                cuda_ptr(seq_slots)?,
+                cuda_ptr(out)?,
+            );
+            let (nseq_u, cu, hu, ku) = (
+                num_seqs as u32,
+                c as u32,
+                num_heads as u32,
+                kernel_size as u32,
+            );
+            let (xdt, swdt, dwdt, odt) = (
+                dtype_code(x.dtype)?,
+                dtype_code(static_w.dtype)?,
+                dtype_code(dyn_w.dtype)?,
+                dtype_code(out.dtype)?,
+            );
+            let cfg = LaunchConfig {
+                grid_dim: (cu.div_ceil(256), nseq_u, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            if let Some(qsl) = query_start_loc {
+                let qslp = cuda_ptr(qsl)?;
+                let f = self.rt.func("inkling2_sconv_dynamic_prefill_kernel")?;
+                unsafe {
+                    self.rt
+                        .stream
+                        .launch_builder(&f)
+                        .arg(&xp)
+                        .arg(&swp)
+                        .arg(&dwp)
+                        .arg(&cp)
+                        .arg(&ssp)
+                        .arg(&qslp)
+                        .arg(&op)
+                        .arg(&nseq_u)
+                        .arg(&cu)
+                        .arg(&hu)
+                        .arg(&ku)
+                        .arg(&xdt)
+                        .arg(&swdt)
+                        .arg(&dwdt)
+                        .arg(&odt)
+                        .launch(cfg)
+                }
+                .map_err(|e| RinferError::BackendError(format!("cuda inkling2_sconv_dynamic_prefill: {e:?}")))?;
+            } else {
+                let f = self.rt.func("inkling2_sconv_dynamic_decode_kernel")?;
+                unsafe {
+                    self.rt
+                        .stream
+                        .launch_builder(&f)
+                        .arg(&xp)
+                        .arg(&swp)
+                        .arg(&dwp)
+                        .arg(&cp)
+                        .arg(&ssp)
+                        .arg(&op)
+                        .arg(&nseq_u)
+                        .arg(&cu)
+                        .arg(&hu)
+                        .arg(&ku)
+                        .arg(&xdt)
+                        .arg(&swdt)
+                        .arg(&dwdt)
+                        .arg(&odt)
+                        .launch(cfg)
+                }
+                .map_err(|e| RinferError::BackendError(format!("cuda inkling2_sconv_dynamic_decode: {e:?}")))?;
+            }
+            Ok(())
+        }
+
+        fn inkling2_attn_res_mix(
+            &self,
+            states: &[&Tensor],
+            queries: &Tensor,
+            eps: f32,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let k = states.len();
+            if k == 0 || k > 6 {
+                return Err(RinferError::InvalidArgument(format!(
+                    "inkling2_attn_res_mix expects 1..=6 states, got {k}"
+                )));
+            }
+            let t = states[0].shape.dim(0)?;
+            let h = states[0].shape.dim(1)?;
+            let q = queries.shape.dim(0)?;
+            if t == 0 || h == 0 || q == 0 {
+                return Ok(());
+            }
+            let mut ptrs = [cuda_ptr(states[0])?; 6];
+            let mut state_dts: u32 = 0;
+            for (i, s) in states.iter().enumerate() {
+                ptrs[i] = cuda_ptr(s)?;
+                let dt = dtype_code(s.dtype)? as u32;
+                state_dts |= (dt & 0xF) << (i * 4);
+            }
+            let (qp, op) = (cuda_ptr(queries)?, cuda_ptr(out)?);
+            let (ku, qu, tu, hu) = (k as u32, q as u32, t as u32, h as u32);
+            let (qdt, odt) = (dtype_code(queries.dtype)?, dtype_code(out.dtype)?);
+            let f = self.rt.func("inkling2_attn_res_mix_kernel")?;
+            let cfg = LaunchConfig {
+                grid_dim: (tu, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&ptrs[0])
+                    .arg(&ptrs[1])
+                    .arg(&ptrs[2])
+                    .arg(&ptrs[3])
+                    .arg(&ptrs[4])
+                    .arg(&ptrs[5])
+                    .arg(&state_dts)
+                    .arg(&ku)
+                    .arg(&qp)
+                    .arg(&qu)
+                    .arg(&op)
+                    .arg(&tu)
+                    .arg(&hu)
+                    .arg(&eps)
+                    .arg(&qdt)
+                    .arg(&odt)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda inkling2_attn_res_mix: {e:?}")))?;
+            Ok(())
+        }
+
+        fn inkling2_message_gate(
+            &self,
+            hidden: &Tensor,
+            message: &Tensor,
+            forget_pre: &Tensor,
+            gain_pre: &Tensor,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let n = hidden.numel();
+            if n == 0 {
+                return Ok(());
+            }
+            let (hp, mp, fp, gp, op) = (
+                cuda_ptr(hidden)?,
+                cuda_ptr(message)?,
+                cuda_ptr(forget_pre)?,
+                cuda_ptr(gain_pre)?,
+                cuda_ptr(out)?,
+            );
+            let (hdt, mdt, fdt, gdt, odt) = (
+                dtype_code(hidden.dtype)?,
+                dtype_code(message.dtype)?,
+                dtype_code(forget_pre.dtype)?,
+                dtype_code(gain_pre.dtype)?,
+                dtype_code(out.dtype)?,
+            );
+            let nu = n as u32;
+            let f = self.rt.func("inkling2_message_gate_kernel")?;
+            let cfg = LaunchConfig {
+                grid_dim: (nu.div_ceil(256), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&hp)
+                    .arg(&mp)
+                    .arg(&fp)
+                    .arg(&gp)
+                    .arg(&op)
+                    .arg(&nu)
+                    .arg(&hdt)
+                    .arg(&mdt)
+                    .arg(&fdt)
+                    .arg(&gdt)
+                    .arg(&odt)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda inkling2_message_gate: {e:?}")))?;
+            Ok(())
+        }
+
+        fn inkling2_sigmoid_mul(&self, a: &Tensor, gate: &Tensor, out: &mut Tensor) -> Result<()> {
+            let n = a.numel();
+            if n == 0 {
+                return Ok(());
+            }
+            let (ap, gp, op) = (cuda_ptr(a)?, cuda_ptr(gate)?, cuda_ptr(out)?);
+            let (adt, gdt, odt) = (
+                dtype_code(a.dtype)?,
+                dtype_code(gate.dtype)?,
+                dtype_code(out.dtype)?,
+            );
+            let nu = n as u32;
+            let f = self.rt.func("inkling2_sigmoid_mul_kernel")?;
+            let cfg = LaunchConfig {
+                grid_dim: (nu.div_ceil(256), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&ap)
+                    .arg(&gp)
+                    .arg(&op)
+                    .arg(&nu)
+                    .arg(&adt)
+                    .arg(&gdt)
+                    .arg(&odt)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda inkling2_sigmoid_mul: {e:?}")))?;
+            Ok(())
+        }
+
+        fn inkling2_paged_attention_decode(
+            &self,
+            q: &Tensor,
+            k_cache: &Tensor,
+            v_cache: &Tensor,
+            block_tables: &Tensor,
+            context_lens: &Tensor,
+            rel_states: &Tensor,
+            rel_proj_t: &Tensor,
+            sinks: &Tensor,
+            scale: f32,
+            sliding_window: Option<usize>,
+            kv_scale: Option<(f32, f32)>,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let num_seqs = q.shape.dim(0)? as u32;
+            let num_q_heads = q.shape.dim(1)? as u32;
+            let head_dim = q.shape.dim(2)? as u32;
+            if num_seqs == 0 || num_q_heads == 0 || head_dim == 0 {
+                return Ok(());
+            }
+            let num_kv_heads = k_cache.shape.dim(1)? as u32;
+            let block_size = k_cache.shape.dim(2)? as u32;
+            let max_num_blocks = block_tables.shape.dim(1)? as u32;
+            let d_rel = rel_states.shape.dim(2)? as u32;
+            let rel_extent = rel_proj_t.shape.dim(0)? as u32;
+            let sw = sliding_window.unwrap_or(0) as u32;
+            let (ks, vs) = kv_scale.unwrap_or((1.0, 1.0));
+            let (qp, kcp, vcp, btp, clp, rsp, rpp, skp, op) = (
+                cuda_ptr(q)?,
+                cuda_ptr(k_cache)?,
+                cuda_ptr(v_cache)?,
+                cuda_ptr(block_tables)?,
+                cuda_ptr(context_lens)?,
+                cuda_ptr(rel_states)?,
+                cuda_ptr(rel_proj_t)?,
+                cuda_ptr(sinks)?,
+                cuda_ptr(out)?,
+            );
+            let (qdt, kvdt, rdt, skdt, odt) = (
+                dtype_code(q.dtype)?,
+                dtype_code(k_cache.dtype)?,
+                dtype_code(rel_states.dtype)?,
+                dtype_code(sinks.dtype)?,
+                dtype_code(out.dtype)?,
+            );
+            let use_vec = head_dim == 128
+                && d_rel == 16
+                && matches!(k_cache.dtype, DType::BF16 | DType::F16 | DType::F8E4M3)
+                && (kcp & 15) == 0
+                && (vcp & 15) == 0;
+            if use_vec {
+                let f = self.rt.func("inkling2_paged_attention_decode_d128_vec")?;
+                let cfg = LaunchConfig {
+                    grid_dim: (num_q_heads, num_seqs, 1),
+                    block_dim: (32, 4, 1),
+                    shared_mem_bytes: 0,
+                };
+                unsafe {
+                    self.rt
+                        .stream
+                        .launch_builder(&f)
+                        .arg(&qp)
+                        .arg(&kcp)
+                        .arg(&vcp)
+                        .arg(&btp)
+                        .arg(&clp)
+                        .arg(&rsp)
+                        .arg(&rpp)
+                        .arg(&skp)
+                        .arg(&op)
+                        .arg(&num_seqs)
+                        .arg(&num_q_heads)
+                        .arg(&num_kv_heads)
+                        .arg(&block_size)
+                        .arg(&max_num_blocks)
+                        .arg(&sw)
+                        .arg(&rel_extent)
+                        .arg(&scale)
+                        .arg(&ks)
+                        .arg(&vs)
+                        .arg(&qdt)
+                        .arg(&kvdt)
+                        .arg(&rdt)
+                        .arg(&skdt)
+                        .arg(&odt)
+                        .launch(cfg)
+                }
+                .map_err(|e| RinferError::BackendError(format!("cuda inkling2_pa_decode_vec: {e:?}")))?;
+            } else {
+                let f = self.rt.func("inkling2_paged_attention_decode_generic")?;
+                let cfg = LaunchConfig {
+                    grid_dim: (num_q_heads, num_seqs, 1),
+                    block_dim: (32, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                unsafe {
+                    self.rt
+                        .stream
+                        .launch_builder(&f)
+                        .arg(&qp)
+                        .arg(&kcp)
+                        .arg(&vcp)
+                        .arg(&btp)
+                        .arg(&clp)
+                        .arg(&rsp)
+                        .arg(&rpp)
+                        .arg(&skp)
+                        .arg(&op)
+                        .arg(&num_seqs)
+                        .arg(&num_q_heads)
+                        .arg(&num_kv_heads)
+                        .arg(&head_dim)
+                        .arg(&block_size)
+                        .arg(&max_num_blocks)
+                        .arg(&sw)
+                        .arg(&d_rel)
+                        .arg(&rel_extent)
+                        .arg(&scale)
+                        .arg(&ks)
+                        .arg(&vs)
+                        .arg(&qdt)
+                        .arg(&kvdt)
+                        .arg(&rdt)
+                        .arg(&skdt)
+                        .arg(&odt)
+                        .launch(cfg)
+                }
+                .map_err(|e| RinferError::BackendError(format!("cuda inkling2_pa_decode_generic: {e:?}")))?;
+            }
+            Ok(())
+        }
+
+        fn inkling2_paged_attention_prefill(
+            &self,
+            q: &Tensor,
+            k_cache: &Tensor,
+            v_cache: &Tensor,
+            block_tables: &Tensor,
+            query_start_loc: &Tensor,
+            seq_lens: &Tensor,
+            rel_states: &Tensor,
+            rel_proj_t: &Tensor,
+            sinks: &Tensor,
+            scale: f32,
+            sliding_window: Option<usize>,
+            kv_scale: Option<(f32, f32)>,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let total_q = q.shape.dim(0)?;
+            if total_q == 0 {
+                return Ok(());
+            }
+            let num_seqs = seq_lens.numel() as u32;
+            let total_qu = total_q as u32;
+            let num_q_heads = q.shape.dim(1)? as u32;
+            let head_dim = q.shape.dim(2)? as u32;
+            let num_kv_heads = k_cache.shape.dim(1)? as u32;
+            let block_size = k_cache.shape.dim(2)? as u32;
+            let max_num_blocks = block_tables.shape.dim(1)? as u32;
+            let d_rel = rel_states.shape.dim(2)? as u32;
+            let rel_extent = rel_proj_t.shape.dim(0)? as u32;
+            let sw = sliding_window.unwrap_or(0) as u32;
+            let (ks, vs) = kv_scale.unwrap_or((1.0, 1.0));
+
+            let meta = self.alloc(Shape::from_dims(&[total_q, 2]), DType::U32)?;
+            if num_seqs > 0 {
+                let f_meta = self.rt.func("build_prefill_tok_seq_pos_kernel")?;
+                let (qsp, slp, mp) = (
+                    cuda_ptr(query_start_loc)?,
+                    cuda_ptr(seq_lens)?,
+                    cuda_ptr(&meta)?,
+                );
+                let cfg_meta = LaunchConfig {
+                    grid_dim: (num_seqs, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                unsafe {
+                    self.rt
+                        .stream
+                        .launch_builder(&f_meta)
+                        .arg(&qsp)
+                        .arg(&slp)
+                        .arg(&mp)
+                        .arg(&num_seqs)
+                        .arg(&total_qu)
+                        .launch(cfg_meta)
+                }
+                .map_err(|e| RinferError::BackendError(format!("cuda inkling2_pa_prefill meta: {e:?}")))?;
+            }
+
+            let (qp, kcp, vcp, btp, mp, rsp, rpp, skp, op) = (
+                cuda_ptr(q)?,
+                cuda_ptr(k_cache)?,
+                cuda_ptr(v_cache)?,
+                cuda_ptr(block_tables)?,
+                cuda_ptr(&meta)?,
+                cuda_ptr(rel_states)?,
+                cuda_ptr(rel_proj_t)?,
+                cuda_ptr(sinks)?,
+                cuda_ptr(out)?,
+            );
+            let (qdt, kvdt, rdt, skdt, odt) = (
+                dtype_code(q.dtype)?,
+                dtype_code(k_cache.dtype)?,
+                dtype_code(rel_states.dtype)?,
+                dtype_code(sinks.dtype)?,
+                dtype_code(out.dtype)?,
+            );
+            let f = self.rt.func("inkling2_paged_attention_prefill_kernel")?;
+            let cfg = LaunchConfig {
+                grid_dim: (num_q_heads, total_qu, 1),
+                block_dim: (32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&qp)
+                    .arg(&kcp)
+                    .arg(&vcp)
+                    .arg(&btp)
+                    .arg(&mp)
+                    .arg(&rsp)
+                    .arg(&rpp)
+                    .arg(&skp)
+                    .arg(&op)
+                    .arg(&total_qu)
+                    .arg(&num_q_heads)
+                    .arg(&num_kv_heads)
+                    .arg(&head_dim)
+                    .arg(&block_size)
+                    .arg(&max_num_blocks)
+                    .arg(&sw)
+                    .arg(&d_rel)
+                    .arg(&rel_extent)
+                    .arg(&scale)
+                    .arg(&ks)
+                    .arg(&vs)
+                    .arg(&qdt)
+                    .arg(&kvdt)
+                    .arg(&rdt)
+                    .arg(&skdt)
+                    .arg(&odt)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda inkling2_pa_prefill: {e:?}")))?;
+            Ok(())
+        }
+
+        fn inkling2_moe_nvfp4(
+            &self,
+            x: &Tensor,
+            w13_qdata: &Tensor,
+            w13_scales: &Tensor,
+            w13_expert_scales: &Tensor,
+            w2_qdata: &Tensor,
+            w2_scales: &Tensor,
+            w2_expert_scales: &Tensor,
+            expert_ids: &Tensor,
+            weights: &Tensor,
+            gate_softcap: f32,
+            up_softcap: f32,
+            inter_buf: &mut Tensor,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let t = x.shape.dim(0)? as u32;
+            let hidden = x.shape.dim(1)? as u32;
+            let top_k = expert_ids.shape.dim(1)? as u32;
+            let inter = inter_buf.shape.dim(1)? as u32;
+            let total_slots = t * top_k;
+            if total_slots == 0 {
+                return Ok(());
+            }
+            let (xp, w13q, w13s, w13e, w2q, w2s, w2e, eidp, wtp, ip, op) = (
+                cuda_ptr(x)?,
+                cuda_ptr(w13_qdata)?,
+                cuda_ptr(w13_scales)?,
+                cuda_ptr(w13_expert_scales)?,
+                cuda_ptr(w2_qdata)?,
+                cuda_ptr(w2_scales)?,
+                cuda_ptr(w2_expert_scales)?,
+                cuda_ptr(expert_ids)?,
+                cuda_ptr(weights)?,
+                cuda_ptr(inter_buf)?,
+                cuda_ptr(out)?,
+            );
+            let (xdt, idt, odt) = (
+                dtype_code(x.dtype)?,
+                dtype_code(inter_buf.dtype)?,
+                dtype_code(out.dtype)?,
+            );
+            let f1 = self.rt.func("inkling2_moe_nvfp4_gate_up_swiglu_kernel")?;
+            let cfg1 = LaunchConfig {
+                grid_dim: (inter.div_ceil(4), total_slots, 1),
+                block_dim: (32, 4, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f1)
+                    .arg(&xp)
+                    .arg(&w13q)
+                    .arg(&w13s)
+                    .arg(&w13e)
+                    .arg(&eidp)
+                    .arg(&ip)
+                    .arg(&t)
+                    .arg(&top_k)
+                    .arg(&inter)
+                    .arg(&hidden)
+                    .arg(&gate_softcap)
+                    .arg(&up_softcap)
+                    .arg(&xdt)
+                    .arg(&idt)
+                    .launch(cfg1)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda inkling2_moe_nvfp4 s1: {e:?}")))?;
+
+            let f2 = self.rt.func("inkling2_moe_nvfp4_down_reduce_kernel")?;
+            let cfg2 = LaunchConfig {
+                grid_dim: (hidden, t, 1),
+                block_dim: (32, 8, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f2)
+                    .arg(&ip)
+                    .arg(&w2q)
+                    .arg(&w2s)
+                    .arg(&w2e)
+                    .arg(&eidp)
+                    .arg(&wtp)
+                    .arg(&op)
+                    .arg(&t)
+                    .arg(&top_k)
+                    .arg(&hidden)
+                    .arg(&inter)
+                    .arg(&idt)
+                    .arg(&odt)
+                    .launch(cfg2)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda inkling2_moe_nvfp4 s2: {e:?}")))?;
+            Ok(())
+        }
+
+        fn inkling2_moe_mxfp8(
+            &self,
+            x: &Tensor,
+            w13_fp8: &Tensor,
+            w13_scales: &Tensor,
+            w2_fp8: &Tensor,
+            w2_scales: &Tensor,
+            expert_ids: &Tensor,
+            weights: &Tensor,
+            gate_softcap: f32,
+            up_softcap: f32,
+            inter_buf: &mut Tensor,
+            out: &mut Tensor,
+        ) -> Result<()> {
+            let t = x.shape.dim(0)? as u32;
+            let hidden = x.shape.dim(1)? as u32;
+            let top_k = expert_ids.shape.dim(1)? as u32;
+            let inter = inter_buf.shape.dim(1)? as u32;
+            let total_slots = t * top_k;
+            if total_slots == 0 {
+                return Ok(());
+            }
+            let (xp, w13f, w13s, w2f, w2s, eidp, wtp, ip, op) = (
+                cuda_ptr(x)?,
+                cuda_ptr(w13_fp8)?,
+                cuda_ptr(w13_scales)?,
+                cuda_ptr(w2_fp8)?,
+                cuda_ptr(w2_scales)?,
+                cuda_ptr(expert_ids)?,
+                cuda_ptr(weights)?,
+                cuda_ptr(inter_buf)?,
+                cuda_ptr(out)?,
+            );
+            let (xdt, idt, odt) = (
+                dtype_code(x.dtype)?,
+                dtype_code(inter_buf.dtype)?,
+                dtype_code(out.dtype)?,
+            );
+            let f1 = self.rt.func("inkling2_moe_mxfp8_gate_up_swiglu_kernel")?;
+            let cfg1 = LaunchConfig {
+                grid_dim: (inter.div_ceil(4), total_slots, 1),
+                block_dim: (32, 4, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f1)
+                    .arg(&xp)
+                    .arg(&w13f)
+                    .arg(&w13s)
+                    .arg(&eidp)
+                    .arg(&ip)
+                    .arg(&t)
+                    .arg(&top_k)
+                    .arg(&inter)
+                    .arg(&hidden)
+                    .arg(&gate_softcap)
+                    .arg(&up_softcap)
+                    .arg(&xdt)
+                    .arg(&idt)
+                    .launch(cfg1)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda inkling2_moe_mxfp8 s1: {e:?}")))?;
+
+            let f2 = self.rt.func("inkling2_moe_mxfp8_down_reduce_kernel")?;
+            let cfg2 = LaunchConfig {
+                grid_dim: (hidden, t, 1),
+                block_dim: (32, 8, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f2)
+                    .arg(&ip)
+                    .arg(&w2f)
+                    .arg(&w2s)
+                    .arg(&eidp)
+                    .arg(&wtp)
+                    .arg(&op)
+                    .arg(&t)
+                    .arg(&top_k)
+                    .arg(&hidden)
+                    .arg(&inter)
+                    .arg(&idt)
+                    .arg(&odt)
+                    .launch(cfg2)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda inkling2_moe_mxfp8 s2: {e:?}")))?;
+            Ok(())
+        }
+
+        fn softcap_inplace(&self, x: &mut Tensor, cap: f32) -> Result<()> {
+            let n = x.numel();
+            if n == 0 {
+                return Ok(());
+            }
+            let xp = cuda_ptr(x)?;
+            let xdt = dtype_code(x.dtype)?;
+            let nu = n as u32;
+            let f = self.rt.func("softcap_inplace_kernel")?;
+            let cfg = LaunchConfig {
+                grid_dim: (nu.div_ceil(256), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.rt
+                    .stream
+                    .launch_builder(&f)
+                    .arg(&xp)
+                    .arg(&nu)
+                    .arg(&cap)
+                    .arg(&xdt)
+                    .launch(cfg)
+            }
+            .map_err(|e| RinferError::BackendError(format!("cuda softcap_inplace: {e:?}")))?;
+            Ok(())
+        }
     }
 }
 

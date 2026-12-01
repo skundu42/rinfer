@@ -1,6 +1,7 @@
 pub mod allocator;
 pub mod attention;
 pub mod gemm;
+pub mod inkling2;
 pub mod ops;
 pub mod quant;
 pub mod vision_ops;
@@ -940,5 +941,231 @@ impl ComputeBackend for CpuBackend {
         dst_slots: &[i32],
     ) -> Result<()> {
         attention::compact_kv_slots(k_caches, v_caches, src_slots, dst_slots)
+    }
+
+    fn inkling2_l2_clip_scale(
+        &self,
+        x: &mut Tensor,
+        scale: Option<&Tensor>,
+        positions: Option<&Tensor>,
+        threshold: f32,
+        log_alpha: f32,
+        log_n_floor: f32,
+    ) -> Result<()> {
+        inkling2::l2_clip_scale(x, scale, positions, threshold, log_alpha, log_n_floor)
+    }
+
+    fn inkling2_unweighted_rmsnorm(
+        &self,
+        x: &Tensor,
+        eps: f32,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        inkling2::unweighted_rmsnorm(x, eps, out)
+    }
+
+    fn inkling2_sconv_static(
+        &self,
+        x: &Tensor,
+        weight: &Tensor,
+        conv_pool: &mut Tensor,
+        seq_slots: &Tensor,
+        query_start_loc: Option<&Tensor>,
+        num_seqs: usize,
+        kernel_size: usize,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        inkling2::sconv_static(
+            x,
+            weight,
+            conv_pool,
+            seq_slots,
+            query_start_loc,
+            num_seqs,
+            kernel_size,
+            out,
+        )
+    }
+
+    fn inkling2_sconv_dynamic(
+        &self,
+        x: &Tensor,
+        static_w: &Tensor,
+        dyn_w: &Tensor,
+        conv_pool: &mut Tensor,
+        seq_slots: &Tensor,
+        query_start_loc: Option<&Tensor>,
+        num_seqs: usize,
+        num_heads: usize,
+        kernel_size: usize,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        inkling2::sconv_dynamic(
+            x,
+            static_w,
+            dyn_w,
+            conv_pool,
+            seq_slots,
+            query_start_loc,
+            num_seqs,
+            num_heads,
+            kernel_size,
+            out,
+        )
+    }
+
+    fn inkling2_attn_res_mix(
+        &self,
+        states: &[&Tensor],
+        queries: &Tensor,
+        eps: f32,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        inkling2::attn_res_mix(states, queries, eps, out)
+    }
+
+    fn inkling2_message_gate(
+        &self,
+        hidden: &Tensor,
+        message: &Tensor,
+        forget_pre: &Tensor,
+        gain_pre: &Tensor,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        inkling2::message_gate(hidden, message, forget_pre, gain_pre, out)
+    }
+
+    fn inkling2_sigmoid_mul(&self, a: &Tensor, gate: &Tensor, out: &mut Tensor) -> Result<()> {
+        inkling2::sigmoid_mul(a, gate, out)
+    }
+
+    fn inkling2_paged_attention_decode(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        block_tables: &Tensor,
+        context_lens: &Tensor,
+        rel_states: &Tensor,
+        rel_proj_t: &Tensor,
+        sinks: &Tensor,
+        scale: f32,
+        sliding_window: Option<usize>,
+        kv_scale: Option<(f32, f32)>,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        inkling2::paged_attention_decode(
+            q,
+            k_cache,
+            v_cache,
+            block_tables,
+            context_lens,
+            rel_states,
+            rel_proj_t,
+            sinks,
+            scale,
+            sliding_window,
+            kv_scale,
+            out,
+        )
+    }
+
+    fn inkling2_paged_attention_prefill(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        block_tables: &Tensor,
+        query_start_loc: &Tensor,
+        seq_lens: &Tensor,
+        rel_states: &Tensor,
+        rel_proj_t: &Tensor,
+        sinks: &Tensor,
+        scale: f32,
+        sliding_window: Option<usize>,
+        kv_scale: Option<(f32, f32)>,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        inkling2::paged_attention_prefill(
+            q,
+            k_cache,
+            v_cache,
+            block_tables,
+            query_start_loc,
+            seq_lens,
+            rel_states,
+            rel_proj_t,
+            sinks,
+            scale,
+            sliding_window,
+            kv_scale,
+            out,
+        )
+    }
+
+    fn inkling2_moe_nvfp4(
+        &self,
+        x: &Tensor,
+        w13_qdata: &Tensor,
+        w13_scales: &Tensor,
+        w13_expert_scales: &Tensor,
+        w2_qdata: &Tensor,
+        w2_scales: &Tensor,
+        w2_expert_scales: &Tensor,
+        expert_ids: &Tensor,
+        weights: &Tensor,
+        gate_softcap: f32,
+        up_softcap: f32,
+        inter_buf: &mut Tensor,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        inkling2::moe_nvfp4(
+            x,
+            w13_qdata,
+            w13_scales,
+            w13_expert_scales,
+            w2_qdata,
+            w2_scales,
+            w2_expert_scales,
+            expert_ids,
+            weights,
+            gate_softcap,
+            up_softcap,
+            inter_buf,
+            out,
+        )
+    }
+
+    fn inkling2_moe_mxfp8(
+        &self,
+        x: &Tensor,
+        w13_fp8: &Tensor,
+        w13_scales: &Tensor,
+        w2_fp8: &Tensor,
+        w2_scales: &Tensor,
+        expert_ids: &Tensor,
+        weights: &Tensor,
+        gate_softcap: f32,
+        up_softcap: f32,
+        inter_buf: &mut Tensor,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        inkling2::moe_mxfp8(
+            x,
+            w13_fp8,
+            w13_scales,
+            w2_fp8,
+            w2_scales,
+            expert_ids,
+            weights,
+            gate_softcap,
+            up_softcap,
+            inter_buf,
+            out,
+        )
+    }
+
+    fn softcap_inplace(&self, x: &mut Tensor, cap: f32) -> Result<()> {
+        inkling2::softcap_inplace(x, cap)
     }
 }
