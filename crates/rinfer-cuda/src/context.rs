@@ -185,6 +185,7 @@ mod cuda_ctx {
     pub struct Fp8AWorkspace {
         pub a_q: CudaSlice<u8>,
         pub a_scales: CudaSlice<u8>,
+        pub a_scales_t: CudaSlice<u8>,
         pub q_cap: usize,
         pub sc_cap: usize,
     }
@@ -192,11 +193,15 @@ mod cuda_ctx {
     pub struct CudaRuntime {
         pub device_id: DeviceId,
         pub sm_version: i32,
+        pub num_sms: u32,
+        pub has_sm90a: bool,
         pub ctx: Arc<DriverCtx>,
         pub stream: Arc<CudaStream>,
         pub d2h_stream: Arc<CudaStream>,
         pub blas: CudaBlas,
         pub lt_gemm_cache: Mutex<HashMap<(i32, usize, usize, usize), CachedLtGemmPlan>>,
+        pub lt_fp8_b128_cache: Mutex<HashMap<(i32, usize, usize, usize), CachedLtGemmPlan>>,
+        pub lt_fp8_b128_supported: AtomicBool,
         pub cublaslt_handle: cublaslt::sys::cublasLtHandle_t,
         pub cublaslt_workspace: Mutex<CudaSlice<u8>>,
         pub attn_split_out: Mutex<CudaSlice<u8>>,
@@ -225,6 +230,7 @@ mod cuda_ctx {
     impl Drop for CudaRuntime {
         fn drop(&mut self) {
             self.lt_gemm_cache.lock().clear();
+            self.lt_fp8_b128_cache.lock().clear();
             if !self.cublaslt_handle.is_null() {
                 let h = std::mem::replace(&mut self.cublaslt_handle, std::ptr::null_mut());
                 unsafe {
@@ -262,12 +268,13 @@ mod cuda_ctx {
         ctx: &Arc<DriverCtx>,
         cu_src: &str,
         sm_version: i32,
+        arch_override: Option<&'static str>,
     ) -> Result<Arc<CudaModule>> {
         // Inline common.cuh so NVRTC needs zero external include paths
         let combined = cu_src.replace("#include \"common.cuh\"", COMMON_CUH);
         let opts = CompileOptions {
             use_fast_math: Some(true),
-            arch: nvrtc_arch_for_sm(sm_version),
+            arch: arch_override.or_else(|| nvrtc_arch_for_sm(sm_version)),
             ..Default::default()
         };
         let ptx: Ptx = compile_ptx_with_opts(combined, opts)
@@ -293,6 +300,10 @@ mod cuda_ctx {
                 .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
                 .unwrap_or(0);
             let sm_version = major * 10 + minor;
+            let num_sms = ctx
+                .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+                .unwrap_or(if sm_version >= 90 { 132 } else { 68 })
+                .max(1) as u32;
 
             let stream = ctx
                 .new_stream()
@@ -332,13 +343,42 @@ mod cuda_ctx {
             let fp8_a_scales = stream
                 .alloc_zeros::<u8>(fp8_a_sc_cap * std::mem::size_of::<f32>())
                 .map_err(|e| RinferError::OutOfMemory(format!("CUDA fp8_a_scales: {e:?}")))?;
+            let fp8_a_scales_t = stream
+                .alloc_zeros::<u8>(fp8_a_sc_cap * std::mem::size_of::<f32>())
+                .map_err(|e| RinferError::OutOfMemory(format!("CUDA fp8_a_scales_t: {e:?}")))?;
 
-            let modules = vec![
-                compile_or_load_ptx(&ctx, GEMV_QUANT_CU, sm_version)?,
-                compile_or_load_ptx(&ctx, PAGED_ATTN_CU, sm_version)?,
-                compile_or_load_ptx(&ctx, ELEMENTWISE_CU, sm_version)?,
-                compile_or_load_ptx(&ctx, INKLING2_CU, sm_version)?,
-            ];
+            let (has_sm90a, modules) = if sm_version == 90 {
+                match compile_or_load_ptx(&ctx, GEMV_QUANT_CU, sm_version, Some("sm_90a")) {
+                    Ok(gemv_mod) => (
+                        true,
+                        vec![
+                            gemv_mod,
+                            compile_or_load_ptx(&ctx, PAGED_ATTN_CU, sm_version, Some("sm_90a"))?,
+                            compile_or_load_ptx(&ctx, ELEMENTWISE_CU, sm_version, Some("sm_90a"))?,
+                            compile_or_load_ptx(&ctx, INKLING2_CU, sm_version, Some("sm_90a"))?,
+                        ],
+                    ),
+                    Err(_) => (
+                        false,
+                        vec![
+                            compile_or_load_ptx(&ctx, GEMV_QUANT_CU, sm_version, None)?,
+                            compile_or_load_ptx(&ctx, PAGED_ATTN_CU, sm_version, None)?,
+                            compile_or_load_ptx(&ctx, ELEMENTWISE_CU, sm_version, None)?,
+                            compile_or_load_ptx(&ctx, INKLING2_CU, sm_version, None)?,
+                        ],
+                    ),
+                }
+            } else {
+                (
+                    false,
+                    vec![
+                        compile_or_load_ptx(&ctx, GEMV_QUANT_CU, sm_version, None)?,
+                        compile_or_load_ptx(&ctx, PAGED_ATTN_CU, sm_version, None)?,
+                        compile_or_load_ptx(&ctx, ELEMENTWISE_CU, sm_version, None)?,
+                        compile_or_load_ptx(&ctx, INKLING2_CU, sm_version, None)?,
+                    ],
+                )
+            };
 
             let total = ctx.total_mem().unwrap_or(8 * 1024 * 1024 * 1024);
             let pool_budget = (total / 8).clamp(256 * 1024 * 1024, 2 * 1024 * 1024 * 1024);
@@ -355,11 +395,15 @@ mod cuda_ctx {
             Ok(Self {
                 device_id: DeviceId::Cuda(ordinal),
                 sm_version,
+                num_sms,
+                has_sm90a,
                 ctx,
                 stream,
                 d2h_stream,
                 blas,
                 lt_gemm_cache: Mutex::new(HashMap::new()),
+                lt_fp8_b128_cache: Mutex::new(HashMap::new()),
+                lt_fp8_b128_supported: AtomicBool::new(true),
                 cublaslt_handle,
                 cublaslt_workspace: Mutex::new(cublaslt_workspace),
                 attn_split_out: Mutex::new(attn_split_out),
@@ -375,6 +419,7 @@ mod cuda_ctx {
                 fp8_a_ws: Mutex::new(Fp8AWorkspace {
                     a_q: fp8_a_q,
                     a_scales: fp8_a_scales,
+                    a_scales_t: fp8_a_scales_t,
                     q_cap: fp8_a_q_cap,
                     sc_cap: fp8_a_sc_cap,
                 }),
@@ -609,7 +654,12 @@ mod cuda_ctx {
                         .stream
                         .alloc_zeros::<u8>(new_sc_cap * std::mem::size_of::<f32>())
                         .map_err(|e| RinferError::OutOfMemory(format!("CUDA fp8_a_scales: {e:?}")))?;
+                    let buf_t = self
+                        .stream
+                        .alloc_zeros::<u8>(new_sc_cap * std::mem::size_of::<f32>())
+                        .map_err(|e| RinferError::OutOfMemory(format!("CUDA fp8_a_scales_t: {e:?}")))?;
                     guard.a_scales = buf;
+                    guard.a_scales_t = buf_t;
                     guard.sc_cap = new_sc_cap;
                 }
             }

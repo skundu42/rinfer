@@ -295,19 +295,12 @@ struct Inkling2Scratchpad {
     residual_f32: Tensor,
 
     attn_res_1: Tensor,
-    attn_res_3: Tensor,
     msg_out_4: Tensor,
 
     q_gate_f32: Tensor,
-    k_gate_f32: Tensor,
-    v_gate_f32: Tensor,
-    mlp_gate_f32: Tensor,
     q_res_dt: Tensor,
     k_res_dt: Tensor,
     v_res_dt: Tensor,
-
-    mg_cat: Tensor,
-    mg_down: Tensor,
 
     q_in: Tensor,
     k_in: Tensor,
@@ -410,17 +403,11 @@ impl Inkling2Scratchpad {
             prev_blocks,
             residual_f32: backend.alloc(Shape::new(&[cap_t, h])?, DType::F32)?,
             attn_res_1: backend.alloc(Shape::new(&[cap_t, h])?, DType::F32)?,
-            attn_res_3: backend.alloc(Shape::new(&[3 * cap_t, h])?, DType::F32)?,
             msg_out_4: backend.alloc(Shape::new(&[4 * cap_t, h])?, DType::F32)?,
             q_gate_f32: backend.alloc(Shape::new(&[cap_t, h])?, DType::F32)?,
-            k_gate_f32: backend.alloc(Shape::new(&[cap_t, h])?, DType::F32)?,
-            v_gate_f32: backend.alloc(Shape::new(&[cap_t, h])?, DType::F32)?,
-            mlp_gate_f32: backend.alloc(Shape::new(&[cap_t, h])?, DType::F32)?,
             q_res_dt: backend.alloc(Shape::new(&[cap_t, h])?, dt)?,
             k_res_dt: backend.alloc(Shape::new(&[cap_t, h])?, dt)?,
             v_res_dt: backend.alloc(Shape::new(&[cap_t, h])?, dt)?,
-            mg_cat: backend.alloc(Shape::new(&[3 * cap_t, 2 * h])?, DType::F32)?,
-            mg_down: backend.alloc(Shape::new(&[3 * cap_t, ic.loop_gate_rank])?, DType::F32)?,
             q_in: backend.alloc(Shape::new(&[cap_t, h])?, dt)?,
             k_in: backend.alloc(Shape::new(&[cap_t, h])?, dt)?,
             v_in: backend.alloc(Shape::new(&[cap_t, h])?, dt)?,
@@ -1236,62 +1223,6 @@ impl Inkling2LoopModel {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn apply_message_gate(
-        backend: &dyn ComputeBackend,
-        h_f32: &Tensor,
-        msg_f32: &Tensor,
-        gate: &Inkling2MessageGateWeights,
-        t: usize,
-        eps: f32,
-        mg_cat: &mut Tensor,
-        mg_down: &mut Tensor,
-        out_f32: &mut Tensor,
-    ) -> Result<()> {
-        let mut cat = mg_cat.slice_outer(0, t)?;
-        let mut down = mg_down.slice_outer(0, t)?;
-        backend.inkling2_dual_rmsnorm_concat(h_f32, msg_f32, eps, &mut cat)?;
-        backend.inkling2_message_gate_down(&cat, &gate.down_weight, &mut down)?;
-        backend.inkling2_fused_fg_message_gate(
-            h_f32,
-            msg_f32,
-            &down,
-            &gate.forget_weight,
-            &gate.gain_weight,
-            out_f32,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn apply_message_gate_3(
-        backend: &dyn ComputeBackend,
-        hs: [&Tensor; 3],
-        msgs: [&Tensor; 3],
-        gates: [&Inkling2MessageGateWeights; 3],
-        t: usize,
-        eps: f32,
-        mg_cat: &mut Tensor,
-        mg_down: &mut Tensor,
-        outs: &mut [&mut Tensor; 3],
-    ) -> Result<()> {
-        let mut cat = mg_cat.slice_outer(0, 3 * t)?;
-        let mut down = mg_down.slice_outer(0, 3 * t)?;
-        backend.inkling2_dual_rmsnorm_concat_3(hs, msgs, eps, &mut cat)?;
-        backend.inkling2_message_gate_down_3(
-            &cat,
-            [&gates[0].down_weight, &gates[1].down_weight, &gates[2].down_weight],
-            &mut down,
-        )?;
-        backend.inkling2_fused_fg_message_gate_3(
-            hs,
-            msgs,
-            &down,
-            [&gates[0].forget_weight, &gates[1].forget_weight, &gates[2].forget_weight],
-            [&gates[0].gain_weight, &gates[1].gain_weight, &gates[2].gain_weight],
-            outs,
-        )
-    }
-
     #[inline]
     fn prof_mark(
         prof: &mut Option<Ink2Profiler>,
@@ -1362,7 +1293,24 @@ impl Inkling2LoopModel {
                 _ => unreachable!(),
             };
             let ctrls_opt = layer.controllers.as_ref().filter(|_| has_msg);
-            if let (Some(ref aq), None) = (&layer.attn_res_query, ctrls_opt) {
+            if let Some(ctrls) = ctrls_opt {
+                let mut states: Vec<&Tensor> = block_slices.iter().collect();
+                states.push(&hidden_t);
+                let q_opt = layer.attn_res_query.as_ref();
+                let in_states: &[&Tensor] = if q_opt.is_some() { &states } else { &[&hidden_t] };
+                b.inkling2_attn_res_msg_gate_rmsnorm(
+                    in_states,
+                    q_opt,
+                    q_opt.is_some(),
+                    &[msg_q.as_ref().unwrap(), msg_k.as_ref().unwrap(), msg_v.as_ref().unwrap()],
+                    &[&ctrls.q_gate.down_weight, &ctrls.k_gate.down_weight, &ctrls.v_gate.down_weight],
+                    &[&ctrls.q_gate.forget_weight, &ctrls.k_gate.forget_weight, &ctrls.v_gate.forget_weight],
+                    &[&ctrls.q_gate.gain_weight, &ctrls.k_gate.gain_weight, &ctrls.v_gate.gain_weight],
+                    &[norm_w, norm_w, norm_w],
+                    eps,
+                    &mut [&mut q_in_t, &mut k_in_t, &mut v_in_t],
+                )?;
+            } else if let Some(ref aq) = layer.attn_res_query {
                 let mut states: Vec<&Tensor> = block_slices.iter().collect();
                 states.push(&hidden_t);
                 b.inkling2_attn_res_mix_rmsnorm(
@@ -1373,42 +1321,9 @@ impl Inkling2LoopModel {
                     &mut [&mut q_in_t],
                 )?;
             } else {
-                let res_view = if let Some(ref aq) = layer.attn_res_query {
-                    let mut states: Vec<&Tensor> = block_slices.iter().collect();
-                    states.push(&hidden_t);
-                    let mut ar1 = sp.attn_res_1.slice_outer(0, t)?.view_reshape(&[1, t, h])?;
-                    b.inkling2_attn_res_mix(&states, aq, eps, &mut ar1)?;
-                    ar1.slice_outer(0, 1)?.view_reshape(&[t, h])?
-                } else {
-                    let mut f = sp.q_gate_f32.slice_outer(0, t)?;
-                    b.cast_dtype(&hidden_t, &mut f)?;
-                    f
-                };
-                if let Some(ctrls) = ctrls_opt {
-                    let mut qf = sp.k_gate_f32.slice_outer(0, t)?;
-                    let mut kf = sp.v_gate_f32.slice_outer(0, t)?;
-                    let mut vf = sp.mlp_gate_f32.slice_outer(0, t)?;
-                    Self::apply_message_gate_3(
-                        b,
-                        [&res_view, &res_view, &res_view],
-                        [msg_q.as_ref().unwrap(), msg_k.as_ref().unwrap(), msg_v.as_ref().unwrap()],
-                        [&ctrls.q_gate, &ctrls.k_gate, &ctrls.v_gate],
-                        t,
-                        eps,
-                        &mut sp.mg_cat,
-                        &mut sp.mg_down,
-                        &mut [&mut qf, &mut kf, &mut vf],
-                    )?;
-                    b.inkling2_rmsnorm_3(
-                        [&qf, &kf, &vf],
-                        [norm_w, norm_w, norm_w],
-                        eps,
-                        0.0,
-                        &mut [&mut q_in_t, &mut k_in_t, &mut v_in_t],
-                    )?;
-                } else {
-                    b.rmsnorm(&res_view, norm_w, eps, 0.0, &mut q_in_t)?;
-                }
+                let mut res_view = sp.q_gate_f32.slice_outer(0, t)?;
+                b.cast_dtype(&hidden_t, &mut res_view)?;
+                b.rmsnorm(&res_view, norm_w, eps, 0.0, &mut q_in_t)?;
             }
         } else {
             let (qn, kn, vn) = match &layer.attn_norm {
@@ -1416,7 +1331,24 @@ impl Inkling2LoopModel {
                 _ => unreachable!(),
             };
             let ctrls_opt = layer.controllers.as_ref().filter(|_| has_msg);
-            if let (Some(ref aq), None) = (&layer.attn_res_query, ctrls_opt) {
+            if let Some(ctrls) = ctrls_opt {
+                let mut states: Vec<&Tensor> = block_slices.iter().collect();
+                states.push(&hidden_t);
+                let q_opt = layer.attn_res_query.as_ref();
+                let in_states: &[&Tensor] = if q_opt.is_some() { &states } else { &[&hidden_t] };
+                b.inkling2_attn_res_msg_gate_rmsnorm(
+                    in_states,
+                    q_opt,
+                    false,
+                    &[msg_q.as_ref().unwrap(), msg_k.as_ref().unwrap(), msg_v.as_ref().unwrap()],
+                    &[&ctrls.q_gate.down_weight, &ctrls.k_gate.down_weight, &ctrls.v_gate.down_weight],
+                    &[&ctrls.q_gate.forget_weight, &ctrls.k_gate.forget_weight, &ctrls.v_gate.forget_weight],
+                    &[&ctrls.q_gate.gain_weight, &ctrls.k_gate.gain_weight, &ctrls.v_gate.gain_weight],
+                    &[qn, kn, vn],
+                    eps,
+                    &mut [&mut q_in_t, &mut k_in_t, &mut v_in_t],
+                )?;
+            } else if let Some(ref aq) = layer.attn_res_query {
                 let mut states: Vec<&Tensor> = block_slices.iter().collect();
                 states.push(&hidden_t);
                 b.inkling2_attn_res_mix_rmsnorm(
@@ -1427,52 +1359,15 @@ impl Inkling2LoopModel {
                     &mut [&mut q_in_t, &mut k_in_t, &mut v_in_t],
                 )?;
             } else {
-                let (qh, kh, vh) = if let Some(ref aq) = layer.attn_res_query {
-                    let mut states: Vec<&Tensor> = block_slices.iter().collect();
-                    states.push(&hidden_t);
-                    let mut ar3 = sp.attn_res_3.slice_outer(0, 3 * t)?.view_reshape(&[3, t, h])?;
-                    b.inkling2_attn_res_mix(&states, aq, eps, &mut ar3)?;
-                    (
-                        ar3.slice_outer(0, 1)?.view_reshape(&[t, h])?,
-                        ar3.slice_outer(1, 2)?.view_reshape(&[t, h])?,
-                        ar3.slice_outer(2, 3)?.view_reshape(&[t, h])?,
-                    )
-                } else {
-                    let mut f0 = sp.q_res_dt.slice_outer(0, t)?;
-                    let mut f1 = sp.k_res_dt.slice_outer(0, t)?;
-                    let mut f2 = sp.v_res_dt.slice_outer(0, t)?;
-                    b.copy_tensor(&hidden_t, &mut f0)?;
-                    b.copy_tensor(&hidden_t, &mut f1)?;
-                    b.copy_tensor(&hidden_t, &mut f2)?;
-                    (f0, f1, f2)
-                };
-                if let Some(ctrls) = ctrls_opt {
-                    let mut qf = sp.q_gate_f32.slice_outer(0, t)?;
-                    let mut kf = sp.k_gate_f32.slice_outer(0, t)?;
-                    let mut vf = sp.v_gate_f32.slice_outer(0, t)?;
-                    Self::apply_message_gate_3(
-                        b,
-                        [&qh, &kh, &vh],
-                        [msg_q.as_ref().unwrap(), msg_k.as_ref().unwrap(), msg_v.as_ref().unwrap()],
-                        [&ctrls.q_gate, &ctrls.k_gate, &ctrls.v_gate],
-                        t,
-                        eps,
-                        &mut sp.mg_cat,
-                        &mut sp.mg_down,
-                        &mut [&mut qf, &mut kf, &mut vf],
-                    )?;
-                    b.inkling2_rmsnorm_3(
-                        [&qf, &kf, &vf],
-                        [qn, kn, vn],
-                        eps,
-                        0.0,
-                        &mut [&mut q_in_t, &mut k_in_t, &mut v_in_t],
-                    )?;
-                } else {
-                    b.rmsnorm(&qh, qn, eps, 0.0, &mut q_in_t)?;
-                    b.rmsnorm(&kh, kn, eps, 0.0, &mut k_in_t)?;
-                    b.rmsnorm(&vh, vn, eps, 0.0, &mut v_in_t)?;
-                }
+                let mut f0 = sp.q_res_dt.slice_outer(0, t)?;
+                let mut f1 = sp.k_res_dt.slice_outer(0, t)?;
+                let mut f2 = sp.v_res_dt.slice_outer(0, t)?;
+                b.copy_tensor(&hidden_t, &mut f0)?;
+                b.copy_tensor(&hidden_t, &mut f1)?;
+                b.copy_tensor(&hidden_t, &mut f2)?;
+                b.rmsnorm(&f0, qn, eps, 0.0, &mut q_in_t)?;
+                b.rmsnorm(&f1, kn, eps, 0.0, &mut k_in_t)?;
+                b.rmsnorm(&f2, vn, eps, 0.0, &mut v_in_t)?;
             }
         }
         Self::prof_mark(prof, b, Ink2Stage::AttnRes)?;
@@ -1507,88 +1402,6 @@ impl Inkling2LoopModel {
         let q_heads_t = q_proj_t.view_reshape(&[t, layer.num_heads, layer.head_dim])?;
         let rel_heads = rel_t.view_reshape(&[t, layer.num_heads, self.icfg.d_rel])?;
 
-        // Helper closure to run sconv (static or dynamic) for ragged prefill + decode
-        let run_kv_sconv = |in_hidden: &Tensor,
-                            proj_t: &Tensor,
-                            sc: &Inkling2ShortConvWeights,
-                            pool_t: &mut Tensor,
-                            dyn_buf: &mut Tensor,
-                            out_t: &mut Tensor|
-         -> Result<()> {
-            match sc {
-                Inkling2ShortConvWeights::Static { weight } => {
-                    if p_toks > 0 {
-                        let px = proj_t.slice_outer(0, p_toks)?;
-                        let mut po = out_t.slice_outer(0, p_toks)?;
-                        b.inkling2_sconv_static(
-                            &px,
-                            weight,
-                            pool_t,
-                            p_cslots_t.unwrap(),
-                            Some(p_qsl_t.unwrap()),
-                            p_seqs,
-                            k_sz,
-                            &mut po,
-                        )?;
-                    }
-                    if d_seqs > 0 {
-                        let dx = proj_t.slice_outer(p_toks, t)?;
-                        let mut do_t = out_t.slice_outer(p_toks, t)?;
-                        b.inkling2_sconv_static(
-                            &dx,
-                            weight,
-                            pool_t,
-                            d_cslots_t.unwrap(),
-                            None,
-                            d_seqs,
-                            k_sz,
-                            &mut do_t,
-                        )?;
-                    }
-                }
-                Inkling2ShortConvWeights::Dynamic { static_w, weight_proj } => {
-                    let mut dw = Self::view_prefix_2d(dyn_buf, t, layer.num_kv_heads * k_sz)?;
-                    b.matmul(in_hidden, weight_proj, &mut dw)?;
-                    let dw3 = dw.view_reshape(&[t, layer.num_kv_heads, k_sz])?;
-                    if p_toks > 0 {
-                        let px = proj_t.slice_outer(0, p_toks)?;
-                        let pdw = dw3.slice_outer(0, p_toks)?;
-                        let mut po = out_t.slice_outer(0, p_toks)?;
-                        b.inkling2_sconv_dynamic(
-                            &px,
-                            static_w,
-                            &pdw,
-                            pool_t,
-                            p_cslots_t.unwrap(),
-                            Some(p_qsl_t.unwrap()),
-                            p_seqs,
-                            layer.num_kv_heads,
-                            k_sz,
-                            &mut po,
-                        )?;
-                    }
-                    if d_seqs > 0 {
-                        let dx = proj_t.slice_outer(p_toks, t)?;
-                        let ddw = dw3.slice_outer(p_toks, t)?;
-                        let mut do_t = out_t.slice_outer(p_toks, t)?;
-                        b.inkling2_sconv_dynamic(
-                            &dx,
-                            static_w,
-                            &ddw,
-                            pool_t,
-                            d_cslots_t.unwrap(),
-                            None,
-                            d_seqs,
-                            layer.num_kv_heads,
-                            k_sz,
-                            &mut do_t,
-                        )?;
-                    }
-                }
-            }
-            Ok(())
-        };
-
         // K & V projections (fused matmul + split on sliding non-message; separate sliced weights on full/message)
         let mut k_proj_t = Self::view_prefix_2d(&sp.k_proj, t, kv_dim)?;
         let mut v_proj_t = Self::view_prefix_2d(&sp.v_proj, t, kv_dim)?;
@@ -1614,40 +1427,126 @@ impl Inkling2LoopModel {
             (&k_in_t, &v_in_t)
         };
         Self::prof_mark(prof, b, Ink2Stage::WqgrsWkv)?;
-        let mut k_conv_t = Self::view_prefix_2d(&sp.k_conv, t, kv_dim)?;
-        run_kv_sconv(
-            k_in_eff,
-            &k_proj_t,
-            &layer.k_sconv,
-            &mut conv_pool.k_pools[cache_layer_idx],
-            &mut sp.dyn_k_w,
-            &mut k_conv_t,
-        )?;
-        let k_heads_t = k_conv_t.view_reshape(&[t, layer.num_kv_heads, layer.head_dim])?;
-
-        let mut v_conv_t = Self::view_prefix_2d(&sp.v_conv, t, kv_dim)?;
-        run_kv_sconv(
-            v_in_eff,
-            &v_proj_t,
-            &layer.v_sconv,
-            &mut conv_pool.v_pools[cache_layer_idx],
-            &mut sp.dyn_v_w,
-            &mut v_conv_t,
-        )?;
-        Self::prof_mark(prof, b, Ink2Stage::Sconv)?;
-        let v_conv_heads = v_conv_t.view_reshape(&[t, layer.num_kv_heads, layer.head_dim])?;
-
-        // Fused K L2-clip + V unweighted RMSNorm + paged KV cache write
-        b.inkling2_kv_norm_and_cache(
-            &k_heads_t,
-            &v_conv_heads,
-            &mut kv_pool.k_caches[cache_layer_idx],
-            &mut kv_pool.v_caches[cache_layer_idx],
-            slot_mapping_t,
-            self.icfg.qk_l2_clip_threshold,
-            eps,
-            None,
-        )?;
+        let (k_dw_full, k_sw_ref) = match &layer.k_sconv {
+            Inkling2ShortConvWeights::Static { weight } => (None, weight),
+            Inkling2ShortConvWeights::Dynamic { static_w, weight_proj } => {
+                let mut dw = Self::view_prefix_2d(&sp.dyn_k_w, t, layer.num_kv_heads * k_sz)?;
+                b.matmul(k_in_eff, weight_proj, &mut dw)?;
+                (Some(dw.view_reshape(&[t, layer.num_kv_heads, k_sz])?), static_w)
+            }
+        };
+        let (v_dw_full, v_sw_ref) = match &layer.v_sconv {
+            Inkling2ShortConvWeights::Static { weight } => (None, weight),
+            Inkling2ShortConvWeights::Dynamic { static_w, weight_proj } => {
+                let mut dw = Self::view_prefix_2d(&sp.dyn_v_w, t, layer.num_kv_heads * k_sz)?;
+                b.matmul(v_in_eff, weight_proj, &mut dw)?;
+                (Some(dw.view_reshape(&[t, layer.num_kv_heads, k_sz])?), static_w)
+            }
+        };
+        if p_toks > 0 {
+            let px_k = k_proj_t.slice_outer(0, p_toks)?;
+            let px_v = v_proj_t.slice_outer(0, p_toks)?;
+            let mut k_conv_p = Self::view_prefix_2d(&sp.k_conv, p_toks, kv_dim)?;
+            let mut v_conv_p = Self::view_prefix_2d(&sp.v_conv, p_toks, kv_dim)?;
+            if let Some(ref kdw) = k_dw_full {
+                let pkdw = kdw.slice_outer(0, p_toks)?;
+                b.inkling2_sconv_dynamic(
+                    &px_k,
+                    k_sw_ref,
+                    &pkdw,
+                    &mut conv_pool.k_pools[cache_layer_idx],
+                    p_cslots_t.unwrap(),
+                    Some(p_qsl_t.unwrap()),
+                    p_seqs,
+                    layer.num_kv_heads,
+                    k_sz,
+                    &mut k_conv_p,
+                )?;
+            } else {
+                b.inkling2_sconv_static(
+                    &px_k,
+                    k_sw_ref,
+                    &mut conv_pool.k_pools[cache_layer_idx],
+                    p_cslots_t.unwrap(),
+                    Some(p_qsl_t.unwrap()),
+                    p_seqs,
+                    k_sz,
+                    &mut k_conv_p,
+                )?;
+            }
+            if let Some(ref vdw) = v_dw_full {
+                let pvdw = vdw.slice_outer(0, p_toks)?;
+                b.inkling2_sconv_dynamic(
+                    &px_v,
+                    v_sw_ref,
+                    &pvdw,
+                    &mut conv_pool.v_pools[cache_layer_idx],
+                    p_cslots_t.unwrap(),
+                    Some(p_qsl_t.unwrap()),
+                    p_seqs,
+                    layer.num_kv_heads,
+                    k_sz,
+                    &mut v_conv_p,
+                )?;
+            } else {
+                b.inkling2_sconv_static(
+                    &px_v,
+                    v_sw_ref,
+                    &mut conv_pool.v_pools[cache_layer_idx],
+                    p_cslots_t.unwrap(),
+                    Some(p_qsl_t.unwrap()),
+                    p_seqs,
+                    k_sz,
+                    &mut v_conv_p,
+                )?;
+            }
+            let pk_h = k_conv_p.view_reshape(&[p_toks, layer.num_kv_heads, layer.head_dim])?;
+            let pv_h = v_conv_p.view_reshape(&[p_toks, layer.num_kv_heads, layer.head_dim])?;
+            let p_slot_map = slot_mapping_t.slice_outer(0, p_toks)?;
+            b.inkling2_kv_norm_and_cache(
+                &pk_h,
+                &pv_h,
+                &mut kv_pool.k_caches[cache_layer_idx],
+                &mut kv_pool.v_caches[cache_layer_idx],
+                &p_slot_map,
+                self.icfg.qk_l2_clip_threshold,
+                eps,
+                None,
+            )?;
+        }
+        if d_seqs > 0 {
+            let dk_proj = k_proj_t.slice_outer(p_toks, t)?;
+            let dv_proj = v_proj_t.slice_outer(p_toks, t)?;
+            let k_dw_dec = match k_dw_full {
+                Some(ref dw) => Some(dw.slice_outer(p_toks, t)?),
+                None => None,
+            };
+            let v_dw_dec = match v_dw_full {
+                Some(ref dw) => Some(dw.slice_outer(p_toks, t)?),
+                None => None,
+            };
+            let d_slot_map = slot_mapping_t.slice_outer(p_toks, t)?;
+            b.inkling2_kv_sconv_norm_cache(
+                &dk_proj,
+                &dv_proj,
+                k_sw_ref,
+                k_dw_dec.as_ref(),
+                v_sw_ref,
+                v_dw_dec.as_ref(),
+                &mut conv_pool.k_pools[cache_layer_idx],
+                &mut conv_pool.v_pools[cache_layer_idx],
+                d_cslots_t.unwrap(),
+                &mut kv_pool.k_caches[cache_layer_idx],
+                &mut kv_pool.v_caches[cache_layer_idx],
+                &d_slot_map,
+                layer.num_kv_heads,
+                layer.head_dim,
+                k_sz,
+                self.icfg.qk_l2_clip_threshold,
+                eps,
+                None,
+            )?;
+        }
         Self::prof_mark(prof, b, Ink2Stage::KvCache)?;
 
         // Attention
@@ -1789,15 +1688,18 @@ impl Inkling2LoopModel {
             let mut states: Vec<&Tensor> = block_slices.iter().collect();
             states.push(&res_f32);
             if let Some(ref ctrls) = layer.controllers.as_ref().filter(|_| has_msg) {
-                let mut ar1 = sp.attn_res_1.slice_outer(0, t)?.view_reshape(&[1, t, h])?;
-                b.inkling2_attn_res_mix(&states, &layer.mlp_res_query, eps, &mut ar1)?;
-                let mlp_res_view = ar1.slice_outer(0, 1)?.view_reshape(&[t, h])?;
-                let mut mf = sp.mlp_gate_f32.slice_outer(0, t)?;
-                Self::apply_message_gate(
-                    b, &mlp_res_view, msg_m.as_ref().unwrap(), &ctrls.mlp_gate, t, eps,
-                    &mut sp.mg_cat, &mut sp.mg_down, &mut mf,
+                b.inkling2_attn_res_msg_gate_rmsnorm(
+                    &states,
+                    Some(&layer.mlp_res_query),
+                    false,
+                    &[msg_m.as_ref().unwrap()],
+                    &[&ctrls.mlp_gate.down_weight],
+                    &[&ctrls.mlp_gate.forget_weight],
+                    &[&ctrls.mlp_gate.gain_weight],
+                    &[&layer.mlp_norm],
+                    eps,
+                    &mut [&mut mlp_in_t],
                 )?;
-                b.rmsnorm(&mf, &layer.mlp_norm, eps, 0.0, &mut mlp_in_t)?;
             } else {
                 b.inkling2_attn_res_mix_rmsnorm(
                     &states,
@@ -3015,5 +2917,95 @@ mod tests {
                 assert!(d < 1e-4, "attn_res_mix_rmsnorm mismatch at {i}: {d}");
             }
         }
+
+        // 4. inkling2_attn_res_msg_gate_rmsnorm (Q=3 full, shared_res_q=true, and queries=None)
+        let mut amg_0 = cpu.alloc_zeros(Shape::new(&[t, h]).unwrap(), DType::BF16).unwrap();
+        let mut amg_1 = cpu.alloc_zeros(Shape::new(&[t, h]).unwrap(), DType::BF16).unwrap();
+        let mut amg_2 = cpu.alloc_zeros(Shape::new(&[t, h]).unwrap(), DType::BF16).unwrap();
+        cpu.inkling2_attn_res_msg_gate_rmsnorm(
+            &[&ht, &mt],
+            Some(&qt),
+            false,
+            &[&mt, &mt, &mt],
+            &[&dwt, &dwt, &dwt],
+            &[&fwt, &fwt, &fwt],
+            &[&gnwt, &gnwt, &gnwt],
+            &[&nwt, &nwt, &nwt],
+            1e-6,
+            &mut [&mut amg_0, &mut amg_1, &mut amg_2],
+        ).unwrap();
+        let mut ref_0 = cpu.alloc_zeros(Shape::new(&[t, h]).unwrap(), DType::BF16).unwrap();
+        let h_ar0 = ar3.slice_outer(0, 1).unwrap().view_reshape(&[t, h]).unwrap();
+        cpu.inkling2_message_gate_fused(&h_ar0, &mt, &dwt, &fwt, &gnwt, 1e-6, &mut mg_ref).unwrap();
+        cpu.rmsnorm(&mg_ref, &nwt, 1e-6, 0.0, &mut ref_0).unwrap();
+        let ab = cpu.copy_to_host(&amg_0).unwrap();
+        let rb = cpu.copy_to_host(&ref_0).unwrap();
+        for i in 0..t * h {
+            let d = (read_f32_elem(&ab, i, DType::BF16) - read_f32_elem(&rb, i, DType::BF16)).abs();
+            assert!(d < 1e-4, "attn_res_msg_gate_rmsnorm q=0 mismatch at {i}: {d}");
+        }
+
+        cpu.inkling2_attn_res_msg_gate_rmsnorm(
+            &[&ht],
+            None,
+            false,
+            &[&mt],
+            &[&dwt],
+            &[&fwt],
+            &[&gnwt],
+            &[&nwt],
+            1e-6,
+            &mut [&mut amg_0],
+        ).unwrap();
+        cpu.inkling2_message_gate_fused(&ht, &mt, &dwt, &fwt, &gnwt, 1e-6, &mut mg_ref).unwrap();
+        cpu.rmsnorm(&mg_ref, &nwt, 1e-6, 0.0, &mut ref_0).unwrap();
+        let ab = cpu.copy_to_host(&amg_0).unwrap();
+        let rb = cpu.copy_to_host(&ref_0).unwrap();
+        for i in 0..t * h {
+            let d = (read_f32_elem(&ab, i, DType::BF16) - read_f32_elem(&rb, i, DType::BF16)).abs();
+            assert!(d < 1e-4, "attn_res_msg_gate_rmsnorm queries=None mismatch at {i}: {d}");
+        }
+
+        // 5. inkling2_kv_sconv_norm_cache CPU fallback test
+        let kv_heads = 2usize;
+        let hd = 16usize;
+        let kv_dim = kv_heads * hd;
+        let k_sz = 4usize;
+        let hist = k_sz - 1;
+        let b_sz = 8usize;
+        let kp_v: Vec<f32> = (0..t * kv_dim).map(|i| ((i % 9) as f32 - 4.0) * 0.1).collect();
+        let vp_v: Vec<f32> = (0..t * kv_dim).map(|i| ((i % 7) as f32 - 3.0) * 0.1).collect();
+        let kw_v: Vec<f32> = (0..kv_dim * k_sz).map(|i| 0.1 + (i % 5) as f32 * 0.05).collect();
+        let kp_t = cpu.from_host_bytes(bytemuck::cast_slice(&kp_v), Shape::new(&[t, kv_dim]).unwrap(), DType::F32).unwrap();
+        let vp_t = cpu.from_host_bytes(bytemuck::cast_slice(&vp_v), Shape::new(&[t, kv_dim]).unwrap(), DType::F32).unwrap();
+        let kwt = cpu.from_host_bytes(bytemuck::cast_slice(&kw_v), Shape::new(&[kv_dim, k_sz]).unwrap(), DType::F32).unwrap();
+        let mut pool_k0 = cpu.alloc_zeros(Shape::new(&[t, kv_dim, hist]).unwrap(), DType::F32).unwrap();
+        let mut pool_v0 = cpu.alloc_zeros(Shape::new(&[t, kv_dim, hist]).unwrap(), DType::F32).unwrap();
+        let mut pool_k1 = cpu.alloc_zeros(Shape::new(&[t, kv_dim, hist]).unwrap(), DType::F32).unwrap();
+        let mut pool_v1 = cpu.alloc_zeros(Shape::new(&[t, kv_dim, hist]).unwrap(), DType::F32).unwrap();
+        let mut kc0 = cpu.alloc_zeros(Shape::new(&[2, kv_heads, b_sz, hd]).unwrap(), DType::BF16).unwrap();
+        let mut vc0 = cpu.alloc_zeros(Shape::new(&[2, kv_heads, b_sz, hd]).unwrap(), DType::BF16).unwrap();
+        let mut kc1 = cpu.alloc_zeros(Shape::new(&[2, kv_heads, b_sz, hd]).unwrap(), DType::BF16).unwrap();
+        let mut vc1 = cpu.alloc_zeros(Shape::new(&[2, kv_heads, b_sz, hd]).unwrap(), DType::BF16).unwrap();
+        let cslots = cpu.from_host_bytes(bytemuck::cast_slice(&[0u32, 1u32, 2u32]), Shape::new(&[t]).unwrap(), DType::U32).unwrap();
+        let smap = cpu.from_host_bytes(bytemuck::cast_slice(&[2i32, 10i32, 15i32]), Shape::new(&[t]).unwrap(), DType::I32).unwrap();
+
+        let mut kc_tmp = cpu.alloc_zeros(Shape::new(&[t, kv_dim]).unwrap(), DType::F32).unwrap();
+        let mut vc_tmp = cpu.alloc_zeros(Shape::new(&[t, kv_dim]).unwrap(), DType::F32).unwrap();
+        cpu.inkling2_sconv_static(&kp_t, &kwt, &mut pool_k0, &cslots, None, t, k_sz, &mut kc_tmp).unwrap();
+        cpu.inkling2_sconv_static(&vp_t, &kwt, &mut pool_v0, &cslots, None, t, k_sz, &mut vc_tmp).unwrap();
+        cpu.inkling2_kv_norm_and_cache(
+            &kc_tmp.view_reshape(&[t, kv_heads, hd]).unwrap(),
+            &vc_tmp.view_reshape(&[t, kv_heads, hd]).unwrap(),
+            &mut kc0, &mut vc0, &smap, 2.0, 1e-6, None,
+        ).unwrap();
+        cpu.inkling2_kv_sconv_norm_cache(
+            &kp_t, &vp_t, &kwt, None, &kwt, None,
+            &mut pool_k1, &mut pool_v1, &cslots,
+            &mut kc1, &mut vc1, &smap,
+            kv_heads, hd, k_sz, 2.0, 1e-6, None,
+        ).unwrap();
+        assert_eq!(cpu.copy_to_host(&kc0).unwrap(), cpu.copy_to_host(&kc1).unwrap());
+        assert_eq!(cpu.copy_to_host(&vc0).unwrap(), cpu.copy_to_host(&vc1).unwrap());
     }
 }

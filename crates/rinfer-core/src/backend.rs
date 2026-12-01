@@ -1191,6 +1191,162 @@ pub trait ComputeBackend: Send + Sync {
         ))
     }
 
+    /// Fully fused AttnRes (or pass-through S[0]) + per-stream MessageGate + weighted RMSNorm.
+    #[allow(clippy::too_many_arguments)]
+    fn inkling2_attn_res_msg_gate_rmsnorm(
+        &self,
+        states: &[&Tensor],
+        queries: Option<&Tensor>,
+        shared_res_q: bool,
+        msgs: &[&Tensor],
+        down_ws: &[&Tensor],
+        forget_ws: &[&Tensor],
+        gain_ws: &[&Tensor],
+        norm_ws: &[&Tensor],
+        eps: f32,
+        outs: &mut [&mut Tensor],
+    ) -> Result<()> {
+        let q = outs.len();
+        if q == 0 || msgs.len() != q || down_ws.len() != q || forget_ws.len() != q || gain_ws.len() != q || norm_ws.len() != q {
+            return Err(crate::error::RinferError::InvalidArgument(
+                "inkling2_attn_res_msg_gate_rmsnorm shape count mismatch".into(),
+            ));
+        }
+        let t = states[0].shape.dim(0)?;
+        let h = states[0].shape.dim(1)?;
+        if t == 0 || h == 0 {
+            return Ok(());
+        }
+        let ar_opt = if let Some(q_t) = queries {
+            let num_q = if shared_res_q { 1 } else { q };
+            let mut ar = self.alloc(Shape::new(&[num_q, t, h])?, DType::F32)?;
+            self.inkling2_attn_res_mix(states, q_t, eps, &mut ar)?;
+            Some(ar)
+        } else {
+            None
+        };
+        let rank = down_ws[0].shape.dim(0)?;
+        let mut cat = self.alloc(Shape::new(&[t, 2 * h])?, DType::F32)?;
+        let mut down = self.alloc(Shape::new(&[t, rank])?, DType::F32)?;
+        let mut gated = self.alloc(Shape::new(&[t, h])?, DType::F32)?;
+        for qi in 0..q {
+            let h_view = if let Some(ref ar) = ar_opt {
+                let slice_i = if shared_res_q { 0 } else { qi };
+                ar.slice_outer(slice_i, slice_i + 1)?.view_reshape(&[t, h])?
+            } else {
+                let mut f = self.alloc(Shape::new(&[t, h])?, DType::F32)?;
+                self.cast_dtype(states[0], &mut f)?;
+                f
+            };
+            self.inkling2_dual_rmsnorm_concat(&h_view, msgs[qi], eps, &mut cat)?;
+            self.inkling2_message_gate_down(&cat, down_ws[qi], &mut down)?;
+            self.inkling2_fused_fg_message_gate(
+                &h_view,
+                msgs[qi],
+                &down,
+                forget_ws[qi],
+                gain_ws[qi],
+                &mut gated,
+            )?;
+            self.rmsnorm(&gated, norm_ws[qi], eps, 0.0, outs[qi])?;
+        }
+        Ok(())
+    }
+
+    /// Fused decode K/V short convolution (static or dynamic) + K L2-clip + V RMSNorm + paged KV cache write.
+    #[allow(clippy::too_many_arguments)]
+    fn inkling2_kv_sconv_norm_cache(
+        &self,
+        k_proj: &Tensor,
+        v_proj: &Tensor,
+        k_static_w: &Tensor,
+        k_dyn_w: Option<&Tensor>,
+        v_static_w: &Tensor,
+        v_dyn_w: Option<&Tensor>,
+        k_conv_pool: &mut Tensor,
+        v_conv_pool: &mut Tensor,
+        seq_slots: &Tensor,
+        k_cache: &mut Tensor,
+        v_cache: &mut Tensor,
+        slot_mapping: &Tensor,
+        num_kv_heads: usize,
+        head_dim: usize,
+        kernel_size: usize,
+        qk_thresh: f32,
+        eps: f32,
+        kv_scales: Option<(f32, f32)>,
+    ) -> Result<()> {
+        let t = k_proj.shape.dim(0)?;
+        let kv_dim = k_proj.shape.dim(1)?;
+        if t == 0 || kv_dim == 0 {
+            return Ok(());
+        }
+        let mut k_conv = self.alloc(Shape::new(&[t, kv_dim])?, k_proj.dtype)?;
+        let mut v_conv = self.alloc(Shape::new(&[t, kv_dim])?, v_proj.dtype)?;
+        if let Some(kdw) = k_dyn_w {
+            self.inkling2_sconv_dynamic(
+                k_proj,
+                k_static_w,
+                kdw,
+                k_conv_pool,
+                seq_slots,
+                None,
+                t,
+                num_kv_heads,
+                kernel_size,
+                &mut k_conv,
+            )?;
+        } else {
+            self.inkling2_sconv_static(
+                k_proj,
+                k_static_w,
+                k_conv_pool,
+                seq_slots,
+                None,
+                t,
+                kernel_size,
+                &mut k_conv,
+            )?;
+        }
+        if let Some(vdw) = v_dyn_w {
+            self.inkling2_sconv_dynamic(
+                v_proj,
+                v_static_w,
+                vdw,
+                v_conv_pool,
+                seq_slots,
+                None,
+                t,
+                num_kv_heads,
+                kernel_size,
+                &mut v_conv,
+            )?;
+        } else {
+            self.inkling2_sconv_static(
+                v_proj,
+                v_static_w,
+                v_conv_pool,
+                seq_slots,
+                None,
+                t,
+                kernel_size,
+                &mut v_conv,
+            )?;
+        }
+        let k_h = k_conv.view_reshape(&[t, num_kv_heads, head_dim])?;
+        let v_h = v_conv.view_reshape(&[t, num_kv_heads, head_dim])?;
+        self.inkling2_kv_norm_and_cache(
+            &k_h,
+            &v_h,
+            k_cache,
+            v_cache,
+            slot_mapping,
+            qk_thresh,
+            eps,
+            kv_scales,
+        )
+    }
+
     /// Fused K L2-clip + V unweighted RMSNorm + paged KV cache write.
     #[allow(clippy::too_many_arguments)]
     fn inkling2_kv_norm_and_cache(
