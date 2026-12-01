@@ -1448,45 +1448,364 @@ extern "C" __global__ void gdn_conv1d_silu_batched_kernel(
     int in_dt,
     int cw_dt
 ) {
-    uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t block_c = blockIdx.x * blockDim.x;
+    uint32_t c = block_c + threadIdx.x;
     uint32_t seq = blockIdx.y;
-    if (c >= conv_dim || seq >= num_seqs) return;
+    if (seq >= num_seqs) return;
 
     uint32_t slot = SeqSlots[seq];
     uint32_t t0 = has_qsl ? (uint32_t)QSL[seq] : seq;
     uint32_t t1 = has_qsl ? (uint32_t)QSL[seq + 1u] : (seq + 1u);
     uint32_t hist = (d_conv > 0u) ? (d_conv - 1u) : 0u;
     uint32_t hist_stride = (hist > 0u) ? hist : 1u;
-    size_t state_base = ((size_t)slot * conv_dim + c) * hist_stride;
+    uint32_t c_count = (conv_dim > block_c) ? (conv_dim - block_c) : 0u;
+    if (c_count > blockDim.x) c_count = blockDim.x;
+    uint32_t h_eff = (hist < 8u) ? hist : 8u;
+    uint32_t d_eff = (d_conv < 9u) ? d_conv : 9u;
+
+    __shared__ float s_conv_buf[256 * 9];
+
+    float w_local[9];
+    if (d_conv <= 9u) {
+        size_t cw_esz = (cw_dt == DTYPE_F32) ? 4u : ((cw_dt == DTYPE_F8E4M3) ? 1u : 2u);
+        const uint8_t* cw_block_ptr = ConvW + ((size_t)block_c * d_conv) * cw_esz;
+        uint32_t w_total = c_count * d_conv;
+        for (uint32_t idx = threadIdx.x; idx < w_total; idx += blockDim.x) {
+            s_conv_buf[idx] = load_elem(cw_block_ptr, idx, cw_dt);
+        }
+        __syncthreads();
+        if (c < conv_dim) {
+            for (uint32_t k = 0u; k < d_eff; k++) {
+                w_local[k] = s_conv_buf[threadIdx.x * d_conv + k];
+            }
+        }
+        __syncthreads();
+    } else if (c < conv_dim) {
+        for (uint32_t k = 0u; k < d_eff; k++) {
+            w_local[k] = load_elem(ConvW, c * d_conv + k, cw_dt);
+        }
+    }
 
     float state_local[8];
-    for (uint32_t k = 0u; k < hist && k < 8u; k++) {
-        state_local[k] = ConvPool[state_base + k];
-    }
-    uint32_t w_base = c * d_conv;
-    float w_local[9];
-    for (uint32_t k = 0u; k < d_conv && k < 9u; k++) {
-        w_local[k] = load_elem(ConvW, w_base + k, cw_dt);
+    if (hist > 0u && hist <= 8u) {
+        size_t pool_block_base = ((size_t)slot * conv_dim + block_c) * hist_stride;
+        uint32_t p_total = c_count * hist;
+        for (uint32_t idx = threadIdx.x; idx < p_total; idx += blockDim.x) {
+            s_conv_buf[idx] = ConvPool[pool_block_base + idx];
+        }
+        __syncthreads();
+        if (c < conv_dim) {
+            for (uint32_t k = 0u; k < h_eff; k++) {
+                state_local[k] = s_conv_buf[threadIdx.x * hist + k];
+            }
+        }
+    } else if (c < conv_dim && hist > 0u) {
+        size_t state_base = ((size_t)slot * conv_dim + c) * hist_stride;
+        for (uint32_t k = 0u; k < h_eff; k++) {
+            state_local[k] = ConvPool[state_base + k];
+        }
     }
 
-    for (uint32_t ti = t0; ti < t1; ti++) {
-        float xc = load_elem(QKVZ, (size_t)ti * qkvz_stride + c, in_dt);
-        float acc = 0.0f;
-        for (uint32_t k = 0u; k < hist && k < 8u; k++) {
-            acc += state_local[k] * w_local[k];
-        }
-        acc += xc * w_local[hist];
-        ConvOut[(size_t)ti * conv_dim + c] = acc / (1.0f + expf(-acc));
-        if (hist > 0u) {
-            for (uint32_t k = 0u; k + 1u < hist && k < 7u; k++) {
-                state_local[k] = state_local[k + 1u];
+    if (c < conv_dim) {
+        size_t in_esz = (in_dt == DTYPE_F32) ? 4u : ((in_dt == DTYPE_F8E4M3) ? 1u : 2u);
+        for (uint32_t ti = t0; ti < t1; ti++) {
+            const uint8_t* qkvz_row = QKVZ + ((size_t)ti * qkvz_stride) * in_esz;
+            float xc = load_elem(qkvz_row, c, in_dt);
+            float acc = 0.0f;
+            for (uint32_t k = 0u; k < h_eff; k++) {
+                acc += state_local[k] * w_local[k];
             }
-            state_local[hist - 1u] = xc;
+            if (hist < 9u) {
+                acc += xc * w_local[hist];
+            }
+            ConvOut[(size_t)ti * conv_dim + c] = acc / (1.0f + expf(-acc));
+            if (hist > 0u) {
+                for (uint32_t k = 0u; k + 1u < h_eff; k++) {
+                    state_local[k] = state_local[k + 1u];
+                }
+                if (hist <= 8u) {
+                    state_local[hist - 1u] = xc;
+                }
+            }
         }
     }
-    for (uint32_t k = 0u; k < hist && k < 8u; k++) {
-        ConvPool[state_base + k] = state_local[k];
+
+    if (hist > 0u && hist <= 8u && t0 < t1) {
+        __syncthreads();
+        if (c < conv_dim) {
+            for (uint32_t k = 0u; k < h_eff; k++) {
+                s_conv_buf[threadIdx.x * hist + k] = state_local[k];
+            }
+        }
+        __syncthreads();
+        size_t pool_block_base = ((size_t)slot * conv_dim + block_c) * hist_stride;
+        uint32_t p_total = c_count * hist;
+        for (uint32_t idx = threadIdx.x; idx < p_total; idx += blockDim.x) {
+            ConvPool[pool_block_base + idx] = s_conv_buf[idx];
+        }
+    } else if (c < conv_dim && hist > 0u && t0 < t1) {
+        size_t state_base = ((size_t)slot * conv_dim + c) * hist_stride;
+        for (uint32_t k = 0u; k < h_eff; k++) {
+            ConvPool[state_base + k] = state_local[k];
+        }
     }
+}
+
+extern "C" __global__ void gdn_recurrent_batched_d128_vtiled_kernel(
+    const float* ConvOut,
+    const uint8_t* AB,
+    const float* ALog,
+    const float* DtBias,
+    float* SPool,
+    float* OutF32,
+    const uint32_t* SeqSlots,
+    const int* QSL,
+    uint32_t num_seqs,
+    uint32_t num_k_heads,
+    uint32_t num_v_heads,
+    uint32_t conv_dim,
+    uint32_t has_qsl,
+    int ab_dt
+) {
+    uint32_t vh = blockIdx.x >> 2;
+    uint32_t v_tile = blockIdx.x & 3u;
+    uint32_t seq = blockIdx.y;
+    uint32_t tid = threadIdx.x;
+    if (vh >= num_v_heads || seq >= num_seqs) return;
+
+    uint32_t t0 = has_qsl ? (uint32_t)QSL[seq] : seq;
+    uint32_t t1 = has_qsl ? (uint32_t)QSL[seq + 1u] : (seq + 1u);
+    if (t0 >= t1) return;
+
+    uint32_t slot = SeqSlots[seq];
+    uint32_t wid = tid >> 5;
+    uint32_t lane = tid & 31u;
+    uint32_t vd = v_tile * 32u + lane;
+    uint32_t k_off = wid * 32u;
+
+    uint32_t key_dim = num_k_heads * 128u;
+    uint32_t val_dim = num_v_heads * 128u;
+    uint32_t ab_stride = 2u * num_v_heads;
+    uint32_t kh = vh * num_k_heads / ((num_v_heads > 0u) ? num_v_heads : 1u);
+    size_t ab_esz = (ab_dt == DTYPE_F32) ? 4u : ((ab_dt == DTYPE_F8E4M3) ? 1u : 2u);
+    float q_scale = 0.08838834764831844f; // 1.0f / sqrtf(128.0f)
+    float neg_exp_a = -expf(ALog[vh]);
+    float dt_b = DtBias[vh];
+
+    float* s_mat = SPool + ((size_t)slot * num_v_heads + vh) * 16384u;
+    float s_reg[32];
+    #pragma unroll
+    for (uint32_t k = 0u; k < 32u; k++) {
+        s_reg[k] = s_mat[(size_t)(k_off + k) * 128u + vd];
+    }
+
+    __shared__ float s_q[16][128];
+    __shared__ float s_k[16][128];
+    __shared__ float s_v[16][32];
+    __shared__ float s_g[16];
+    __shared__ float s_beta[16];
+    __shared__ float s_reduce_pred[4][32];
+    __shared__ float s_reduce_ov[4][32];
+    __shared__ float s_delta[32];
+    __shared__ float s_red_q[4];
+    __shared__ float s_red_k[4];
+
+    if (has_qsl && (t1 - t0) >= 8u) {
+        for (uint32_t t_chunk = t0; t_chunk < t1; t_chunk += 16u) {
+            uint32_t c_len = t1 - t_chunk;
+            if (c_len > 16u) c_len = 16u;
+
+            for (uint32_t c = wid; c < c_len; c += 4u) {
+                size_t co_base = (size_t)(t_chunk + c) * conv_dim;
+                const float* q_ptr = ConvOut + co_base + (size_t)kh * 128u;
+                const float* k_ptr = ConvOut + co_base + (size_t)key_dim + (size_t)kh * 128u;
+
+                float q0 = q_ptr[lane];
+                float q1 = q_ptr[lane + 32u];
+                float q2 = q_ptr[lane + 64u];
+                float q3 = q_ptr[lane + 96u];
+                float k0 = k_ptr[lane];
+                float k1 = k_ptr[lane + 32u];
+                float k2 = k_ptr[lane + 64u];
+                float k3 = k_ptr[lane + 96u];
+
+                float q_ss = warp_allreduce_sum(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3) + 1e-12f;
+                float k_ss = warp_allreduce_sum(k0 * k0 + k1 * k1 + k2 * k2 + k3 * k3) + 1e-12f;
+                float q_inv = rsqrtf(q_ss) * q_scale;
+                float k_inv = rsqrtf(k_ss);
+
+                s_q[c][lane]       = q0 * q_inv;
+                s_q[c][lane + 32u] = q1 * q_inv;
+                s_q[c][lane + 64u] = q2 * q_inv;
+                s_q[c][lane + 96u] = q3 * q_inv;
+                s_k[c][lane]       = k0 * k_inv;
+                s_k[c][lane + 32u] = k1 * k_inv;
+                s_k[c][lane + 64u] = k2 * k_inv;
+                s_k[c][lane + 96u] = k3 * k_inv;
+
+                s_v[c][lane] = ConvOut[co_base + 2u * (size_t)key_dim + (size_t)vh * 128u + vd];
+            }
+
+            if (tid < c_len) {
+                const uint8_t* ab_row = AB + ((size_t)(t_chunk + tid) * ab_stride) * ab_esz;
+                float av = load_elem(ab_row, vh, ab_dt);
+                float bv = load_elem(ab_row, num_v_heads + vh, ab_dt);
+                float sp_x = av + dt_b;
+                float dt_val = (sp_x > 20.0f) ? sp_x : logf(1.0f + expf(sp_x));
+                s_g[tid] = expf(neg_exp_a * dt_val);
+                s_beta[tid] = 1.0f / (1.0f + expf(-bv));
+            }
+            __syncthreads();
+
+            for (uint32_t c = 0u; c < c_len; c++) {
+                float g = s_g[c];
+                float beta = s_beta[c];
+
+                float pred_p = 0.0f;
+                #pragma unroll
+                for (uint32_t k = 0u; k < 32u; k++) {
+                    float sv = s_reg[k] * g;
+                    s_reg[k] = sv;
+                    pred_p += sv * s_k[c][k_off + k];
+                }
+                s_reduce_pred[wid][lane] = pred_p;
+                __syncthreads();
+
+                if (wid == 0u) {
+                    float pred = s_reduce_pred[0][lane] + s_reduce_pred[1][lane] + s_reduce_pred[2][lane] + s_reduce_pred[3][lane];
+                    s_delta[lane] = beta * (s_v[c][lane] - pred);
+                }
+                __syncthreads();
+
+                float delta = s_delta[lane];
+                float ov_p = 0.0f;
+                #pragma unroll
+                for (uint32_t k = 0u; k < 32u; k++) {
+                    float nv = s_reg[k] + s_k[c][k_off + k] * delta;
+                    s_reg[k] = nv;
+                    ov_p += nv * s_q[c][k_off + k];
+                }
+                s_reduce_ov[wid][lane] = ov_p;
+                __syncthreads();
+
+                if (wid == 0u) {
+                    float ov = s_reduce_ov[0][lane] + s_reduce_ov[1][lane] + s_reduce_ov[2][lane] + s_reduce_ov[3][lane];
+                    OutF32[(size_t)(t_chunk + c) * val_dim + (size_t)vh * 128u + vd] = ov;
+                }
+            }
+            __syncthreads();
+        }
+    } else {
+        for (uint32_t ti = t0; ti < t1; ti++) {
+            size_t co_base = (size_t)ti * conv_dim;
+            float q_raw = ConvOut[co_base + (size_t)kh * 128u + tid];
+            float k_raw = ConvOut[co_base + (size_t)key_dim + (size_t)kh * 128u + tid];
+            float w_qss = warp_allreduce_sum(q_raw * q_raw);
+            float w_kss = warp_allreduce_sum(k_raw * k_raw);
+            if (lane == 0u) {
+                s_red_q[wid] = w_qss;
+                s_red_k[wid] = w_kss;
+            }
+            if (tid == 0u) {
+                const uint8_t* ab_row = AB + ((size_t)ti * ab_stride) * ab_esz;
+                float av = load_elem(ab_row, vh, ab_dt);
+                float bv = load_elem(ab_row, num_v_heads + vh, ab_dt);
+                float sp_x = av + dt_b;
+                float dt_val = (sp_x > 20.0f) ? sp_x : logf(1.0f + expf(sp_x));
+                s_g[0] = expf(neg_exp_a * dt_val);
+                s_beta[0] = 1.0f / (1.0f + expf(-bv));
+            }
+            __syncthreads();
+
+            float q_tot = s_red_q[0] + s_red_q[1] + s_red_q[2] + s_red_q[3] + 1e-12f;
+            float k_tot = s_red_k[0] + s_red_k[1] + s_red_k[2] + s_red_k[3] + 1e-12f;
+            s_q[0][tid] = q_raw * (rsqrtf(q_tot) * q_scale);
+            s_k[0][tid] = k_raw * rsqrtf(k_tot);
+            float g = s_g[0];
+            float beta = s_beta[0];
+            __syncthreads();
+
+            float pred_p = 0.0f;
+            #pragma unroll
+            for (uint32_t k = 0u; k < 32u; k++) {
+                float sv = s_reg[k] * g;
+                s_reg[k] = sv;
+                pred_p += sv * s_k[0][k_off + k];
+            }
+            s_reduce_pred[wid][lane] = pred_p;
+            __syncthreads();
+
+            if (wid == 0u) {
+                float v_val = ConvOut[co_base + 2u * (size_t)key_dim + (size_t)vh * 128u + vd];
+                float pred = s_reduce_pred[0][lane] + s_reduce_pred[1][lane] + s_reduce_pred[2][lane] + s_reduce_pred[3][lane];
+                s_delta[lane] = beta * (v_val - pred);
+            }
+            __syncthreads();
+
+            float delta = s_delta[lane];
+            float ov_p = 0.0f;
+            #pragma unroll
+            for (uint32_t k = 0u; k < 32u; k++) {
+                float nv = s_reg[k] + s_k[0][k_off + k] * delta;
+                s_reg[k] = nv;
+                ov_p += nv * s_q[0][k_off + k];
+            }
+            s_reduce_ov[wid][lane] = ov_p;
+            __syncthreads();
+
+            if (wid == 0u) {
+                float ov = s_reduce_ov[0][lane] + s_reduce_ov[1][lane] + s_reduce_ov[2][lane] + s_reduce_ov[3][lane];
+                OutF32[(size_t)ti * val_dim + (size_t)vh * 128u + vd] = ov;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t k = 0u; k < 32u; k++) {
+        s_mat[(size_t)(k_off + k) * 128u + vd] = s_reg[k];
+    }
+}
+
+extern "C" __global__ void gdn_rmsnorm_silu_gate_kernel(
+    const float* OF32,
+    const uint8_t* QKVZ,
+    const float* NormW,
+    uint8_t* Out,
+    uint32_t num_tokens,
+    uint32_t num_v_heads,
+    uint32_t conv_dim,
+    int qkvz_dt,
+    int out_dt
+) {
+    uint32_t vh = blockIdx.x;
+    uint32_t ti = blockIdx.y;
+    uint32_t vd = threadIdx.x;
+    if (vh >= num_v_heads || ti >= num_tokens || vd >= 128u) return;
+
+    uint32_t wid = vd >> 5;
+    uint32_t lane = vd & 31u;
+    uint32_t val_dim = num_v_heads * 128u;
+    uint32_t qkvz_stride = conv_dim + val_dim;
+
+    float ov = OF32[(size_t)ti * val_dim + (size_t)vh * 128u + vd];
+    float w_ss = warp_allreduce_sum(ov * ov);
+    __shared__ float s_red[4];
+    if (lane == 0u) {
+        s_red[wid] = w_ss;
+    }
+    __syncthreads();
+
+    float o_ss = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+    float rms_inv = rsqrtf(o_ss * 0.0078125f + 1e-6f);
+
+    size_t q_esz = (qkvz_dt == DTYPE_F32) ? 4u : ((qkvz_dt == DTYPE_F8E4M3) ? 1u : 2u);
+    size_t o_esz = (out_dt == DTYPE_F32) ? 4u : ((out_dt == DTYPE_F8E4M3) ? 1u : 2u);
+    const uint8_t* z_row = QKVZ + ((size_t)ti * qkvz_stride + conv_dim + (size_t)vh * 128u) * q_esz;
+    uint8_t* out_row = Out + ((size_t)ti * val_dim + (size_t)vh * 128u) * o_esz;
+    float zv = load_elem(z_row, vd, qkvz_dt);
+    float z_silu = zv / (1.0f + expf(-zv));
+    float nw = NormW[vd];
+    store_elem(out_row, vd, out_dt, (ov * rms_inv * nw) * z_silu);
 }
 
 extern "C" __global__ void gdn_recurrent_batched_d128_kernel(

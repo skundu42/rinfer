@@ -4670,36 +4670,108 @@ mod cuda_backend {
             let (abdt, odt) = (dtype_code(ab.dtype)?, dtype_code(out.dtype)?);
 
             if k_head_dim == 128 && v_head_dim == 128 {
-                let fr = self.rt.func("gdn_recurrent_batched_d128_kernel")?;
-                unsafe {
-                    self.rt
-                        .stream
-                        .launch_builder(&fr)
-                        .arg(&cop)
-                        .arg(&qp)
-                        .arg(&abp)
-                        .arg(&alp)
-                        .arg(&dtbp)
-                        .arg(&nwp)
-                        .arg(&spp)
-                        .arg(&op)
-                        .arg(&ssp)
-                        .arg(&qslp)
-                        .arg(&nsu)
-                        .arg(&nkh)
-                        .arg(&nvh)
-                        .arg(&conv_dim)
-                        .arg(&has_qsl)
-                        .arg(&qdt)
-                        .arg(&abdt)
-                        .arg(&odt)
-                        .launch(LaunchConfig {
-                            grid_dim: (nvh, nsu, 1),
-                            block_dim: (256, 1, 1),
-                            shared_mem_bytes: 0,
-                        })
+                let need_elems = t * val_dim;
+                let ws_guard = self.rt.ensure_gdn_ws(need_elems)?;
+                let mut launched_vtiled = false;
+                if t <= u32::MAX as usize && (t as u32) <= 65535 {
+                    if let Some((ref o_buf, cap)) = *ws_guard {
+                        if cap >= need_elems {
+                            let ofp = o_buf.device_ptr(&self.rt.stream).0;
+                            let tu = t as u32;
+                            let fv = self.rt.func("gdn_recurrent_batched_d128_vtiled_kernel")?;
+                            unsafe {
+                                self.rt
+                                    .stream
+                                    .launch_builder(&fv)
+                                    .arg(&cop)
+                                    .arg(&abp)
+                                    .arg(&alp)
+                                    .arg(&dtbp)
+                                    .arg(&spp)
+                                    .arg(&ofp)
+                                    .arg(&ssp)
+                                    .arg(&qslp)
+                                    .arg(&nsu)
+                                    .arg(&nkh)
+                                    .arg(&nvh)
+                                    .arg(&conv_dim)
+                                    .arg(&has_qsl)
+                                    .arg(&abdt)
+                                    .launch(LaunchConfig {
+                                        grid_dim: (nvh * 4, nsu, 1),
+                                        block_dim: (128, 1, 1),
+                                        shared_mem_bytes: 0,
+                                    })
+                            }
+                            .map_err(|e| {
+                                RinferError::BackendError(format!(
+                                    "cuda gdn_recurrent_batched_d128_vtiled: {e:?}"
+                                ))
+                            })?;
+
+                            let fn_gate = self.rt.func("gdn_rmsnorm_silu_gate_kernel")?;
+                            unsafe {
+                                self.rt
+                                    .stream
+                                    .launch_builder(&fn_gate)
+                                    .arg(&ofp)
+                                    .arg(&qp)
+                                    .arg(&nwp)
+                                    .arg(&op)
+                                    .arg(&tu)
+                                    .arg(&nvh)
+                                    .arg(&conv_dim)
+                                    .arg(&qdt)
+                                    .arg(&odt)
+                                    .launch(LaunchConfig {
+                                        grid_dim: (nvh, tu, 1),
+                                        block_dim: (128, 1, 1),
+                                        shared_mem_bytes: 0,
+                                    })
+                            }
+                            .map_err(|e| {
+                                RinferError::BackendError(format!(
+                                    "cuda gdn_rmsnorm_silu_gate: {e:?}"
+                                ))
+                            })?;
+                            launched_vtiled = true;
+                        }
+                    }
                 }
-                .map_err(|e| RinferError::BackendError(format!("cuda gdn_recurrent_batched_d128: {e:?}")))?;
+                if !launched_vtiled {
+                    let fr = self.rt.func("gdn_recurrent_batched_d128_kernel")?;
+                    unsafe {
+                        self.rt
+                            .stream
+                            .launch_builder(&fr)
+                            .arg(&cop)
+                            .arg(&qp)
+                            .arg(&abp)
+                            .arg(&alp)
+                            .arg(&dtbp)
+                            .arg(&nwp)
+                            .arg(&spp)
+                            .arg(&op)
+                            .arg(&ssp)
+                            .arg(&qslp)
+                            .arg(&nsu)
+                            .arg(&nkh)
+                            .arg(&nvh)
+                            .arg(&conv_dim)
+                            .arg(&has_qsl)
+                            .arg(&qdt)
+                            .arg(&abdt)
+                            .arg(&odt)
+                            .launch(LaunchConfig {
+                                grid_dim: (nvh, nsu, 1),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            })
+                    }
+                    .map_err(|e| {
+                        RinferError::BackendError(format!("cuda gdn_recurrent_batched_d128: {e:?}"))
+                    })?;
+                }
             } else {
                 let fr = self.rt.func("gdn_recurrent_batched_generic_kernel")?;
                 unsafe {

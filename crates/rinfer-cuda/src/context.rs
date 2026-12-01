@@ -197,6 +197,7 @@ mod cuda_ctx {
         pub attn_split_meta_cap: usize,
         pub ink2_moe_ws: Mutex<Option<Inkling2MoeWorkspace>>,
         pub ink2_prefill_meta: Mutex<Option<(CudaSlice<u8>, usize)>>,
+        pub gdn_o_f32: Mutex<Option<(CudaSlice<u8>, usize)>>,
         pub pool: Arc<BufferPool<CudaRawAlloc>>,
         pub decode_graphs: DecodeGraphCache,
         pub marlin_cache: crate::marlin::MarlinWeightCache,
@@ -318,6 +319,11 @@ mod cuda_ctx {
             let total = ctx.total_mem().unwrap_or(8 * 1024 * 1024 * 1024);
             let pool_budget = (total / 8).clamp(256 * 1024 * 1024, 2 * 1024 * 1024 * 1024);
 
+            let gdn_init_cap: usize = 128 * 64 * 128;
+            let gdn_init_buf = stream
+                .alloc_zeros::<u8>(gdn_init_cap * std::mem::size_of::<f32>())
+                .map_err(|e| RinferError::OutOfMemory(format!("CUDA gdn_o_f32: {e:?}")))?;
+
             Ok(Self {
                 device_id: DeviceId::Cuda(ordinal),
                 sm_version,
@@ -335,6 +341,7 @@ mod cuda_ctx {
                 attn_split_meta_cap,
                 ink2_moe_ws: Mutex::new(None),
                 ink2_prefill_meta: Mutex::new(None),
+                gdn_o_f32: Mutex::new(Some((gdn_init_buf, gdn_init_cap))),
                 pool: Arc::new(BufferPool::new(pool_budget)),
                 decode_graphs: DecodeGraphCache::default(),
                 marlin_cache: crate::marlin::MarlinWeightCache::default(),
@@ -473,6 +480,26 @@ mod cuda_ctx {
                     slots_cap: s_cap,
                     out_f32_cap: o_cap,
                 });
+            }
+            Ok(ws_guard)
+        }
+
+        pub fn ensure_gdn_ws(
+            &self,
+            need_elems: usize,
+        ) -> Result<parking_lot::MutexGuard<'_, Option<(CudaSlice<u8>, usize)>>> {
+            let mut ws_guard = self.gdn_o_f32.lock();
+            let ok_existing = ws_guard
+                .as_ref()
+                .map(|(_, cap)| *cap >= need_elems)
+                .unwrap_or(false);
+            if !ok_existing && !self.is_capturing() {
+                let cap = need_elems.max(128 * 64 * 128);
+                let buf = self
+                    .stream
+                    .alloc_zeros::<u8>(cap * std::mem::size_of::<f32>())
+                    .map_err(|e| RinferError::OutOfMemory(format!("gdn_o_f32 ws: {e:?}")))?;
+                *ws_guard = Some((buf, cap));
             }
             Ok(ws_guard)
         }

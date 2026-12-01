@@ -2505,7 +2505,7 @@ mod cuda_parity {
         let khd = 128usize;
         let vhd = 128usize;
         let ck = 4usize;
-        let max_slots = 4usize;
+        let max_slots = 16usize;
         let key_dim = nkh * khd;
         let val_dim = nvh * vhd;
         let conv_dim = 2 * key_dim + val_dim;
@@ -2532,7 +2532,7 @@ mod cuda_parity {
         let mut g_cp = gpu.alloc_zeros(Shape::from_dims(&[max_slots, conv_dim, hist]), DType::F32).unwrap();
         let mut g_sp = gpu.alloc_zeros(Shape::from_dims(&[max_slots, nvh, khd, vhd]), DType::F32).unwrap();
 
-        // 1. Ragged prefill (2 seqs, QSL=[0, 3, 5], slots=[2, 0])
+        // 1. Short ragged prefill (2 seqs, QSL=[0, 3, 5], slots=[2, 0])
         let tp = 5usize;
         let qkvz_pv: Vec<f32> = (0..tp * qkvz_dim).map(|i| ((i % 29) as f32 - 14.0) * 0.04).collect();
         let ab_pv: Vec<f32> = (0..tp * ab_dim).map(|i| ((i % 13) as f32 - 6.0) * 0.1).collect();
@@ -2556,28 +2556,94 @@ mod cuda_parity {
         gpu.gated_deltanet_batched(&gqkvz_p, &gab_p, &g_cw, &g_al, &g_dtb, &g_nw, &mut g_cp, &mut g_sp, &gps, Some(&gqsl), 2, nkh, nvh, khd, vhd, ck, Some(&mut gco_p), &mut gout_p).unwrap();
         assert!(max_abs_diff(&cpu, &gpu, &cout_p, &gout_p) < 1e-2);
 
-        // 2. Batched decode (2 seqs in swapped slot order [0, 2])
-        let td = 2usize;
-        let qkvz_dv: Vec<f32> = (0..td * qkvz_dim).map(|i| ((i % 31) as f32 - 15.0) * 0.05).collect();
-        let ab_dv: Vec<f32> = (0..td * ab_dim).map(|i| ((i % 11) as f32 - 5.0) * 0.1).collect();
-        let d_slots = [0u32, 2u32];
+        // 2. Long ragged prefill (seq_len=128..256, QSL=[0, 128, 384, 517], exercises BT=16 chunked path)
+        let tp_long = 517usize;
+        let qkvz_lpv: Vec<f32> = (0..tp_long * qkvz_dim).map(|i| (((i * 7) % 37) as f32 - 18.0) * 0.03).collect();
+        let ab_lpv: Vec<f32> = (0..tp_long * ab_dim).map(|i| (((i * 5) % 17) as f32 - 8.0) * 0.08).collect();
+        let lp_slots = [5u32, 11u32, 3u32];
+        let lp_qsl = [0i32, 128, 384, 517];
 
-        let cqkvz_d = upload_f32_as(&cpu, &qkvz_dv, &[td, qkvz_dim], DType::BF16);
-        let cab_d = upload_f32_as(&cpu, &ab_dv, &[td, ab_dim], DType::BF16);
-        let cds = cpu.from_host_bytes(bytemuck::cast_slice(&d_slots), Shape::from_dims(&[2]), DType::U32).unwrap();
-        let mut cco_d = cpu.alloc_zeros(Shape::from_dims(&[td, conv_dim]), DType::F32).unwrap();
-        let mut cout_d = cpu.alloc_zeros(Shape::from_dims(&[td, val_dim]), DType::BF16).unwrap();
-        cpu.gated_deltanet_batched(&cqkvz_d, &cab_d, &c_cw, &c_al, &c_dtb, &c_nw, &mut c_cp, &mut c_sp, &cds, None, 2, nkh, nvh, khd, vhd, ck, Some(&mut cco_d), &mut cout_d).unwrap();
+        let cqkvz_lp = upload_f32_as(&cpu, &qkvz_lpv, &[tp_long, qkvz_dim], DType::BF16);
+        let cab_lp = upload_f32_as(&cpu, &ab_lpv, &[tp_long, ab_dim], DType::BF16);
+        let clps = cpu.from_host_bytes(bytemuck::cast_slice(&lp_slots), Shape::from_dims(&[3]), DType::U32).unwrap();
+        let clqsl = cpu.from_host_bytes(bytemuck::cast_slice(&lp_qsl), Shape::from_dims(&[4]), DType::I32).unwrap();
+        let mut cco_lp = cpu.alloc_zeros(Shape::from_dims(&[tp_long, conv_dim]), DType::F32).unwrap();
+        let mut cout_lp = cpu.alloc_zeros(Shape::from_dims(&[tp_long, val_dim]), DType::BF16).unwrap();
+        cpu.gated_deltanet_batched(&cqkvz_lp, &cab_lp, &c_cw, &c_al, &c_dtb, &c_nw, &mut c_cp, &mut c_sp, &clps, Some(&clqsl), 3, nkh, nvh, khd, vhd, ck, Some(&mut cco_lp), &mut cout_lp).unwrap();
 
-        let gqkvz_d = upload_f32_as(&gpu, &qkvz_dv, &[td, qkvz_dim], DType::BF16);
-        let gab_d = upload_f32_as(&gpu, &ab_dv, &[td, ab_dim], DType::BF16);
-        let gds = gpu.from_host_bytes(bytemuck::cast_slice(&d_slots), Shape::from_dims(&[2]), DType::U32).unwrap();
-        let mut gco_d = gpu.alloc_zeros(Shape::from_dims(&[td, conv_dim]), DType::F32).unwrap();
-        let mut gout_d = gpu.alloc_zeros(Shape::from_dims(&[td, val_dim]), DType::BF16).unwrap();
-        gpu.gated_deltanet_batched(&gqkvz_d, &gab_d, &g_cw, &g_al, &g_dtb, &g_nw, &mut g_cp, &mut g_sp, &gds, None, 2, nkh, nvh, khd, vhd, ck, Some(&mut gco_d), &mut gout_d).unwrap();
+        let gqkvz_lp = upload_f32_as(&gpu, &qkvz_lpv, &[tp_long, qkvz_dim], DType::BF16);
+        let gab_lp = upload_f32_as(&gpu, &ab_lpv, &[tp_long, ab_dim], DType::BF16);
+        let glps = gpu.from_host_bytes(bytemuck::cast_slice(&lp_slots), Shape::from_dims(&[3]), DType::U32).unwrap();
+        let glqsl = gpu.from_host_bytes(bytemuck::cast_slice(&lp_qsl), Shape::from_dims(&[4]), DType::I32).unwrap();
+        let mut gco_lp = gpu.alloc_zeros(Shape::from_dims(&[tp_long, conv_dim]), DType::F32).unwrap();
+        let mut gout_lp = gpu.alloc_zeros(Shape::from_dims(&[tp_long, val_dim]), DType::BF16).unwrap();
+        gpu.gated_deltanet_batched(&gqkvz_lp, &gab_lp, &g_cw, &g_al, &g_dtb, &g_nw, &mut g_cp, &mut g_sp, &glps, Some(&glqsl), 3, nkh, nvh, khd, vhd, ck, Some(&mut gco_lp), &mut gout_lp).unwrap();
+        assert!(max_abs_diff(&cpu, &gpu, &cout_lp, &gout_lp) < 1e-2, "long prefill parity");
 
-        assert!(max_abs_diff(&cpu, &gpu, &cout_d, &gout_d) < 1e-2);
+        // 3. Batched decode across num_seqs = 1..=16 with rotated slot assignments
+        for n_seq in 1..=16usize {
+            let qkvz_dv: Vec<f32> = (0..n_seq * qkvz_dim)
+                .map(|i| (((i + n_seq * 13) % 31) as f32 - 15.0) * 0.05)
+                .collect();
+            let ab_dv: Vec<f32> = (0..n_seq * ab_dim)
+                .map(|i| (((i + n_seq * 7) % 11) as f32 - 5.0) * 0.1)
+                .collect();
+            let d_slots: Vec<u32> = (0..n_seq).map(|s| ((max_slots - 1 - s + n_seq) % max_slots) as u32).collect();
+
+            let cqkvz_d = upload_f32_as(&cpu, &qkvz_dv, &[n_seq, qkvz_dim], DType::BF16);
+            let cab_d = upload_f32_as(&cpu, &ab_dv, &[n_seq, ab_dim], DType::BF16);
+            let cds = cpu.from_host_bytes(bytemuck::cast_slice(&d_slots), Shape::from_dims(&[n_seq]), DType::U32).unwrap();
+            let mut cco_d = cpu.alloc_zeros(Shape::from_dims(&[n_seq, conv_dim]), DType::F32).unwrap();
+            let mut cout_d = cpu.alloc_zeros(Shape::from_dims(&[n_seq, val_dim]), DType::BF16).unwrap();
+            cpu.gated_deltanet_batched(&cqkvz_d, &cab_d, &c_cw, &c_al, &c_dtb, &c_nw, &mut c_cp, &mut c_sp, &cds, None, n_seq, nkh, nvh, khd, vhd, ck, Some(&mut cco_d), &mut cout_d).unwrap();
+
+            let gqkvz_d = upload_f32_as(&gpu, &qkvz_dv, &[n_seq, qkvz_dim], DType::BF16);
+            let gab_d = upload_f32_as(&gpu, &ab_dv, &[n_seq, ab_dim], DType::BF16);
+            let gds = gpu.from_host_bytes(bytemuck::cast_slice(&d_slots), Shape::from_dims(&[n_seq]), DType::U32).unwrap();
+            let mut gco_d = gpu.alloc_zeros(Shape::from_dims(&[n_seq, conv_dim]), DType::F32).unwrap();
+            let mut gout_d = gpu.alloc_zeros(Shape::from_dims(&[n_seq, val_dim]), DType::BF16).unwrap();
+            gpu.gated_deltanet_batched(&gqkvz_d, &gab_d, &g_cw, &g_al, &g_dtb, &g_nw, &mut g_cp, &mut g_sp, &gds, None, n_seq, nkh, nvh, khd, vhd, ck, Some(&mut gco_d), &mut gout_d).unwrap();
+
+            assert!(max_abs_diff(&cpu, &gpu, &cout_d, &gout_d) < 1e-2, "decode num_seqs={n_seq} parity");
+        }
+
         assert!(max_abs_diff(&cpu, &gpu, &c_cp, &g_cp) < 1e-3);
         assert!(max_abs_diff(&cpu, &gpu, &c_sp, &g_sp) < 1e-3);
+
+        // 4. Verify CUDA Graph capture & replay on a fresh backend (verifies pre-warmed gdn_o_f32)
+        if gpu.supports_cuda_graphs() {
+            let gpu2 = CudaBackend::new(0).unwrap();
+            let g2_cw = upload_f32_as(&gpu2, &cw_v, &[conv_dim, ck], DType::F32);
+            let g2_al = upload_f32_as(&gpu2, &al_v, &[nvh], DType::F32);
+            let g2_dtb = upload_f32_as(&gpu2, &dtb_v, &[nvh], DType::F32);
+            let g2_nw = upload_f32_as(&gpu2, &nw_v, &[vhd], DType::F32);
+            let mut g2_cp = gpu2.alloc_zeros(Shape::from_dims(&[1, conv_dim, hist]), DType::F32).unwrap();
+            let mut g2_sp = gpu2.alloc_zeros(Shape::from_dims(&[1, nvh, khd, vhd]), DType::F32).unwrap();
+            let mut c2_cp = cpu.alloc_zeros(Shape::from_dims(&[1, conv_dim, hist]), DType::F32).unwrap();
+            let mut c2_sp = cpu.alloc_zeros(Shape::from_dims(&[1, nvh, khd, vhd]), DType::F32).unwrap();
+
+            let qkvz_g: Vec<f32> = (0..qkvz_dim).map(|i| ((i % 23) as f32 - 11.0) * 0.05).collect();
+            let ab_g: Vec<f32> = (0..ab_dim).map(|i| ((i % 9) as f32 - 4.0) * 0.1).collect();
+            let g_slot = [0u32];
+
+            let cqkvz_g = upload_f32_as(&cpu, &qkvz_g, &[1, qkvz_dim], DType::BF16);
+            let cab_g = upload_f32_as(&cpu, &ab_g, &[1, ab_dim], DType::BF16);
+            let cs_g = cpu.from_host_bytes(bytemuck::cast_slice(&g_slot), Shape::from_dims(&[1]), DType::U32).unwrap();
+            let mut cco_g = cpu.alloc_zeros(Shape::from_dims(&[1, conv_dim]), DType::F32).unwrap();
+            let mut cout_g = cpu.alloc_zeros(Shape::from_dims(&[1, val_dim]), DType::BF16).unwrap();
+            cpu.gated_deltanet_batched(&cqkvz_g, &cab_g, &c_cw, &c_al, &c_dtb, &c_nw, &mut c2_cp, &mut c2_sp, &cs_g, None, 1, nkh, nvh, khd, vhd, ck, Some(&mut cco_g), &mut cout_g).unwrap();
+
+            let gqkvz_g = upload_f32_as(&gpu2, &qkvz_g, &[1, qkvz_dim], DType::BF16);
+            let gab_g = upload_f32_as(&gpu2, &ab_g, &[1, ab_dim], DType::BF16);
+            let gs_g = gpu2.from_host_bytes(bytemuck::cast_slice(&g_slot), Shape::from_dims(&[1]), DType::U32).unwrap();
+            let mut gco_g = gpu2.alloc_zeros(Shape::from_dims(&[1, conv_dim]), DType::F32).unwrap();
+            let mut gout_g = gpu2.alloc_zeros(Shape::from_dims(&[1, val_dim]), DType::BF16).unwrap();
+
+            gpu2.begin_graph_capture().unwrap();
+            gpu2.gated_deltanet_batched(&gqkvz_g, &gab_g, &g2_cw, &g2_al, &g2_dtb, &g2_nw, &mut g2_cp, &mut g2_sp, &gs_g, None, 1, nkh, nvh, khd, vhd, ck, Some(&mut gco_g), &mut gout_g).unwrap();
+            assert!(gpu2.end_graph_capture(777).unwrap());
+            assert!(gpu2.replay_graph(777).unwrap());
+            assert!(max_abs_diff(&cpu, &gpu2, &cout_g, &gout_g) < 1e-2, "graph capture gdn parity");
+        }
     }
 }
