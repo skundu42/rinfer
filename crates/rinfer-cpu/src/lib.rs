@@ -1228,6 +1228,56 @@ impl ComputeBackend for CpuBackend {
         )
     }
 
+    fn inkling2_sconv_static_add_residual(
+        &self,
+        x: &Tensor,
+        weight: &Tensor,
+        conv_pool: &mut Tensor,
+        seq_slots: &Tensor,
+        query_start_loc: Option<&Tensor>,
+        num_seqs: usize,
+        kernel_size: usize,
+        residual_in: Option<&Tensor>,
+        residual_f32: &mut Tensor,
+        out_dt: Option<&mut Tensor>,
+    ) -> Result<()> {
+        inkling2::sconv_static_add_residual(
+            x,
+            weight,
+            conv_pool,
+            seq_slots,
+            query_start_loc,
+            num_seqs,
+            kernel_size,
+            residual_in,
+            residual_f32,
+            out_dt,
+        )
+    }
+
+    fn inkling2_kv_norm_and_cache(
+        &self,
+        k: &Tensor,
+        v: &Tensor,
+        k_cache: &mut Tensor,
+        v_cache: &mut Tensor,
+        slot_mapping: &Tensor,
+        qk_thresh: f32,
+        eps: f32,
+        kv_scale: Option<(f32, f32)>,
+    ) -> Result<()> {
+        inkling2::kv_norm_and_cache(
+            k,
+            v,
+            k_cache,
+            v_cache,
+            slot_mapping,
+            qk_thresh,
+            eps,
+            kv_scale,
+        )
+    }
+
     fn split_qgate_kv(
         &self,
         fused: &Tensor,

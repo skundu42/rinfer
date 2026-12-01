@@ -178,6 +178,161 @@ pub fn sconv_static(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn sconv_static_add_residual(
+    x: &Tensor,
+    weight: &Tensor,
+    conv_pool: &mut Tensor,
+    seq_slots: &Tensor,
+    query_start_loc: Option<&Tensor>,
+    num_seqs: usize,
+    kernel_size: usize,
+    residual_in: Option<&Tensor>,
+    residual_f32: &mut Tensor,
+    out_dt: Option<&mut Tensor>,
+) -> Result<()> {
+    if residual_f32.dtype != DType::F32 {
+        return Err(RinferError::InvalidArgument(
+            "inkling2_sconv_static_add_residual requires F32 residual_f32".into(),
+        ));
+    }
+    let total_t = x.shape.dim(0)?;
+    let channels = x.shape.dim(1)?;
+    if num_seqs == 0 || total_t == 0 {
+        return Ok(());
+    }
+    let hist = kernel_size.saturating_sub(1);
+    let x_dt = x.dtype;
+    let w_dt = weight.dtype;
+    let xb = cpu_bytes(x)?;
+    let wb = cpu_bytes(weight)?;
+    let slots_b = cpu_bytes(seq_slots)?;
+    let qsl_b: Option<Vec<u8>> = match query_start_loc {
+        Some(q) => Some(cpu_bytes(q)?.to_vec()),
+        None => None,
+    };
+    let res_in_vec: Option<(Vec<u8>, DType)> = match residual_in {
+        Some(r) => Some((cpu_bytes(r)?.to_vec(), r.dtype)),
+        None => None,
+    };
+    let pool_b = cpu_bytes_mut(conv_pool)?;
+    let res_f32_b = cpu_bytes_mut(residual_f32)?;
+    let out_dt_val = out_dt.as_ref().map(|o| o.dtype);
+    let mut out_b = match out_dt {
+        Some(o) => Some(cpu_bytes_mut(o)?),
+        None => None,
+    };
+    let res_scale = 1.0 / (kernel_size as f32 + 1.0).sqrt();
+
+    for s in 0..num_seqs {
+        let slot = read_u32(slots_b, s) as usize;
+        let (tok_start, tok_end) = match &qsl_b {
+            Some(qb) => (read_i32(qb, s) as usize, read_i32(qb, s + 1) as usize),
+            None => (s, s + 1),
+        };
+        for tok in tok_start..tok_end {
+            for c in 0..channels {
+                let idx = tok * channels + c;
+                let x_curr = read_f32_elem(xb, idx, x_dt);
+                let p_base = (slot * channels + c) * hist;
+                let w_base = c * kernel_size;
+                let mut conv = 0.0f32;
+                for i in 0..hist {
+                    conv += read_f32_raw(pool_b, p_base + i) * read_f32_elem(wb, w_base + i, w_dt);
+                }
+                conv += x_curr * read_f32_elem(wb, w_base + hist, w_dt);
+                if hist > 0 {
+                    for i in 0..hist - 1 {
+                        let nxt = read_f32_raw(pool_b, p_base + i + 1);
+                        write_f32_raw(pool_b, p_base + i, nxt);
+                    }
+                    write_f32_raw(pool_b, p_base + hist - 1, x_curr);
+                }
+                let conv_out = (conv + x_curr) * res_scale;
+                let base_r = match &res_in_vec {
+                    Some((rb, rdt)) => read_f32_elem(rb, idx, *rdt),
+                    None => read_f32_raw(res_f32_b, idx),
+                };
+                let new_res = base_r + conv_out;
+                write_f32_raw(res_f32_b, idx, new_res);
+                if let (Some(ob), Some(odt)) = (out_b.as_deref_mut(), out_dt_val) {
+                    write_f32_elem(ob, idx, odt, new_res);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn kv_norm_and_cache(
+    k: &Tensor,
+    v: &Tensor,
+    k_cache: &mut Tensor,
+    v_cache: &mut Tensor,
+    slot_mapping: &Tensor,
+    qk_thresh: f32,
+    eps: f32,
+    kv_scale: Option<(f32, f32)>,
+) -> Result<()> {
+    let num_tokens = k.shape.dim(0)?;
+    let num_kv_heads = k.shape.dim(1)?;
+    let head_dim = k.shape.dim(2)?;
+    if num_tokens == 0 || num_kv_heads == 0 || head_dim == 0 {
+        return Ok(());
+    }
+    let block_size = k_cache.shape.dim(2)?;
+    let k_dt = k.dtype;
+    let v_dt = v.dtype;
+    let kc_dt = k_cache.dtype;
+    let vc_dt = v_cache.dtype;
+    let (k_inv_scale, v_inv_scale) = match kv_scale {
+        Some((ks, vs)) => (1.0 / ks.max(1e-8), 1.0 / vs.max(1e-8)),
+        None => (1.0, 1.0),
+    };
+    let kb = cpu_bytes(k)?;
+    let vb = cpu_bytes(v)?;
+    let sm_b = cpu_bytes(slot_mapping)?;
+    if sm_b.len() / 4 != num_tokens {
+        return Err(RinferError::ShapeMismatch(
+            "slot_mapping len != num_tokens".into(),
+        ));
+    }
+    let kc_b = cpu_bytes_mut(k_cache)?;
+    let vc_b = cpu_bytes_mut(v_cache)?;
+
+    for ti in 0..num_tokens {
+        let slot = read_i32(sm_b, ti);
+        if slot < 0 {
+            continue;
+        }
+        let slot_u = slot as usize;
+        let blk = slot_u / block_size;
+        let off = slot_u % block_size;
+        for hi in 0..num_kv_heads {
+            let src_base = (ti * num_kv_heads + hi) * head_dim;
+            let dst_base = ((blk * num_kv_heads + hi) * block_size + off) * head_dim;
+            let mut k_sq = 0.0f32;
+            let mut v_sq = 0.0f32;
+            for d in 0..head_dim {
+                let kv = read_f32_elem(kb, src_base + d, k_dt);
+                let vv = read_f32_elem(vb, src_base + d, v_dt);
+                k_sq += kv * kv;
+                v_sq += vv * vv;
+            }
+            let k_clip = (qk_thresh / (k_sq.sqrt() + 1e-6)).min(1.0) * k_inv_scale;
+            let v_inv = (1.0 / (v_sq / head_dim as f32 + eps).sqrt()) * v_inv_scale;
+            for d in 0..head_dim {
+                let kv = read_f32_elem(kb, src_base + d, k_dt) * k_clip;
+                let vv = read_f32_elem(vb, src_base + d, v_dt) * v_inv;
+                write_f32_elem(kc_b, dst_base + d, kc_dt, kv);
+                write_f32_elem(vc_b, dst_base + d, vc_dt, vv);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn sconv_dynamic(
     x: &Tensor,
     static_w: &Tensor,

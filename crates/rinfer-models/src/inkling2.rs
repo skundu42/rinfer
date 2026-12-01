@@ -293,8 +293,6 @@ struct Inkling2Scratchpad {
     prev_hidden: Tensor,
     prev_blocks: Vec<Tensor>,
     residual_f32: Tensor,
-    block_res_f32: Tensor,
-    post_conv_f32: Tensor,
 
     attn_res_1: Tensor,
     attn_res_3: Tensor,
@@ -329,7 +327,6 @@ struct Inkling2Scratchpad {
     attn_out: Tensor,
     gated_out: Tensor,
     o_proj: Tensor,
-    post_attn_conv: Tensor,
 
     mlp_in: Tensor,
     router_in_f32: Tensor,
@@ -338,7 +335,6 @@ struct Inkling2Scratchpad {
     expert_weights: Tensor,
     moe_inter: Tensor,
     moe_out: Tensor,
-    post_mlp_conv: Tensor,
 
     last_hidden: Tensor,
     logits_buf: Tensor,
@@ -414,8 +410,6 @@ impl Inkling2Scratchpad {
             prev_hidden: backend.alloc(Shape::new(&[cap_t, h])?, dt)?,
             prev_blocks,
             residual_f32: backend.alloc(Shape::new(&[cap_t, h])?, DType::F32)?,
-            block_res_f32: backend.alloc(Shape::new(&[cap_t, h])?, DType::F32)?,
-            post_conv_f32: backend.alloc(Shape::new(&[cap_t, h])?, DType::F32)?,
             attn_res_1: backend.alloc(Shape::new(&[cap_t, h])?, DType::F32)?,
             attn_res_3: backend.alloc(Shape::new(&[3 * cap_t, h])?, DType::F32)?,
             msg_out_4: backend.alloc(Shape::new(&[4 * cap_t, h])?, DType::F32)?,
@@ -446,7 +440,6 @@ impl Inkling2Scratchpad {
             attn_out: backend.alloc(Shape::new(&[cap_t, q_dim])?, dt)?,
             gated_out: backend.alloc(Shape::new(&[cap_t, q_dim])?, dt)?,
             o_proj: backend.alloc(Shape::new(&[cap_t, h])?, dt)?,
-            post_attn_conv: backend.alloc(Shape::new(&[cap_t, h])?, dt)?,
             mlp_in: backend.alloc(Shape::new(&[cap_t, h])?, dt)?,
             router_in_f32: backend.alloc(Shape::new(&[cap_t, h])?, DType::F32)?,
             router_logits: backend.alloc(Shape::new(&[cap_t, n_e])?, DType::F32)?,
@@ -454,7 +447,6 @@ impl Inkling2Scratchpad {
             expert_weights: backend.alloc(Shape::new(&[cap_t, top_k])?, DType::F32)?,
             moe_inter: backend.alloc(Shape::new(&[cap_t * top_k, inter])?, DType::F16)?,
             moe_out: backend.alloc(Shape::new(&[cap_t, h])?, dt)?,
-            post_mlp_conv: backend.alloc(Shape::new(&[cap_t, h])?, dt)?,
             last_hidden: backend.alloc(Shape::new(&[cap_out, h])?, dt)?,
             logits_buf: backend.alloc(Shape::new(&[cap_out, config.vocab_size])?, dt)?,
             greedy_ids_buf: backend.alloc(Shape::new(&[cap_out])?, DType::U32)?,
@@ -472,6 +464,89 @@ enum Inkling2OutMode {
     Logits,
     GreedyIds,
     AllHiddenF32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum Ink2Stage {
+    Embed = 0,
+    AttnRes = 1,
+    WqgrsWkv = 2,
+    Sconv = 3,
+    KvCache = 4,
+    Attn = 5,
+    WoUd = 6,
+    Router = 7,
+    Nvfp4Moe = 8,
+    Mxfp8Moe = 9,
+    LmHead = 10,
+}
+
+const INK2_NUM_STAGES: usize = 11;
+
+#[inline]
+fn ink2_profile_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("RINFER_INK2_PROFILE").as_deref() == Ok("1"))
+}
+
+struct Ink2Profiler {
+    events: Vec<(Option<Ink2Stage>, Box<dyn std::any::Any + Send + Sync>)>,
+}
+
+impl Ink2Profiler {
+    fn new(backend: &dyn ComputeBackend) -> Result<Option<Self>> {
+        let Some(ev) = backend.inkling2_record_event()? else {
+            return Ok(None);
+        };
+        let mut events = Vec::with_capacity(640);
+        events.push((None, ev));
+        Ok(Some(Self { events }))
+    }
+
+    fn mark(&mut self, backend: &dyn ComputeBackend, stage: Ink2Stage) -> Result<()> {
+        if let Some(ev) = backend.inkling2_record_event()? {
+            self.events.push((Some(stage), ev));
+        }
+        Ok(())
+    }
+
+    fn finish_and_print(
+        self,
+        backend: &dyn ComputeBackend,
+        t: usize,
+        p_toks: usize,
+        d_seqs: usize,
+    ) -> Result<()> {
+        let mut ms = [0.0f64; INK2_NUM_STAGES];
+        for w in self.events.windows(2) {
+            if let Some(st) = w[1].0 {
+                if let Some(dt) = backend.inkling2_elapsed_ms(&*w[0].1, &*w[1].1)? {
+                    ms[st as usize] += dt as f64;
+                }
+            }
+        }
+        let total: f64 = ms.iter().sum();
+        let inv_t = 1.0 / (t.max(1) as f64);
+        eprintln!(
+            "[ink2_profile] t={t} prefill={p_toks} decode={d_seqs} total={total:.3}ms ({:.4}ms/tok) | \
+             attn_res={:.3}ms wqgrs/wkv={:.3}ms sconv={:.3}ms kv_cache={:.3}ms attn={:.3}ms \
+             wo_ud={:.3}ms router={:.3}ms nvfp4_moe={:.3}ms mxfp8_moe={:.3}ms lm_head={:.3}ms embed={:.3}ms",
+            total * inv_t,
+            ms[Ink2Stage::AttnRes as usize],
+            ms[Ink2Stage::WqgrsWkv as usize],
+            ms[Ink2Stage::Sconv as usize],
+            ms[Ink2Stage::KvCache as usize],
+            ms[Ink2Stage::Attn as usize],
+            ms[Ink2Stage::WoUd as usize],
+            ms[Ink2Stage::Router as usize],
+            ms[Ink2Stage::Nvfp4Moe as usize],
+            ms[Ink2Stage::Mxfp8Moe as usize],
+            ms[Ink2Stage::LmHead as usize],
+            ms[Ink2Stage::Embed as usize],
+        );
+        Ok(())
+    }
 }
 
 pub struct Inkling2LoopModel {
@@ -1179,6 +1254,18 @@ impl Inkling2LoopModel {
         )
     }
 
+    #[inline]
+    fn prof_mark(
+        prof: &mut Option<Ink2Profiler>,
+        b: &dyn ComputeBackend,
+        stage: Ink2Stage,
+    ) -> Result<()> {
+        if let Some(p) = prof.as_mut() {
+            p.mark(b, stage)?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_layer(
         &self,
@@ -1203,6 +1290,7 @@ impl Inkling2LoopModel {
         d_bt_t: Option<&Tensor>,
         d_ctx_t: Option<&Tensor>,
         d_cslots_t: Option<&Tensor>,
+        prof: &mut Option<Ink2Profiler>,
     ) -> Result<()> {
         let b = self.backend.as_ref();
         let h = self.config.hidden_size;
@@ -1317,6 +1405,7 @@ impl Inkling2LoopModel {
                 b.rmsnorm(&vh, vn, eps, 0.0, &mut v_in_t)?;
             }
         }
+        Self::prof_mark(prof, b, Ink2Stage::AttnRes)?;
 
         // Fused Q + gate_attn + rel_states + sinks projection, split + L2 clip
         let q_dim = layer.num_heads * layer.head_dim;
@@ -1454,6 +1543,7 @@ impl Inkling2LoopModel {
             b.matmul(&v_in_t, &wv, &mut v_proj_t)?;
             (&k_in_t, &v_in_t)
         };
+        Self::prof_mark(prof, b, Ink2Stage::WqgrsWkv)?;
         let mut k_conv_t = Self::view_prefix_2d(&sp.k_conv, t, kv_dim)?;
         run_kv_sconv(
             k_in_eff,
@@ -1463,15 +1553,7 @@ impl Inkling2LoopModel {
             &mut sp.dyn_k_w,
             &mut k_conv_t,
         )?;
-        let mut k_heads_t = k_conv_t.view_reshape(&[t, layer.num_kv_heads, layer.head_dim])?;
-        b.inkling2_l2_clip_scale(
-            &mut k_heads_t,
-            None,
-            None,
-            self.icfg.qk_l2_clip_threshold,
-            0.0,
-            1.0,
-        )?;
+        let k_heads_t = k_conv_t.view_reshape(&[t, layer.num_kv_heads, layer.head_dim])?;
 
         let mut v_conv_t = Self::view_prefix_2d(&sp.v_conv, t, kv_dim)?;
         run_kv_sconv(
@@ -1482,20 +1564,21 @@ impl Inkling2LoopModel {
             &mut sp.dyn_v_w,
             &mut v_conv_t,
         )?;
-        // Borrow k_proj_t as temporary normalized V buffer since k_heads_t is in k_conv_t!
-        let mut v_heads_t = k_proj_t.view_reshape(&[t, layer.num_kv_heads, layer.head_dim])?;
+        Self::prof_mark(prof, b, Ink2Stage::Sconv)?;
         let v_conv_heads = v_conv_t.view_reshape(&[t, layer.num_kv_heads, layer.head_dim])?;
-        b.inkling2_unweighted_rmsnorm(&v_conv_heads, eps, &mut v_heads_t)?;
 
-        // Write KV cache
-        b.reshape_and_cache(
+        // Fused K L2-clip + V unweighted RMSNorm + paged KV cache write
+        b.inkling2_kv_norm_and_cache(
             &k_heads_t,
-            &v_heads_t,
+            &v_conv_heads,
             &mut kv_pool.k_caches[cache_layer_idx],
             &mut kv_pool.v_caches[cache_layer_idx],
             slot_mapping_t,
+            self.icfg.qk_l2_clip_threshold,
+            eps,
             None,
         )?;
+        Self::prof_mark(prof, b, Ink2Stage::KvCache)?;
 
         // Attention
         let attn_out_t = Self::view_prefix_2d(&sp.attn_out, t, q_dim)?;
@@ -1547,53 +1630,84 @@ impl Inkling2LoopModel {
                 &mut do_t,
             )?;
         }
+        Self::prof_mark(prof, b, Ink2Stage::Attn)?;
 
         // Gated output projection + post_attention_convolution (gate_proj_t came from fused wqgrs)
         let mut gated_t = Self::view_prefix_2d(&sp.gated_out, t, q_dim)?;
         b.inkling2_sigmoid_mul(&attn_out_t, &gate_proj_t, &mut gated_t)?;
         let mut o_proj_t = sp.o_proj.slice_outer(0, t)?;
         b.matmul(&gated_t, &layer.wo_ud, &mut o_proj_t)?;
+        Self::prof_mark(prof, b, Ink2Stage::WoUd)?;
 
-        let post_attn_t = sp.post_attn_conv.slice_outer(0, t)?;
-        if p_toks > 0 {
-            let px = o_proj_t.slice_outer(0, p_toks)?;
-            let mut po = post_attn_t.slice_outer(0, p_toks)?;
-            b.inkling2_sconv_static(
-                &px,
-                &layer.attn_sconv,
-                &mut conv_pool.attn_pools[cache_layer_idx],
-                p_cslots_t.unwrap(),
-                Some(p_qsl_t.unwrap()),
-                p_seqs,
-                k_sz,
-                &mut po,
-            )?;
-        }
-        if d_seqs > 0 {
-            let dx = o_proj_t.slice_outer(p_toks, t)?;
-            let mut do_t = post_attn_t.slice_outer(p_toks, t)?;
-            b.inkling2_sconv_static(
-                &dx,
-                &layer.attn_sconv,
-                &mut conv_pool.attn_pools[cache_layer_idx],
-                d_cslots_t.unwrap(),
-                None,
-                d_seqs,
-                k_sz,
-                &mut do_t,
-            )?;
-        }
-
-        // Residual / block boundary before MLP
-        let mut res_f32 = sp.residual_f32.slice_outer(0, t)?;
-        b.cast_dtype(&post_attn_t, &mut res_f32)?;
+        // Post-attention sconv + residual / block boundary before MLP
+        let res_f32 = sp.residual_f32.slice_outer(0, t)?;
         if layer.is_block_boundary {
+            if p_toks > 0 {
+                let px = o_proj_t.slice_outer(0, p_toks)?;
+                let mut pr = res_f32.slice_outer(0, p_toks)?;
+                b.inkling2_sconv_static(
+                    &px,
+                    &layer.attn_sconv,
+                    &mut conv_pool.attn_pools[cache_layer_idx],
+                    p_cslots_t.unwrap(),
+                    Some(p_qsl_t.unwrap()),
+                    p_seqs,
+                    k_sz,
+                    &mut pr,
+                )?;
+            }
+            if d_seqs > 0 {
+                let dx = o_proj_t.slice_outer(p_toks, t)?;
+                let mut dr = res_f32.slice_outer(p_toks, t)?;
+                b.inkling2_sconv_static(
+                    &dx,
+                    &layer.attn_sconv,
+                    &mut conv_pool.attn_pools[cache_layer_idx],
+                    d_cslots_t.unwrap(),
+                    None,
+                    d_seqs,
+                    k_sz,
+                    &mut dr,
+                )?;
+            }
             block_slices.push(block_res_t);
         } else {
-            let mut br_f32 = sp.block_res_f32.slice_outer(0, t)?;
-            b.cast_dtype(&block_res_t, &mut br_f32)?;
-            b.add_inplace(&mut res_f32, &br_f32)?;
+            if p_toks > 0 {
+                let px = o_proj_t.slice_outer(0, p_toks)?;
+                let p_br = block_res_t.slice_outer(0, p_toks)?;
+                let mut pr = res_f32.slice_outer(0, p_toks)?;
+                b.inkling2_sconv_static_add_residual(
+                    &px,
+                    &layer.attn_sconv,
+                    &mut conv_pool.attn_pools[cache_layer_idx],
+                    p_cslots_t.unwrap(),
+                    Some(p_qsl_t.unwrap()),
+                    p_seqs,
+                    k_sz,
+                    Some(&p_br),
+                    &mut pr,
+                    None,
+                )?;
+            }
+            if d_seqs > 0 {
+                let dx = o_proj_t.slice_outer(p_toks, t)?;
+                let d_br = block_res_t.slice_outer(p_toks, t)?;
+                let mut dr = res_f32.slice_outer(p_toks, t)?;
+                b.inkling2_sconv_static_add_residual(
+                    &dx,
+                    &layer.attn_sconv,
+                    &mut conv_pool.attn_pools[cache_layer_idx],
+                    d_cslots_t.unwrap(),
+                    None,
+                    d_seqs,
+                    k_sz,
+                    Some(&d_br),
+                    &mut dr,
+                    None,
+                )?;
+            }
         }
+        Self::prof_mark(prof, b, Ink2Stage::Sconv)?;
 
         // MLP input attention residual + optional mlp message gate
         let mlp_res_view = {
@@ -1614,6 +1728,7 @@ impl Inkling2LoopModel {
         } else {
             b.rmsnorm(&mlp_res_view, &layer.mlp_norm, eps, 0.0, &mut mlp_in_t)?;
         }
+        Self::prof_mark(prof, b, Ink2Stage::AttnRes)?;
 
         // Router (F32) + MoE (NVFP4 or MXFP8)
         let mut r_in = sp.router_in_f32.slice_outer(0, t)?;
@@ -1632,6 +1747,7 @@ impl Inkling2LoopModel {
             &mut eids_t,
             &mut ewts_t,
         )?;
+        Self::prof_mark(prof, b, Ink2Stage::Router)?;
         let _ = n_e;
         let _ = num_blocks;
         let mut moe_inter_t = sp.moe_inter.slice_outer(0, t * top_k)?;
@@ -1679,6 +1795,7 @@ impl Inkling2LoopModel {
                         &mut moe_out_t,
                     )?;
                 }
+                Self::prof_mark(prof, b, Ink2Stage::Nvfp4Moe)?;
             }
             Inkling2ExpertsWeights::MxFp8 {
                 w13_fp8,
@@ -1699,15 +1816,17 @@ impl Inkling2LoopModel {
                     &mut moe_inter_t,
                     &mut moe_out_t,
                 )?;
+                Self::prof_mark(prof, b, Ink2Stage::Mxfp8Moe)?;
             }
         }
 
-        // Post MLP convolution + add to residual_f32 -> hidden (dt)
-        let post_mlp_t = sp.post_mlp_conv.slice_outer(0, t)?;
+        // Post MLP convolution + add to residual_f32 -> hidden (dt) in ONE fused kernel
+        let next_hidden_t = sp.hidden.slice_outer(0, t)?;
         if p_toks > 0 {
             let px = moe_out_t.slice_outer(0, p_toks)?;
-            let mut po = post_mlp_t.slice_outer(0, p_toks)?;
-            b.inkling2_sconv_static(
+            let mut pr = res_f32.slice_outer(0, p_toks)?;
+            let mut ph = next_hidden_t.slice_outer(0, p_toks)?;
+            b.inkling2_sconv_static_add_residual(
                 &px,
                 &layer.mlp_sconv,
                 &mut conv_pool.mlp_pools[cache_layer_idx],
@@ -1715,13 +1834,16 @@ impl Inkling2LoopModel {
                 Some(p_qsl_t.unwrap()),
                 p_seqs,
                 k_sz,
-                &mut po,
+                None,
+                &mut pr,
+                Some(&mut ph),
             )?;
         }
         if d_seqs > 0 {
             let dx = moe_out_t.slice_outer(p_toks, t)?;
-            let mut do_t = post_mlp_t.slice_outer(p_toks, t)?;
-            b.inkling2_sconv_static(
+            let mut dr = res_f32.slice_outer(p_toks, t)?;
+            let mut dh = next_hidden_t.slice_outer(p_toks, t)?;
+            b.inkling2_sconv_static_add_residual(
                 &dx,
                 &layer.mlp_sconv,
                 &mut conv_pool.mlp_pools[cache_layer_idx],
@@ -1729,15 +1851,12 @@ impl Inkling2LoopModel {
                 None,
                 d_seqs,
                 k_sz,
-                &mut do_t,
+                None,
+                &mut dr,
+                Some(&mut dh),
             )?;
         }
-
-        let mut pc_f32 = sp.post_conv_f32.slice_outer(0, t)?;
-        b.cast_dtype(&post_mlp_t, &mut pc_f32)?;
-        b.add_inplace(&mut res_f32, &pc_f32)?;
-        let mut next_hidden_t = sp.hidden.slice_outer(0, t)?;
-        b.cast_dtype(&res_f32, &mut next_hidden_t)?;
+        Self::prof_mark(prof, b, Ink2Stage::Sconv)?;
         Ok(())
     }
 
@@ -1884,7 +2003,9 @@ impl Inkling2LoopModel {
             None
         };
 
-        let graph_eligible = b.supports_cuda_graphs()
+        let profile_enabled = ink2_profile_enabled();
+        let graph_eligible = !profile_enabled
+            && b.supports_cuda_graphs()
             && p_toks == 0
             && d_seqs > 0
             && d_seqs == t
@@ -1922,6 +2043,12 @@ impl Inkling2LoopModel {
             b.begin_graph_capture()?;
         }
 
+        let mut prof = if profile_enabled {
+            Ink2Profiler::new(b)?
+        } else {
+            None
+        };
+
         if !batch.cow_copies.is_empty() {
             b.copy_blocks(&mut kv_pool.k_caches, &mut kv_pool.v_caches, &batch.cow_copies)?;
         }
@@ -1939,6 +2066,7 @@ impl Inkling2LoopModel {
             let mut hidden_t = sp.hidden.slice_outer(0, t)?;
             b.rmsnorm(&raw_emb, &self.embed_norm, eps, 0.0, &mut hidden_t)?;
         }
+        Self::prof_mark(&mut prof, b, Ink2Stage::Embed)?;
 
         let loop_start = self.icfg.loop_start.min(self.layers.len());
         let loop_end = self.icfg.loop_end.min(self.layers.len());
@@ -1959,6 +2087,7 @@ impl Inkling2LoopModel {
                 &positions_t, &slot_mapping_t,
                 p_qsl_t.as_ref(), p_sl_t.as_ref(), p_bt_t.as_ref(), p_cslots_t.as_ref(),
                 d_bt_t.as_ref(), d_ctx_t.as_ref(), d_cslots_t.as_ref(),
+                &mut prof,
             )?;
             if is_bound {
                 block_count += 1;
@@ -1992,6 +2121,7 @@ impl Inkling2LoopModel {
                 &positions_t, &slot_mapping_t,
                 p_qsl_t.as_ref(), p_sl_t.as_ref(), p_bt_t.as_ref(), p_cslots_t.as_ref(),
                 d_bt_t.as_ref(), d_ctx_t.as_ref(), d_cslots_t.as_ref(),
+                &mut prof,
             )?;
             if is_bound {
                 block_count += 1;
@@ -2038,6 +2168,7 @@ impl Inkling2LoopModel {
                     let mut mo4 = sp.msg_out_4.slice_outer(0, 4 * t)?.view_reshape(&[4, t, h])?;
                     b.inkling2_attn_res_mix(&refs, &self.message_queries[ll], eps, &mut mo4)?;
                 }
+                Self::prof_mark(&mut prof, b, Ink2Stage::AttnRes)?;
                 let is_bound = self.layers[l].is_block_boundary;
                 if is_bound {
                     let mut dst = sp.block_states[block_count].slice_outer(0, t)?;
@@ -2050,6 +2181,7 @@ impl Inkling2LoopModel {
                     &positions_t, &slot_mapping_t,
                     p_qsl_t.as_ref(), p_sl_t.as_ref(), p_bt_t.as_ref(), p_cslots_t.as_ref(),
                     d_bt_t.as_ref(), d_ctx_t.as_ref(), d_cslots_t.as_ref(),
+                    &mut prof,
                 )?;
                 if is_bound {
                     block_count += 1;
@@ -2071,6 +2203,7 @@ impl Inkling2LoopModel {
                 &positions_t, &slot_mapping_t,
                 p_qsl_t.as_ref(), p_sl_t.as_ref(), p_bt_t.as_ref(), p_cslots_t.as_ref(),
                 d_bt_t.as_ref(), d_ctx_t.as_ref(), d_cslots_t.as_ref(),
+                &mut prof,
             )?;
             if is_bound {
                 block_count += 1;
@@ -2091,10 +2224,14 @@ impl Inkling2LoopModel {
         };
         let mut final_hidden = sp.hidden.slice_outer(0, t)?;
         b.rmsnorm(&final_res, &self.final_norm, eps, 0.0, &mut final_hidden)?;
+        Self::prof_mark(&mut prof, b, Ink2Stage::AttnRes)?;
 
         if mode == Inkling2OutMode::AllHiddenF32 {
             let mut out_f32 = b.alloc(Shape::new(&[t, h])?, DType::F32)?;
             b.cast_dtype(&final_hidden, &mut out_f32)?;
+            if let Some(p) = prof {
+                p.finish_and_print(b, t, p_toks, d_seqs)?;
+            }
             return Ok(Some(out_f32));
         }
         if num_out == 0 {
@@ -2102,6 +2239,9 @@ impl Inkling2LoopModel {
                 if b.end_graph_capture(gk)? {
                     b.replay_graph(gk)?;
                 }
+            }
+            if let Some(p) = prof {
+                p.finish_and_print(b, t, p_toks, d_seqs)?;
             }
             return Ok(None);
         }
@@ -2126,11 +2266,15 @@ impl Inkling2LoopModel {
             }
             logits_dt
         };
+        Self::prof_mark(&mut prof, b, Ink2Stage::LmHead)?;
 
         if let Some(gk) = graph_key {
             if b.end_graph_capture(gk)? {
                 b.replay_graph(gk)?;
             }
+        }
+        if let Some(p) = prof {
+            p.finish_and_print(b, t, p_toks, d_seqs)?;
         }
         Ok(Some(res_t))
     }
@@ -2576,6 +2720,114 @@ mod tests {
             let g_cpu = m_cpu2.forward_greedy(&b_dec, &mut kc2).unwrap();
             let g_gpu = m_gpu2.forward_greedy(&b_dec, &mut kg2).unwrap();
             assert_eq!(g_cpu, g_gpu, "forward_greedy step {step} mismatch");
+        }
+    }
+
+    #[test]
+    fn test_inkling2_fused_sconv_add_residual_and_kv_norm_cache_cpu() {
+        let cpu = CpuBackend::new();
+        let t = 5usize;
+        let c = 32usize;
+        let k_sz = 4usize;
+        let max_slots = 4usize;
+        let qsl = vec![0i32, 3, 5];
+        let slots = vec![2u32, 0u32];
+
+        let x_v: Vec<f32> = (0..t * c).map(|i| ((i % 17) as f32 - 8.0) * 0.1).collect();
+        let w_v: Vec<f32> = (0..c * k_sz).map(|i| ((i % 9) as f32 - 4.0) * 0.1).collect();
+        let r_v: Vec<f32> = (0..t * c).map(|i| ((i % 13) as f32 - 6.0) * 0.15).collect();
+
+        let to_bf16_tensor = |vals: &[f32], dims: &[usize]| -> Tensor {
+            let b: Vec<u8> = vals
+                .iter()
+                .flat_map(|&v| bf16::from_f32(v).to_bits().to_le_bytes())
+                .collect();
+            cpu.from_host_bytes(&b, Shape::new(dims).unwrap(), DType::BF16).unwrap()
+        };
+
+        let x = to_bf16_tensor(&x_v, &[t, c]);
+        let w = cpu.from_host_bytes(bytemuck::cast_slice(&w_v), Shape::new(&[c, k_sz]).unwrap(), DType::F32).unwrap();
+        let res_in_bf16 = to_bf16_tensor(&r_v, &[t, c]);
+        let qsl_t = cpu.from_host_bytes(bytemuck::cast_slice(&qsl), Shape::new(&[3]).unwrap(), DType::I32).unwrap();
+        let sl_t = cpu.from_host_bytes(bytemuck::cast_slice(&slots), Shape::new(&[2]).unwrap(), DType::U32).unwrap();
+
+        // Compare fused prefill (residual_in = Some, out_dt = None) against unfused sconv_static + add
+        let mut pool_ref = cpu.alloc_zeros(Shape::new(&[max_slots, c, k_sz - 1]).unwrap(), DType::F32).unwrap();
+        let mut conv_ref = cpu.alloc_zeros(Shape::new(&[t, c]).unwrap(), DType::F32).unwrap();
+        cpu.inkling2_sconv_static(&x, &w, &mut pool_ref, &sl_t, Some(&qsl_t), 2, k_sz, &mut conv_ref).unwrap();
+
+        let mut pool_fused = cpu.alloc_zeros(Shape::new(&[max_slots, c, k_sz - 1]).unwrap(), DType::F32).unwrap();
+        let mut res_fused = cpu.alloc_zeros(Shape::new(&[t, c]).unwrap(), DType::F32).unwrap();
+        cpu.inkling2_sconv_static_add_residual(
+            &x, &w, &mut pool_fused, &sl_t, Some(&qsl_t), 2, k_sz, Some(&res_in_bf16), &mut res_fused, None,
+        ).unwrap();
+
+        let conv_ref_bytes = cpu.copy_to_host(&conv_ref).unwrap();
+        let conv_ref_f: &[f32] = bytemuck::cast_slice(&conv_ref_bytes);
+        let res_in_bytes = cpu.copy_to_host(&res_in_bf16).unwrap();
+        let res_fused_bytes = cpu.copy_to_host(&res_fused).unwrap();
+        let res_fused_f: &[f32] = bytemuck::cast_slice(&res_fused_bytes);
+        for i in 0..t * c {
+            let exp = read_f32_elem(&res_in_bytes, i, DType::BF16) + conv_ref_f[i];
+            assert!((res_fused_f[i] - exp).abs() < 1e-5, "sconv prefill mismatch at {i}");
+        }
+
+        // Now decode step (residual_in = None, out_dt = Some)
+        let x_d = to_bf16_tensor(&x_v[0..2 * c], &[2, c]);
+        let mut conv_d_ref = cpu.alloc_zeros(Shape::new(&[2, c]).unwrap(), DType::F32).unwrap();
+        cpu.inkling2_sconv_static(&x_d, &w, &mut pool_ref, &sl_t, None, 2, k_sz, &mut conv_d_ref).unwrap();
+        let mut res_d_fused = cpu.from_host_bytes(bytemuck::cast_slice(&r_v[0..2 * c]), Shape::new(&[2, c]).unwrap(), DType::F32).unwrap();
+        let mut out_d_fused = cpu.alloc_zeros(Shape::new(&[2, c]).unwrap(), DType::BF16).unwrap();
+        cpu.inkling2_sconv_static_add_residual(
+            &x_d, &w, &mut pool_fused, &sl_t, None, 2, k_sz, None, &mut res_d_fused, Some(&mut out_d_fused),
+        ).unwrap();
+
+        let conv_d_bytes = cpu.copy_to_host(&conv_d_ref).unwrap();
+        let conv_d_f: &[f32] = bytemuck::cast_slice(&conv_d_bytes);
+        let res_d_bytes = cpu.copy_to_host(&res_d_fused).unwrap();
+        let res_d_f: &[f32] = bytemuck::cast_slice(&res_d_bytes);
+        let out_d_bytes = cpu.copy_to_host(&out_d_fused).unwrap();
+        for i in 0..2 * c {
+            let exp = r_v[i] + conv_d_f[i];
+            assert!((res_d_f[i] - exp).abs() < 1e-5);
+            let out_val = read_f32_elem(&out_d_bytes, i, DType::BF16);
+            assert!((out_val - bf16::from_f32(exp).to_f32()).abs() < 1e-5);
+        }
+
+        // KV norm and cache: compare against unfused l2_clip_scale + unweighted_rmsnorm + reshape_and_cache
+        let kv_t = 3usize;
+        let h_kv = 2usize;
+        let d = 16usize;
+        let bs = 4usize;
+        let num_blks = 3usize;
+        let k_vals: Vec<f32> = (0..kv_t * h_kv * d).map(|i| ((i % 23) as f32 - 11.0) * 0.4).collect();
+        let v_vals: Vec<f32> = (0..kv_t * h_kv * d).map(|i| ((i % 19) as f32 - 9.0) * 0.25).collect();
+        let slots_kv = vec![1i32, -1i32, 9i32];
+
+        let mut k_ref = to_bf16_tensor(&k_vals, &[kv_t, h_kv, d]);
+        let v_in = to_bf16_tensor(&v_vals, &[kv_t, h_kv, d]);
+        let mut v_ref = cpu.alloc_zeros(Shape::new(&[kv_t, h_kv, d]).unwrap(), DType::BF16).unwrap();
+        let sm_t = cpu.from_host_bytes(bytemuck::cast_slice(&slots_kv), Shape::new(&[kv_t]).unwrap(), DType::I32).unwrap();
+        cpu.inkling2_l2_clip_scale(&mut k_ref, None, None, 5.0, 0.0, 1.0).unwrap();
+        cpu.inkling2_unweighted_rmsnorm(&v_in, 1e-6, &mut v_ref).unwrap();
+        let mut kc_ref = cpu.alloc_zeros(Shape::new(&[num_blks, h_kv, bs, d]).unwrap(), DType::BF16).unwrap();
+        let mut vc_ref = cpu.alloc_zeros(Shape::new(&[num_blks, h_kv, bs, d]).unwrap(), DType::BF16).unwrap();
+        cpu.reshape_and_cache(&k_ref, &v_ref, &mut kc_ref, &mut vc_ref, &sm_t, None).unwrap();
+
+        let k_in = to_bf16_tensor(&k_vals, &[kv_t, h_kv, d]);
+        let mut kc_fused = cpu.alloc_zeros(Shape::new(&[num_blks, h_kv, bs, d]).unwrap(), DType::BF16).unwrap();
+        let mut vc_fused = cpu.alloc_zeros(Shape::new(&[num_blks, h_kv, bs, d]).unwrap(), DType::BF16).unwrap();
+        cpu.inkling2_kv_norm_and_cache(&k_in, &v_in, &mut kc_fused, &mut vc_fused, &sm_t, 5.0, 1e-6, None).unwrap();
+
+        let kc_r_b = cpu.copy_to_host(&kc_ref).unwrap();
+        let kc_f_b = cpu.copy_to_host(&kc_fused).unwrap();
+        let vc_r_b = cpu.copy_to_host(&vc_ref).unwrap();
+        let vc_f_b = cpu.copy_to_host(&vc_fused).unwrap();
+        for i in 0..kc_ref.numel() {
+            let dk = (read_f32_elem(&kc_r_b, i, DType::BF16) - read_f32_elem(&kc_f_b, i, DType::BF16)).abs();
+            let dv = (read_f32_elem(&vc_r_b, i, DType::BF16) - read_f32_elem(&vc_f_b, i, DType::BF16)).abs();
+            assert!(dk < 2e-2, "k_cache mismatch at {i}: {dk}");
+            assert!(dv < 2e-2, "v_cache mismatch at {i}: {dv}");
         }
     }
 }

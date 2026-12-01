@@ -1010,6 +1010,61 @@ pub trait ComputeBackend: Send + Sync {
         ))
     }
 
+    /// Fused static short convolution + F32 residual add + optional compute-dtype cast.
+    /// When `residual_in` is `Some(r_in)`, `residual_f32 = f32(r_in) + conv_out`;
+    /// when `residual_in` is `None`, `residual_f32 += conv_out`.
+    /// When `out_dt` is `Some(o)`, writes the updated residual cast to `o.dtype`.
+    #[allow(clippy::too_many_arguments)]
+    fn inkling2_sconv_static_add_residual(
+        &self,
+        _x: &Tensor,
+        _weight: &Tensor,
+        _conv_pool: &mut Tensor,
+        _seq_slots: &Tensor,
+        _query_start_loc: Option<&Tensor>,
+        _num_seqs: usize,
+        _kernel_size: usize,
+        _residual_in: Option<&Tensor>,
+        _residual_f32: &mut Tensor,
+        _out_dt: Option<&mut Tensor>,
+    ) -> Result<()> {
+        Err(crate::error::RinferError::Unsupported(
+            "inkling2_sconv_static_add_residual not implemented".into(),
+        ))
+    }
+
+    /// Fused K L2-clip + V unweighted RMSNorm + paged KV cache write.
+    #[allow(clippy::too_many_arguments)]
+    fn inkling2_kv_norm_and_cache(
+        &self,
+        _k: &Tensor,
+        _v: &Tensor,
+        _k_cache: &mut Tensor,
+        _v_cache: &mut Tensor,
+        _slot_mapping: &Tensor,
+        _qk_thresh: f32,
+        _eps: f32,
+        _kv_scale: Option<(f32, f32)>,
+    ) -> Result<()> {
+        Err(crate::error::RinferError::Unsupported(
+            "inkling2_kv_norm_and_cache not implemented".into(),
+        ))
+    }
+
+    /// Optional GPU stream event handle for Inkling-2 stage profiling.
+    fn inkling2_record_event(&self) -> Result<Option<Box<dyn std::any::Any + Send + Sync>>> {
+        Ok(None)
+    }
+
+    /// Elapsed milliseconds between two events recorded via `inkling2_record_event`.
+    fn inkling2_elapsed_ms(
+        &self,
+        _start: &dyn std::any::Any,
+        _end: &dyn std::any::Any,
+    ) -> Result<Option<f32>> {
+        Ok(None)
+    }
+
     /// Split per-head Q+gate (`[num_heads, 2 * head_dim]`) and optional K, V
     /// from `[T, 2*q_dim]` or `[T, 2*q_dim + 2*kv_dim]`.
     #[allow(clippy::too_many_arguments)]

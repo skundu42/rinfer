@@ -178,6 +178,84 @@ extern "C" __global__ void inkling2_unweighted_rmsnorm_kernel(
     }
 }
 
+extern "C" __global__ void inkling2_kv_norm_and_cache_kernel(
+    const uint8_t* K,
+    const uint8_t* V,
+    uint8_t* KCache,
+    uint8_t* VCache,
+    const int* SlotMapping,
+    uint32_t T,
+    uint32_t H_kv,
+    uint32_t D,
+    uint32_t block_size,
+    float qk_thresh,
+    float eps,
+    float k_inv_scale,
+    float v_inv_scale,
+    int k_dt,
+    int v_dt,
+    int cache_dt
+) {
+    uint32_t hi = blockIdx.x;
+    uint32_t ti = blockIdx.y;
+    uint32_t lane = threadIdx.x;
+    if (ti >= T || hi >= H_kv) return;
+
+    int slot = SlotMapping[ti];
+    if (slot < 0) return;
+
+    uint32_t blk = (uint32_t)slot / block_size;
+    uint32_t off = (uint32_t)slot % block_size;
+    size_t src_base = ((size_t)ti * H_kv + hi) * D;
+    size_t dst_base = (((size_t)blk * H_kv + hi) * block_size + off) * D;
+
+    if (D <= 256u) {
+        float kv[8];
+        float vv[8];
+        float k_sq = 0.0f;
+        float v_sq = 0.0f;
+        #pragma unroll
+        for (uint32_t i = 0u; i < 8u; i++) {
+            uint32_t d = lane + i * 32u;
+            if (d < D) {
+                float k0 = load_elem(K, src_base + d, k_dt);
+                float v0 = load_elem(V, src_base + d, v_dt);
+                kv[i] = k0;
+                vv[i] = v0;
+                k_sq += k0 * k0;
+                v_sq += v0 * v0;
+            }
+        }
+        float k_clip = fminf(1.0f, qk_thresh / (sqrtf(warp_allreduce_sum(k_sq)) + 1e-6f)) * k_inv_scale;
+        float v_inv = rsqrtf(warp_allreduce_sum(v_sq) / (float)D + eps) * v_inv_scale;
+        #pragma unroll
+        for (uint32_t i = 0u; i < 8u; i++) {
+            uint32_t d = lane + i * 32u;
+            if (d < D) {
+                store_elem(KCache, dst_base + d, cache_dt, kv[i] * k_clip);
+                store_elem(VCache, dst_base + d, cache_dt, vv[i] * v_inv);
+            }
+        }
+    } else {
+        float k_sq = 0.0f;
+        float v_sq = 0.0f;
+        for (uint32_t d = lane; d < D; d += 32u) {
+            float k0 = load_elem(K, src_base + d, k_dt);
+            float v0 = load_elem(V, src_base + d, v_dt);
+            k_sq += k0 * k0;
+            v_sq += v0 * v0;
+        }
+        float k_clip = fminf(1.0f, qk_thresh / (sqrtf(warp_allreduce_sum(k_sq)) + 1e-6f)) * k_inv_scale;
+        float v_inv = rsqrtf(warp_allreduce_sum(v_sq) / (float)D + eps) * v_inv_scale;
+        for (uint32_t d = lane; d < D; d += 32u) {
+            float k0 = load_elem(K, src_base + d, k_dt);
+            float v0 = load_elem(V, src_base + d, v_dt);
+            store_elem(KCache, dst_base + d, cache_dt, k0 * k_clip);
+            store_elem(VCache, dst_base + d, cache_dt, v0 * v_inv);
+        }
+    }
+}
+
 extern "C" __global__ void inkling2_sconv_static_decode_kernel(
     const uint8_t* X,
     const uint8_t* Weight,
@@ -256,6 +334,127 @@ extern "C" __global__ void inkling2_sconv_static_prefill_kernel(
             st[hist - 1u] = x_curr;
         }
         store_elem(Out, (uint32_t)tok * C + c, out_dt, (conv + x_curr) * res_scale);
+    }
+    for (uint32_t i = 0u; i < hist && i < 7u; i++) {
+        p[i] = st[i];
+    }
+}
+
+extern "C" __global__ void inkling2_sconv_static_add_residual_decode_kernel(
+    const uint8_t* X,
+    const uint8_t* Weight,
+    float* ConvPool,
+    const uint32_t* SeqSlots,
+    const uint8_t* ResidualIn,
+    float* ResidualF32,
+    uint8_t* OutDt,
+    uint32_t num_seqs,
+    uint32_t C,
+    uint32_t kernel_size,
+    uint32_t has_res_in,
+    uint32_t has_out_dt,
+    int x_dt,
+    int w_dt,
+    int res_in_dt,
+    int out_dt
+) {
+    uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t s = blockIdx.y;
+    if (s >= num_seqs || c >= C) return;
+
+    uint32_t hist = (kernel_size > 0u) ? (kernel_size - 1u) : 0u;
+    uint32_t slot = SeqSlots[s];
+    float* p = ConvPool + (size_t)(slot * C + c) * hist;
+    size_t idx = (size_t)s * C + c;
+    float x_curr = load_elem(X, idx, x_dt);
+    float conv_out;
+
+    if (kernel_size == 4u && w_dt == DTYPE_F32 && (((uint64_t)Weight & 15u) == 0u)) {
+        float4 w = ((const float4*)Weight)[c];
+        float p0 = p[0], p1 = p[1], p2 = p[2];
+        float conv = p0 * w.x + p1 * w.y + p2 * w.z + x_curr * w.w;
+        p[0] = p1;
+        p[1] = p2;
+        p[2] = x_curr;
+        conv_out = (conv + x_curr) * 0.44721359549995793f;
+    } else {
+        uint32_t w_base = c * kernel_size;
+        float conv = 0.0f;
+        for (uint32_t i = 0u; i < hist; i++) {
+            conv += p[i] * load_elem(Weight, w_base + i, w_dt);
+        }
+        conv += x_curr * load_elem(Weight, w_base + hist, w_dt);
+        if (hist > 0u) {
+            for (uint32_t i = 0u; i + 1u < hist; i++) p[i] = p[i + 1u];
+            p[hist - 1u] = x_curr;
+        }
+        float res_scale = rsqrtf((float)kernel_size + 1.0f);
+        conv_out = (conv + x_curr) * res_scale;
+    }
+
+    float r = (has_res_in != 0u) ? load_elem(ResidualIn, idx, res_in_dt) : ResidualF32[idx];
+    float res = r + conv_out;
+    ResidualF32[idx] = res;
+    if (has_out_dt != 0u) {
+        store_elem(OutDt, idx, out_dt, res);
+    }
+}
+
+extern "C" __global__ void inkling2_sconv_static_add_residual_prefill_kernel(
+    const uint8_t* X,
+    const uint8_t* Weight,
+    float* ConvPool,
+    const uint32_t* SeqSlots,
+    const int* QueryStartLoc,
+    const uint8_t* ResidualIn,
+    float* ResidualF32,
+    uint8_t* OutDt,
+    uint32_t num_seqs,
+    uint32_t C,
+    uint32_t kernel_size,
+    uint32_t has_res_in,
+    uint32_t has_out_dt,
+    int x_dt,
+    int w_dt,
+    int res_in_dt,
+    int out_dt
+) {
+    uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t s = blockIdx.y;
+    if (s >= num_seqs || c >= C) return;
+
+    uint32_t hist = (kernel_size > 0u) ? (kernel_size - 1u) : 0u;
+    uint32_t slot = SeqSlots[s];
+    float* p = ConvPool + (size_t)(slot * C + c) * hist;
+    uint32_t w_base = c * kernel_size;
+    float w_reg[8];
+    for (uint32_t i = 0u; i < kernel_size && i < 8u; i++) {
+        w_reg[i] = load_elem(Weight, w_base + i, w_dt);
+    }
+    float st[7];
+    for (uint32_t i = 0u; i < hist && i < 7u; i++) {
+        st[i] = p[i];
+    }
+    int t0 = QueryStartLoc[s];
+    int t1 = QueryStartLoc[s + 1u];
+    float res_scale = rsqrtf((float)kernel_size + 1.0f);
+
+    for (int tok = t0; tok < t1; tok++) {
+        size_t idx = (size_t)(uint32_t)tok * C + c;
+        float x_curr = load_elem(X, idx, x_dt);
+        float conv = x_curr * w_reg[hist];
+        for (uint32_t i = 0u; i < hist; i++) conv += st[i] * w_reg[i];
+        if (hist > 0u) {
+            for (uint32_t i = 0u; i + 1u < hist; i++) st[i] = st[i + 1u];
+            st[hist - 1u] = x_curr;
+        }
+        float conv_out = (conv + x_curr) * res_scale;
+        float r = (has_res_in != 0u) ? load_elem(ResidualIn, idx, res_in_dt) : ResidualF32[idx];
+        float res = r + conv_out;
+        ResidualF32[idx] = res;
+        if (has_out_dt != 0u) {
+            store_elem(OutDt, idx, out_dt, res);
+        }
     }
     for (uint32_t i = 0u; i < hist && i < 7u; i++) {
         p[i] = st[i];
@@ -1759,20 +1958,122 @@ __device__ __forceinline__ float ink2_dot4_fp8(float4 x, uint32_t p) {
          + x.w * f16_bits_to_f32((uint16_t)(h1 >> 16));
 }
 
-__device__ __forceinline__ float ink2_dot16_fp8(
+__device__ __forceinline__ float ink2_dot16_fp8_swizzled(
     const float4* sx4,
-    uint32_t x4_idx,
+    uint32_t b,
+    uint32_t offset4,
     const uint4* w_vec
 ) {
     uint4 r = w_vec[0];
-    float4 x0 = sx4[x4_idx + 0u];
-    float4 x1 = sx4[x4_idx + 1u];
-    float4 x2 = sx4[x4_idx + 2u];
-    float4 x3 = sx4[x4_idx + 3u];
+    uint32_t sw = b & 7u;
+    uint32_t base = b << 3;
+    float4 x0 = sx4[base | ((offset4 + 0u) ^ sw)];
+    float4 x1 = sx4[base | ((offset4 + 1u) ^ sw)];
+    float4 x2 = sx4[base | ((offset4 + 2u) ^ sw)];
+    float4 x3 = sx4[base | ((offset4 + 3u) ^ sw)];
     return ink2_dot4_fp8(x0, r.x)
          + ink2_dot4_fp8(x1, r.y)
          + ink2_dot4_fp8(x2, r.z)
          + ink2_dot4_fp8(x3, r.w);
+}
+
+__device__ __forceinline__ void ink2_dot16_fp8_pair_swizzled(
+    const float4* sx4,
+    uint32_t b,
+    uint32_t offset4,
+    const uint4* wg_vec,
+    const uint4* wu_vec,
+    float& bg,
+    float& bu
+) {
+    uint4 rg = wg_vec[0];
+    uint4 ru = wu_vec[0];
+    uint32_t sw = b & 7u;
+    uint32_t base = b << 3;
+    float4 x0 = sx4[base | ((offset4 + 0u) ^ sw)];
+    float4 x1 = sx4[base | ((offset4 + 1u) ^ sw)];
+    float4 x2 = sx4[base | ((offset4 + 2u) ^ sw)];
+    float4 x3 = sx4[base | ((offset4 + 3u) ^ sw)];
+    bg += ink2_dot4_fp8(x0, rg.x)
+        + ink2_dot4_fp8(x1, rg.y)
+        + ink2_dot4_fp8(x2, rg.z)
+        + ink2_dot4_fp8(x3, rg.w);
+    bu += ink2_dot4_fp8(x0, ru.x)
+        + ink2_dot4_fp8(x1, ru.y)
+        + ink2_dot4_fp8(x2, ru.z)
+        + ink2_dot4_fp8(x3, ru.w);
+}
+
+__device__ __forceinline__ void ink2_load_smem_swizzled_f32(
+    float* s_dst,
+    const uint8_t* src_row,
+    uint32_t K,
+    uint32_t tid,
+    uint32_t num_threads,
+    int dt
+) {
+    float4* dst4 = (float4*)s_dst;
+    if (dt == DTYPE_BF16 && (K & 7u) == 0u && (((uint64_t)src_row & 15u) == 0u)) {
+        const uint4* sp = (const uint4*)src_row;
+        uint32_t k8 = K >> 3;
+        for (uint32_t i = tid; i < k8; i += num_threads) {
+            uint4 r = sp[i];
+            uint32_t g4 = i * 2u;
+            uint32_t b = g4 >> 3;
+            uint32_t w0 = g4 & 7u;
+            uint32_t sw = b & 7u;
+            dst4[(b << 3) | (w0 ^ sw)] = make_float4(
+                bf16_bits_to_f32((uint16_t)(r.x & 0xFFFFu)),
+                bf16_bits_to_f32((uint16_t)(r.x >> 16)),
+                bf16_bits_to_f32((uint16_t)(r.y & 0xFFFFu)),
+                bf16_bits_to_f32((uint16_t)(r.y >> 16))
+            );
+            dst4[(b << 3) | ((w0 + 1u) ^ sw)] = make_float4(
+                bf16_bits_to_f32((uint16_t)(r.z & 0xFFFFu)),
+                bf16_bits_to_f32((uint16_t)(r.z >> 16)),
+                bf16_bits_to_f32((uint16_t)(r.w & 0xFFFFu)),
+                bf16_bits_to_f32((uint16_t)(r.w >> 16))
+            );
+        }
+    } else if (dt == DTYPE_F16 && (K & 7u) == 0u && (((uint64_t)src_row & 15u) == 0u)) {
+        const uint4* sp = (const uint4*)src_row;
+        uint32_t k8 = K >> 3;
+        for (uint32_t i = tid; i < k8; i += num_threads) {
+            uint4 r = sp[i];
+            uint32_t g4 = i * 2u;
+            uint32_t b = g4 >> 3;
+            uint32_t w0 = g4 & 7u;
+            uint32_t sw = b & 7u;
+            dst4[(b << 3) | (w0 ^ sw)] = make_float4(
+                f16_bits_to_f32((uint16_t)(r.x & 0xFFFFu)),
+                f16_bits_to_f32((uint16_t)(r.x >> 16)),
+                f16_bits_to_f32((uint16_t)(r.y & 0xFFFFu)),
+                f16_bits_to_f32((uint16_t)(r.y >> 16))
+            );
+            dst4[(b << 3) | ((w0 + 1u) ^ sw)] = make_float4(
+                f16_bits_to_f32((uint16_t)(r.z & 0xFFFFu)),
+                f16_bits_to_f32((uint16_t)(r.z >> 16)),
+                f16_bits_to_f32((uint16_t)(r.w & 0xFFFFu)),
+                f16_bits_to_f32((uint16_t)(r.w >> 16))
+            );
+        }
+    } else if (dt == DTYPE_F32 && (K & 3u) == 0u && (((uint64_t)src_row & 15u) == 0u)) {
+        const float4* sp = (const float4*)src_row;
+        uint32_t k4 = K >> 2;
+        for (uint32_t g4 = tid; g4 < k4; g4 += num_threads) {
+            uint32_t b = g4 >> 3;
+            uint32_t w = g4 & 7u;
+            dst4[(b << 3) | (w ^ (b & 7u))] = sp[g4];
+        }
+    } else {
+        for (uint32_t k = tid; k < K; k += num_threads) {
+            uint32_t g4 = k >> 2;
+            uint32_t b = g4 >> 3;
+            uint32_t w = g4 & 7u;
+            uint32_t dst_idx = (((b << 3) | (w ^ (b & 7u))) << 2) | (k & 3u);
+            s_dst[dst_idx] = load_elem(src_row, k, dt);
+        }
+    }
 }
 
 extern "C" __global__ void inkling2_moe_mxfp8_gate_up_swiglu_fast(
@@ -1798,9 +2099,8 @@ extern "C" __global__ void inkling2_moe_mxfp8_gate_up_swiglu_fast(
     if (slot >= T * top_k) return;
 
     uint32_t tok = slot / top_k;
-    for (uint32_t k = tid; k < K; k += 256u) {
-        s_x[k] = load_elem(X, (size_t)tok * K + k, x_dt);
-    }
+    size_t x_elem_sz = (x_dt == DTYPE_F32) ? 4u : ((x_dt == DTYPE_F16 || x_dt == DTYPE_BF16) ? 2u : 1u);
+    ink2_load_smem_swizzled_f32(s_x, X + (size_t)tok * K * x_elem_sz, K, tid, 256u, x_dt);
     __syncthreads();
 
     uint32_t j = blockIdx.x * 8u + wid;
@@ -1821,10 +2121,10 @@ extern "C" __global__ void inkling2_moe_mxfp8_gate_up_swiglu_fast(
     for (uint32_t b = lane; b < nb; b += 32u) {
         float gs = ink2_e8m0_to_float(sg[b]);
         float us = ink2_e8m0_to_float(su[b]);
-        float bg = ink2_dot16_fp8(s_x4, b * 8u, wg + b * 2u)
-                 + ink2_dot16_fp8(s_x4, b * 8u + 4u, wg + b * 2u + 1u);
-        float bu = ink2_dot16_fp8(s_x4, b * 8u, wu + b * 2u)
-                 + ink2_dot16_fp8(s_x4, b * 8u + 4u, wu + b * 2u + 1u);
+        float bg = 0.0f;
+        float bu = 0.0f;
+        ink2_dot16_fp8_pair_swizzled(s_x4, b, 0u, wg + b * 2u, wu + b * 2u, bg, bu);
+        ink2_dot16_fp8_pair_swizzled(s_x4, b, 4u, wg + b * 2u + 1u, wu + b * 2u + 1u, bg, bu);
         acc_g += bg * gs;
         acc_u += bu * us;
     }
@@ -1862,13 +2162,12 @@ extern "C" __global__ void inkling2_moe_mxfp8_down_reduce_fast(
 
     uint32_t nb = I >> 5;
     const float4* si4 = (const float4*)s_inter;
+    size_t i_elem_sz = (inter_dt == DTYPE_F32) ? 4u : ((inter_dt == DTYPE_F16 || inter_dt == DTYPE_BF16) ? 2u : 1u);
     float out_acc = 0.0f;
 
     for (uint32_t k = 0u; k < top_k; k++) {
         uint32_t slot = tok * top_k + k;
-        for (uint32_t i = tid; i < I; i += 128u) {
-            s_inter[i] = load_elem(InterIn, (size_t)slot * I + i, inter_dt);
-        }
+        ink2_load_smem_swizzled_f32(s_inter, InterIn + (size_t)slot * I * i_elem_sz, I, tid, 128u, inter_dt);
         __syncthreads();
 
         if (n < H) {
@@ -1881,8 +2180,8 @@ extern "C" __global__ void inkling2_moe_mxfp8_down_reduce_fast(
             float dot = 0.0f;
             for (uint32_t b = lane; b < nb; b += 32u) {
                 float sc = ink2_e8m0_to_float(sw[b]);
-                float bs = ink2_dot16_fp8(si4, b * 8u, wp + b * 2u)
-                         + ink2_dot16_fp8(si4, b * 8u + 4u, wp + b * 2u + 1u);
+                float bs = ink2_dot16_fp8_swizzled(si4, b, 0u, wp + b * 2u)
+                         + ink2_dot16_fp8_swizzled(si4, b, 4u, wp + b * 2u + 1u);
                 dot += bs * sc;
             }
             out_acc += wt * dot;
@@ -1917,9 +2216,8 @@ extern "C" __global__ void inkling2_moe_mxfp8_down_reduce_split(
     uint32_t slot = blockIdx.y;
     if (slot >= T * top_k) return;
 
-    for (uint32_t i = tid; i < I; i += 128u) {
-        s_inter[i] = load_elem(InterIn, (size_t)slot * I + i, inter_dt);
-    }
+    size_t i_elem_sz = (inter_dt == DTYPE_F32) ? 4u : ((inter_dt == DTYPE_F16 || inter_dt == DTYPE_BF16) ? 2u : 1u);
+    ink2_load_smem_swizzled_f32(s_inter, InterIn + (size_t)slot * I * i_elem_sz, I, tid, 128u, inter_dt);
     __syncthreads();
     if (n >= H) return;
 
@@ -1935,8 +2233,8 @@ extern "C" __global__ void inkling2_moe_mxfp8_down_reduce_split(
     float dot = 0.0f;
     for (uint32_t b = lane; b < nb; b += 32u) {
         float sc = ink2_e8m0_to_float(sw[b]);
-        float bs = ink2_dot16_fp8(si4, b * 8u, wp + b * 2u)
-                 + ink2_dot16_fp8(si4, b * 8u + 4u, wp + b * 2u + 1u);
+        float bs = ink2_dot16_fp8_swizzled(si4, b, 0u, wp + b * 2u)
+                 + ink2_dot16_fp8_swizzled(si4, b, 4u, wp + b * 2u + 1u);
         dot += bs * sc;
     }
     float tot = warp_reduce_sum(dot) * wt;
@@ -2323,6 +2621,99 @@ extern "C" __global__ void inkling2_moe_nvfp4_down_grouped_tc_kernel(
 #endif
 }
 
+__device__ __forceinline__ void ink2_mxfp8_load_a_tile16x64(
+    uint16_t (*As16)[72],
+    const uint8_t* Src,
+    const uint32_t* s_idxs,
+    uint32_t tile_m,
+    uint32_t k0,
+    uint32_t tid,
+    uint32_t K,
+    int dt
+) {
+    uint32_t ar = tid >> 3;
+    uint32_t ac8 = (tid & 7u) << 3;
+    uint32_t gk = k0 + ac8;
+    if (ar < tile_m) {
+        if (gk < K) {
+            uint32_t idx = s_idxs[ar];
+            if (dt == DTYPE_F16 && (K & 7u) == 0u && (((uint64_t)Src & 15u) == 0u)) {
+                *(uint4*)&As16[ar][ac8] = *(const uint4*)(Src + ((size_t)idx * K + gk) * 2u);
+            } else if (dt == DTYPE_BF16 && (K & 7u) == 0u && (((uint64_t)Src & 15u) == 0u)) {
+                uint4 r = *(const uint4*)(Src + ((size_t)idx * K + gk) * 2u);
+                *(uint4*)&As16[ar][ac8] = make_uint4(
+                    ink2_bf16x2_to_half2(r.x),
+                    ink2_bf16x2_to_half2(r.y),
+                    ink2_bf16x2_to_half2(r.z),
+                    ink2_bf16x2_to_half2(r.w)
+                );
+            } else {
+                for (uint32_t i = 0u; i < 8u; i++) {
+                    As16[ar][ac8 + i] = f32_to_f16_bits(load_elem(Src, (size_t)idx * K + gk + i, dt));
+                }
+            }
+        } else {
+            *(uint4*)&As16[ar][ac8] = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+}
+
+__device__ __forceinline__ void ink2_mxfp8_load_b_tile64x64(
+    uint16_t (*Bs16)[72],
+    const uint8_t* W_fp8,
+    const uint8_t* W_scales,
+    uint32_t w_row_base,
+    uint32_t col0,
+    uint32_t N_total,
+    uint32_t k0,
+    uint32_t tid,
+    uint32_t K,
+    uint32_t nb
+) {
+    uint32_t bc16 = (tid & 3u) << 4;
+    uint32_t wgk = k0 + bc16;
+    #pragma unroll
+    for (uint32_t c = 0u; c < 2u; c++) {
+        uint32_t br = (tid >> 2) + c * 32u;
+        if ((col0 + br) < N_total && wgk < K) {
+            uint32_t w_row = w_row_base + br;
+            const uint8_t* row_ptr = W_fp8 + (size_t)w_row * K + wgk;
+            uint32_t r0x, r0y, r1x, r1y;
+            if ((((uint64_t)row_ptr & 15u) == 0u)) {
+                uint4 q = *(const uint4*)row_ptr;
+                r0x = q.x; r0y = q.y; r1x = q.z; r1y = q.w;
+            } else {
+                const uint2* p2 = (const uint2*)row_ptr;
+                uint2 a = p2[0], b = p2[1];
+                r0x = a.x; r0y = a.y; r1x = b.x; r1y = b.y;
+            }
+            uint16_t sc16 = f32_to_f16_bits(ink2_e8m0_to_float(W_scales[(size_t)w_row * nb + (wgk >> 5)]));
+            uint32_t sc_h2 = (uint32_t)sc16 | ((uint32_t)sc16 << 16);
+            uint32_t h0 = ink2_fp8x2_to_half2((uint16_t)(r0x & 0xFFFFu));
+            uint32_t h1 = ink2_fp8x2_to_half2((uint16_t)(r0x >> 16));
+            uint32_t h2 = ink2_fp8x2_to_half2((uint16_t)(r0y & 0xFFFFu));
+            uint32_t h3 = ink2_fp8x2_to_half2((uint16_t)(r0y >> 16));
+            uint32_t h4 = ink2_fp8x2_to_half2((uint16_t)(r1x & 0xFFFFu));
+            uint32_t h5 = ink2_fp8x2_to_half2((uint16_t)(r1x >> 16));
+            uint32_t h6 = ink2_fp8x2_to_half2((uint16_t)(r1y & 0xFFFFu));
+            uint32_t h7 = ink2_fp8x2_to_half2((uint16_t)(r1y >> 16));
+            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h0) : "r"(h0), "r"(sc_h2));
+            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h1) : "r"(h1), "r"(sc_h2));
+            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h2) : "r"(h2), "r"(sc_h2));
+            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h3) : "r"(h3), "r"(sc_h2));
+            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h4) : "r"(h4), "r"(sc_h2));
+            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h5) : "r"(h5), "r"(sc_h2));
+            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h6) : "r"(h6), "r"(sc_h2));
+            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h7) : "r"(h7), "r"(sc_h2));
+            *(uint4*)&Bs16[br][bc16] = make_uint4(h0, h1, h2, h3);
+            *(uint4*)&Bs16[br][bc16 + 8u] = make_uint4(h4, h5, h6, h7);
+        } else {
+            *(uint4*)&Bs16[br][bc16] = make_uint4(0u, 0u, 0u, 0u);
+            *(uint4*)&Bs16[br][bc16 + 8u] = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+}
+
 extern "C" __global__ void inkling2_moe_mxfp8_gate_up_grouped_tc_kernel(
     const uint8_t* X,
     const uint8_t* W13Fp8,
@@ -2366,89 +2757,93 @@ extern "C" __global__ void inkling2_moe_mxfp8_gate_up_grouped_tc_kernel(
     }
     __syncthreads();
 
-    uint32_t j0 = blockIdx.x * 16u;
+    uint32_t j0 = blockIdx.x * 32u;
     uint32_t col0 = j0 * 2u;
     uint32_t nb = K >> 5;
-    uint32_t ar = tid >> 3;
-    uint32_t ac4 = (tid & 7u) << 2;
-    uint32_t br = tid >> 2;
-    uint32_t bc8 = (tid & 3u) << 3;
-    uint32_t w_row = eid * (2u * I) + col0 + br;
-    bool w_valid = (col0 + br) < (2u * I);
-    const uint2* fp8_row = w_valid ? (const uint2*)(W13Fp8 + (size_t)w_row * K) : (const uint2*)W13Fp8;
-    const uint8_t* sc_row = w_valid ? (W13Scales + (size_t)w_row * nb) : W13Scales;
 
-    __shared__ uint16_t As16[16][40];
-    __shared__ uint16_t Bs16[32][40];
+    __shared__ uint16_t As16[16][72];
+    __shared__ uint16_t Bs16[64][72];
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    {
+        uint32_t ar = tid >> 3;
+        uint32_t ac8 = (tid & 7u) << 3;
+        if (ar >= tile_m) {
+            *(uint4*)&As16[ar][ac8] = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
     uint32_t grp = lane >> 2;
     uint32_t t4 = lane & 3u;
-    float c_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint32_t w_row_base = eid * (2u * I) + col0;
 
-    for (uint32_t k0 = 0u; k0 < K; k0 += 32u) {
-        if (ar < tile_m) {
-            size_t xb = (size_t)s_toks[ar] * K + k0 + ac4;
-            for (uint32_t i = 0u; i < 4u; i++) {
-                As16[ar][ac4 + i] = f32_to_f16_bits(load_elem(X, xb + i, x_dt));
-            }
-        } else {
-            for (uint32_t i = 0u; i < 4u; i++) As16[ar][ac4 + i] = 0u;
-        }
-
-        if (w_valid) {
-            uint32_t gk = k0 + bc8;
-            uint16_t sc16 = f32_to_f16_bits(ink2_e8m0_to_float(sc_row[k0 >> 5]));
-            uint32_t sc_h2 = (uint32_t)sc16 | ((uint32_t)sc16 << 16);
-            uint2 r = fp8_row[gk >> 3];
-            uint32_t h0 = ink2_fp8x2_to_half2((uint16_t)(r.x & 0xFFFFu));
-            uint32_t h1 = ink2_fp8x2_to_half2((uint16_t)(r.x >> 16));
-            uint32_t h2 = ink2_fp8x2_to_half2((uint16_t)(r.y & 0xFFFFu));
-            uint32_t h3 = ink2_fp8x2_to_half2((uint16_t)(r.y >> 16));
-            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h0) : "r"(h0), "r"(sc_h2));
-            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h1) : "r"(h1), "r"(sc_h2));
-            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h2) : "r"(h2), "r"(sc_h2));
-            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h3) : "r"(h3), "r"(sc_h2));
-            *(uint4*)&Bs16[br][bc8] = make_uint4(h0, h1, h2, h3);
-        } else {
-            *(uint4*)&Bs16[br][bc8] = make_uint4(0u, 0u, 0u, 0u);
-        }
+    for (uint32_t k0 = 0u; k0 < K; k0 += 64u) {
+        ink2_mxfp8_load_a_tile16x64(As16, X, s_toks, tile_m, k0, tid, K, x_dt);
+        ink2_mxfp8_load_b_tile64x64(Bs16, W13Fp8, W13Scales, w_row_base, col0, 2u * I, k0, tid, K, nb);
         __syncthreads();
 
-        for (uint32_t kk = 0u; kk < 32u; kk += 16u) {
+        for (uint32_t kk = 0u; kk < 64u && (k0 + kk) < K; kk += 16u) {
             uint32_t a0 = *(const uint32_t*)&As16[grp][kk + t4 * 2u];
-            uint32_t a1 = *(const uint32_t*)&As16[grp + 8u][kk + t4 * 2u];
+            uint32_t a1 = (tile_m > 8u) ? *(const uint32_t*)&As16[grp + 8u][kk + t4 * 2u] : 0u;
             uint32_t a2 = *(const uint32_t*)&As16[grp][kk + t4 * 2u + 8u];
-            uint32_t a3 = *(const uint32_t*)&As16[grp + 8u][kk + t4 * 2u + 8u];
-            uint32_t bcol = wid * 8u + grp;
-            uint32_t b0 = *(const uint32_t*)&Bs16[bcol][kk + t4 * 2u];
-            uint32_t b1 = *(const uint32_t*)&Bs16[bcol][kk + t4 * 2u + 8u];
+            uint32_t a3 = (tile_m > 8u) ? *(const uint32_t*)&As16[grp + 8u][kk + t4 * 2u + 8u] : 0u;
+
+            uint32_t bcol0 = wid * 16u + grp;
+            uint32_t b0_0 = *(const uint32_t*)&Bs16[bcol0][kk + t4 * 2u];
+            uint32_t b0_1 = *(const uint32_t*)&Bs16[bcol0][kk + t4 * 2u + 8u];
             asm volatile(
                 "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                 "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
-                : "=f"(c_acc[0]), "=f"(c_acc[1]), "=f"(c_acc[2]), "=f"(c_acc[3])
-                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
-                  "f"(c_acc[0]), "f"(c_acc[1]), "f"(c_acc[2]), "f"(c_acc[3])
+                : "=f"(acc0[0]), "=f"(acc0[1]), "=f"(acc0[2]), "=f"(acc0[3])
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0_0), "r"(b0_1),
+                  "f"(acc0[0]), "f"(acc0[1]), "f"(acc0[2]), "f"(acc0[3])
+            );
+
+            uint32_t bcol1 = bcol0 + 8u;
+            uint32_t b1_0 = *(const uint32_t*)&Bs16[bcol1][kk + t4 * 2u];
+            uint32_t b1_1 = *(const uint32_t*)&Bs16[bcol1][kk + t4 * 2u + 8u];
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                : "=f"(acc1[0]), "=f"(acc1[1]), "=f"(acc1[2]), "=f"(acc1[3])
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b1_0), "r"(b1_1),
+                  "f"(acc1[0]), "f"(acc1[1]), "f"(acc1[2]), "f"(acc1[3])
             );
         }
         __syncthreads();
     }
 
-    uint32_t j = j0 + wid * 4u + t4;
-    if (j < I) {
-        if (grp < tile_m) {
-            float sig0 = 1.0f / (1.0f + expf(-c_acc[0]));
-            float act0 = ink2_softcap(c_acc[0], gate_softcap) * sig0 * ink2_softcap(c_acc[1], up_softcap);
-            store_elem(InterOut, (size_t)s_slots[grp] * I + j, inter_dt, act0);
+    uint32_t j_a = j0 + wid * 8u + t4;
+    uint32_t j_b = j_a + 4u;
+    if (grp < tile_m) {
+        size_t base = (size_t)s_slots[grp] * I;
+        if (j_a < I) {
+            float sig0 = 1.0f / (1.0f + expf(-acc0[0]));
+            float act0 = ink2_softcap(acc0[0], gate_softcap) * sig0 * ink2_softcap(acc0[1], up_softcap);
+            store_elem(InterOut, base + j_a, inter_dt, act0);
         }
-        if ((grp + 8u) < tile_m) {
-            float sig1 = 1.0f / (1.0f + expf(-c_acc[2]));
-            float act1 = ink2_softcap(c_acc[2], gate_softcap) * sig1 * ink2_softcap(c_acc[3], up_softcap);
-            store_elem(InterOut, (size_t)s_slots[grp + 8u] * I + j, inter_dt, act1);
+        if (j_b < I) {
+            float sig1 = 1.0f / (1.0f + expf(-acc1[0]));
+            float act1 = ink2_softcap(acc1[0], gate_softcap) * sig1 * ink2_softcap(acc1[1], up_softcap);
+            store_elem(InterOut, base + j_b, inter_dt, act1);
+        }
+    }
+    if ((grp + 8u) < tile_m) {
+        size_t base = (size_t)s_slots[grp + 8u] * I;
+        if (j_a < I) {
+            float sig0 = 1.0f / (1.0f + expf(-acc0[2]));
+            float act0 = ink2_softcap(acc0[2], gate_softcap) * sig0 * ink2_softcap(acc0[3], up_softcap);
+            store_elem(InterOut, base + j_a, inter_dt, act0);
+        }
+        if (j_b < I) {
+            float sig1 = 1.0f / (1.0f + expf(-acc1[2]));
+            float act1 = ink2_softcap(acc1[2], gate_softcap) * sig1 * ink2_softcap(acc1[3], up_softcap);
+            store_elem(InterOut, base + j_b, inter_dt, act1);
         }
     }
 #else
-    if (tid < 16u && (j0 + tid) < I) {
+    if (tid < 32u && (j0 + tid) < I) {
         uint32_t jl = j0 + tid;
         uint32_t row_g = eid * (2u * I) + 2u * jl;
         const uint32_t* wg = (const uint32_t*)(W13Fp8 + (size_t)row_g * K);
@@ -2520,89 +2915,82 @@ extern "C" __global__ void inkling2_moe_mxfp8_down_grouped_tc_kernel(
     }
     __syncthreads();
 
-    uint32_t col0 = blockIdx.x * 32u;
+    uint32_t col0 = blockIdx.x * 64u;
     uint32_t nb = I >> 5;
-    uint32_t ar = tid >> 3;
-    uint32_t ac4 = (tid & 7u) << 2;
-    uint32_t br = tid >> 2;
-    uint32_t bc8 = (tid & 3u) << 3;
-    uint32_t w_row = eid * H + col0 + br;
-    bool w_valid = (col0 + br) < H;
-    const uint2* fp8_row = w_valid ? (const uint2*)(W2Fp8 + (size_t)w_row * I) : (const uint2*)W2Fp8;
-    const uint8_t* sc_row = w_valid ? (W2Scales + (size_t)w_row * nb) : W2Scales;
 
-    __shared__ uint16_t As16[16][40];
-    __shared__ uint16_t Bs16[32][40];
+    __shared__ uint16_t As16[16][72];
+    __shared__ uint16_t Bs16[64][72];
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    {
+        uint32_t ar = tid >> 3;
+        uint32_t ac8 = (tid & 7u) << 3;
+        if (ar >= tile_m) {
+            *(uint4*)&As16[ar][ac8] = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
     uint32_t grp = lane >> 2;
     uint32_t t4 = lane & 3u;
-    float c_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint32_t w_row_base = eid * H + col0;
 
-    for (uint32_t k0 = 0u; k0 < I; k0 += 32u) {
-        if (ar < tile_m) {
-            size_t ib = (size_t)s_slots[ar] * I + k0 + ac4;
-            for (uint32_t i = 0u; i < 4u; i++) {
-                As16[ar][ac4 + i] = f32_to_f16_bits(load_elem(InterIn, ib + i, inter_dt));
-            }
-        } else {
-            for (uint32_t i = 0u; i < 4u; i++) As16[ar][ac4 + i] = 0u;
-        }
-
-        if (w_valid) {
-            uint32_t gk = k0 + bc8;
-            uint16_t sc16 = f32_to_f16_bits(ink2_e8m0_to_float(sc_row[k0 >> 5]));
-            uint32_t sc_h2 = (uint32_t)sc16 | ((uint32_t)sc16 << 16);
-            uint2 r = fp8_row[gk >> 3];
-            uint32_t h0 = ink2_fp8x2_to_half2((uint16_t)(r.x & 0xFFFFu));
-            uint32_t h1 = ink2_fp8x2_to_half2((uint16_t)(r.x >> 16));
-            uint32_t h2 = ink2_fp8x2_to_half2((uint16_t)(r.y & 0xFFFFu));
-            uint32_t h3 = ink2_fp8x2_to_half2((uint16_t)(r.y >> 16));
-            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h0) : "r"(h0), "r"(sc_h2));
-            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h1) : "r"(h1), "r"(sc_h2));
-            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h2) : "r"(h2), "r"(sc_h2));
-            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h3) : "r"(h3), "r"(sc_h2));
-            *(uint4*)&Bs16[br][bc8] = make_uint4(h0, h1, h2, h3);
-        } else {
-            *(uint4*)&Bs16[br][bc8] = make_uint4(0u, 0u, 0u, 0u);
-        }
+    for (uint32_t k0 = 0u; k0 < I; k0 += 64u) {
+        ink2_mxfp8_load_a_tile16x64(As16, InterIn, s_slots, tile_m, k0, tid, I, inter_dt);
+        ink2_mxfp8_load_b_tile64x64(Bs16, W2Fp8, W2Scales, w_row_base, col0, H, k0, tid, I, nb);
         __syncthreads();
 
-        for (uint32_t kk = 0u; kk < 32u; kk += 16u) {
+        for (uint32_t kk = 0u; kk < 64u && (k0 + kk) < I; kk += 16u) {
             uint32_t a0 = *(const uint32_t*)&As16[grp][kk + t4 * 2u];
-            uint32_t a1 = *(const uint32_t*)&As16[grp + 8u][kk + t4 * 2u];
+            uint32_t a1 = (tile_m > 8u) ? *(const uint32_t*)&As16[grp + 8u][kk + t4 * 2u] : 0u;
             uint32_t a2 = *(const uint32_t*)&As16[grp][kk + t4 * 2u + 8u];
-            uint32_t a3 = *(const uint32_t*)&As16[grp + 8u][kk + t4 * 2u + 8u];
-            uint32_t bcol = wid * 8u + grp;
-            uint32_t b0 = *(const uint32_t*)&Bs16[bcol][kk + t4 * 2u];
-            uint32_t b1 = *(const uint32_t*)&Bs16[bcol][kk + t4 * 2u + 8u];
+            uint32_t a3 = (tile_m > 8u) ? *(const uint32_t*)&As16[grp + 8u][kk + t4 * 2u + 8u] : 0u;
+
+            uint32_t bcol0 = wid * 16u + grp;
+            uint32_t b0_0 = *(const uint32_t*)&Bs16[bcol0][kk + t4 * 2u];
+            uint32_t b0_1 = *(const uint32_t*)&Bs16[bcol0][kk + t4 * 2u + 8u];
             asm volatile(
                 "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                 "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
-                : "=f"(c_acc[0]), "=f"(c_acc[1]), "=f"(c_acc[2]), "=f"(c_acc[3])
-                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
-                  "f"(c_acc[0]), "f"(c_acc[1]), "f"(c_acc[2]), "f"(c_acc[3])
+                : "=f"(acc0[0]), "=f"(acc0[1]), "=f"(acc0[2]), "=f"(acc0[3])
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0_0), "r"(b0_1),
+                  "f"(acc0[0]), "f"(acc0[1]), "f"(acc0[2]), "f"(acc0[3])
+            );
+
+            uint32_t bcol1 = bcol0 + 8u;
+            uint32_t b1_0 = *(const uint32_t*)&Bs16[bcol1][kk + t4 * 2u];
+            uint32_t b1_1 = *(const uint32_t*)&Bs16[bcol1][kk + t4 * 2u + 8u];
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                : "=f"(acc1[0]), "=f"(acc1[1]), "=f"(acc1[2]), "=f"(acc1[3])
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b1_0), "r"(b1_1),
+                  "f"(acc1[0]), "f"(acc1[1]), "f"(acc1[2]), "f"(acc1[3])
             );
         }
         __syncthreads();
     }
 
-    uint32_t c_even = col0 + wid * 8u + t4 * 2u;
-    uint32_t c_odd = c_even + 1u;
+    uint32_t c0 = col0 + wid * 16u + t4 * 2u;
+    uint32_t c1 = c0 + 8u;
     if (grp < tile_m) {
         size_t base = (size_t)s_toks[grp] * H;
         float wt = s_weights[grp];
-        if (c_even < H) atomicAdd(&OutF32[base + c_even], c_acc[0] * wt);
-        if (c_odd < H) atomicAdd(&OutF32[base + c_odd], c_acc[1] * wt);
+        if (c0 < H) atomicAdd(&OutF32[base + c0], acc0[0] * wt);
+        if ((c0 + 1u) < H) atomicAdd(&OutF32[base + c0 + 1u], acc0[1] * wt);
+        if (c1 < H) atomicAdd(&OutF32[base + c1], acc1[0] * wt);
+        if ((c1 + 1u) < H) atomicAdd(&OutF32[base + c1 + 1u], acc1[1] * wt);
     }
     if ((grp + 8u) < tile_m) {
         size_t base = (size_t)s_toks[grp + 8u] * H;
         float wt = s_weights[grp + 8u];
-        if (c_even < H) atomicAdd(&OutF32[base + c_even], c_acc[2] * wt);
-        if (c_odd < H) atomicAdd(&OutF32[base + c_odd], c_acc[3] * wt);
+        if (c0 < H) atomicAdd(&OutF32[base + c0], acc0[2] * wt);
+        if ((c0 + 1u) < H) atomicAdd(&OutF32[base + c0 + 1u], acc0[3] * wt);
+        if (c1 < H) atomicAdd(&OutF32[base + c1], acc1[2] * wt);
+        if ((c1 + 1u) < H) atomicAdd(&OutF32[base + c1 + 1u], acc1[3] * wt);
     }
 #else
-    if (tid < 32u && (col0 + tid) < H) {
+    if (tid < 64u && (col0 + tid) < H) {
         uint32_t col = col0 + tid;
         const uint32_t* wp = (const uint32_t*)(W2Fp8 + (size_t)(eid * H + col) * I);
         for (uint32_t rm = 0u; rm < tile_m; rm++) {
@@ -2666,6 +3054,39 @@ extern "C" __global__ void repack_ink2_nvfp4_to_marlin_kernel(
     }
 }
 
+__device__ __forceinline__ void marlin_load_row_to_f16_smem(
+    uint16_t* s_dst,
+    const uint8_t* src_row,
+    uint32_t K,
+    uint32_t tid,
+    uint32_t num_threads,
+    int dt
+) {
+    if (dt == DTYPE_F16 && (K & 7u) == 0u && (((uint64_t)src_row & 15u) == 0u)) {
+        const uint4* sp = (const uint4*)src_row;
+        uint4* dp = (uint4*)s_dst;
+        uint32_t k8 = K >> 3;
+        for (uint32_t i = tid; i < k8; i += num_threads) dp[i] = sp[i];
+    } else if (dt == DTYPE_BF16 && (K & 7u) == 0u && (((uint64_t)src_row & 15u) == 0u)) {
+        const uint4* sp = (const uint4*)src_row;
+        uint4* dp = (uint4*)s_dst;
+        uint32_t k8 = K >> 3;
+        for (uint32_t i = tid; i < k8; i += num_threads) {
+            uint4 r = sp[i];
+            dp[i] = make_uint4(
+                ink2_bf16x2_to_half2(r.x),
+                ink2_bf16x2_to_half2(r.y),
+                ink2_bf16x2_to_half2(r.z),
+                ink2_bf16x2_to_half2(r.w)
+            );
+        }
+    } else {
+        for (uint32_t k = tid; k < K; k += num_threads) {
+            s_dst[k] = f32_to_f16_bits(load_elem(src_row, k, dt));
+        }
+    }
+}
+
 extern "C" __global__ void inkling2_moe_nvfp4_marlin_gate_up_m1(
     const uint8_t* X,
     const uint32_t* W13Packed,
@@ -2684,7 +3105,7 @@ extern "C" __global__ void inkling2_moe_nvfp4_marlin_gate_up_m1(
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ uint16_t s_x_f16[];
-    __shared__ float s_red[4][32];
+    __shared__ float s_red[4][64];
     uint32_t lane = threadIdx.x;
     uint32_t wid = threadIdx.y;
     uint32_t tid = wid * 32u + lane;
@@ -2692,27 +3113,11 @@ extern "C" __global__ void inkling2_moe_nvfp4_marlin_gate_up_m1(
     if (slot >= T * top_k) return;
 
     uint32_t tok = slot / top_k;
-    if (x_dt == DTYPE_BF16 && (K & 7u) == 0u && (((uint64_t)X & 15u) == 0u)) {
-        const uint4* xp = (const uint4*)(X + (size_t)tok * K * 2u);
-        uint4* sp = (uint4*)s_x_f16;
-        uint32_t k8 = K >> 3;
-        for (uint32_t i = tid; i < k8; i += 128u) {
-            uint4 r = xp[i];
-            sp[i] = make_uint4(
-                ink2_bf16x2_to_half2(r.x),
-                ink2_bf16x2_to_half2(r.y),
-                ink2_bf16x2_to_half2(r.z),
-                ink2_bf16x2_to_half2(r.w)
-            );
-        }
-    } else {
-        for (uint32_t k = tid; k < K; k += 128u) {
-            s_x_f16[k] = f32_to_f16_bits(load_elem(X, (size_t)tok * K + k, x_dt));
-        }
-    }
+    size_t x_elem_sz = (x_dt == DTYPE_F32) ? 4u : ((x_dt == DTYPE_F16 || x_dt == DTYPE_BF16) ? 2u : 1u);
+    marlin_load_row_to_f16_smem(s_x_f16, X + (size_t)tok * K * x_elem_sz, K, tid, 128u, x_dt);
     __syncthreads();
 
-    uint32_t j0 = blockIdx.x * 16u;
+    uint32_t j0 = blockIdx.x * 32u;
     if (j0 >= I) return;
     uint32_t eid = ExpertIds[slot];
     float exp_sc = W13ExpertScales[eid];
@@ -2723,7 +3128,11 @@ extern "C" __global__ void inkling2_moe_nvfp4_marlin_gate_up_m1(
 
     uint32_t grp = lane >> 2;
     uint32_t t4 = lane & 3u;
-    float acc[4][4] = {{0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}};
+    float acc[8][4];
+    #pragma unroll
+    for (int m = 0; m < 8; m++) {
+        acc[m][0] = 0.0f; acc[m][1] = 0.0f; acc[m][2] = 0.0f; acc[m][3] = 0.0f;
+    }
 
     const uint32_t* ew = W13Packed + (size_t)eid * k_tiles * n_tiles * 32u;
     const uint8_t* es = W13ScalesT + (size_t)eid * k_tiles * (2u * I);
@@ -2736,8 +3145,10 @@ extern "C" __global__ void inkling2_moe_nvfp4_marlin_gate_up_m1(
         }
         const uint32_t* kw = ew + (size_t)kb * n_tiles * 32u;
         const uint8_t* ks = es + (size_t)kb * (2u * I);
-        for (uint32_t no = 0u; no < 2u; no++) {
+        #pragma unroll
+        for (uint32_t no = 0u; no < 4u; no++) {
             uint32_t nb = nb0 + no;
+            if (nb >= n_tiles) break;
             uint32_t q = kw[(size_t)nb * 32u + lane];
             uint32_t c_c0 = nb * 16u + grp;
             uint32_t c_c1 = c_c0 + 8u;
@@ -2773,20 +3184,24 @@ extern "C" __global__ void inkling2_moe_nvfp4_marlin_gate_up_m1(
     }
 
     if (grp == 0u) {
-        for (uint32_t m = 0u; m < 4u; m++) {
+        #pragma unroll
+        for (uint32_t m = 0u; m < 8u; m++) {
             s_red[wid][m * 8u + t4 * 2u] = acc[m][0];
             s_red[wid][m * 8u + t4 * 2u + 1u] = acc[m][1];
         }
     }
     __syncthreads();
 
-    if (wid == 0u && lane < 16u) {
-        uint32_t col = lane * 2u;
-        float g = (s_red[0][col] + s_red[1][col] + s_red[2][col] + s_red[3][col]) * exp_sc;
-        float u = (s_red[0][col + 1u] + s_red[1][col + 1u] + s_red[2][col + 1u] + s_red[3][col + 1u]) * exp_sc;
-        float sig = 1.0f / (1.0f + expf(-g));
-        float act = ink2_softcap(g, gate_softcap) * sig * ink2_softcap(u, up_softcap);
-        store_elem(InterOut, (size_t)slot * I + j0 + lane, inter_dt, act);
+    if (wid == 0u) {
+        uint32_t j = j0 + lane;
+        if (j < I) {
+            uint32_t col = lane * 2u;
+            float g = (s_red[0][col] + s_red[1][col] + s_red[2][col] + s_red[3][col]) * exp_sc;
+            float u = (s_red[0][col + 1u] + s_red[1][col + 1u] + s_red[2][col + 1u] + s_red[3][col + 1u]) * exp_sc;
+            float sig = 1.0f / (1.0f + expf(-g));
+            float act = ink2_softcap(g, gate_softcap) * sig * ink2_softcap(u, up_softcap);
+            store_elem(InterOut, (size_t)slot * I + j, inter_dt, act);
+        }
     }
 #endif
 }
@@ -2823,19 +3238,11 @@ extern "C" __global__ void inkling2_moe_nvfp4_marlin_down_m1(
     uint32_t t4 = lane & 3u;
     float out_acc0[2] = {0.0f, 0.0f};
     float out_acc1[2] = {0.0f, 0.0f};
+    size_t i_elem_sz = (inter_dt == DTYPE_F32) ? 4u : ((inter_dt == DTYPE_F16 || inter_dt == DTYPE_BF16) ? 2u : 1u);
 
     for (uint32_t k = 0u; k < top_k; k++) {
         uint32_t slot = tok * top_k + k;
-        if (inter_dt == DTYPE_F16 && (I & 7u) == 0u && (((uint64_t)InterIn & 15u) == 0u)) {
-            const uint4* ip = (const uint4*)(InterIn + (size_t)slot * I * 2u);
-            uint4* sp = (uint4*)s_inter_f16;
-            uint32_t i8 = I >> 3;
-            for (uint32_t i = tid; i < i8; i += 128u) sp[i] = ip[i];
-        } else {
-            for (uint32_t i = tid; i < I; i += 128u) {
-                s_inter_f16[i] = f32_to_f16_bits(load_elem(InterIn, (size_t)slot * I + i, inter_dt));
-            }
-        }
+        marlin_load_row_to_f16_smem(s_inter_f16, InterIn + (size_t)slot * I * i_elem_sz, I, tid, 128u, inter_dt);
         __syncthreads();
 
         uint32_t eid = ExpertIds[slot];
@@ -2928,16 +3335,8 @@ extern "C" __global__ void inkling2_moe_nvfp4_marlin_down_m1_split(
     uint32_t n0 = nb * 16u;
     if (slot >= T * top_k || n0 >= H) return;
 
-    if (inter_dt == DTYPE_F16 && (I & 7u) == 0u && (((uint64_t)InterIn & 15u) == 0u)) {
-        const uint4* ip = (const uint4*)(InterIn + (size_t)slot * I * 2u);
-        uint4* sp = (uint4*)s_inter_f16;
-        uint32_t i8 = I >> 3;
-        for (uint32_t i = tid; i < i8; i += 128u) sp[i] = ip[i];
-    } else {
-        for (uint32_t i = tid; i < I; i += 128u) {
-            s_inter_f16[i] = f32_to_f16_bits(load_elem(InterIn, (size_t)slot * I + i, inter_dt));
-        }
-    }
+    size_t i_elem_sz = (inter_dt == DTYPE_F32) ? 4u : ((inter_dt == DTYPE_F16 || inter_dt == DTYPE_BF16) ? 2u : 1u);
+    marlin_load_row_to_f16_smem(s_inter_f16, InterIn + (size_t)slot * I * i_elem_sz, I, tid, 128u, inter_dt);
     __syncthreads();
 
     uint32_t tok = slot / top_k;
@@ -3041,9 +3440,43 @@ __device__ __forceinline__ void marlin_load_a_tile16x64(
         for (uint32_t i = 0u; i < 8u; i++) {
             As[stage][ar][ac8 + i] = f32_to_f16_bits(load_elem(Src, (size_t)idx * K + gk + i, dt));
         }
-    } else {
-        *(uint4*)&As[stage][ar][ac8] = make_uint4(0u, 0u, 0u, 0u);
     }
+}
+
+__device__ __forceinline__ void marlin_mma_nb_tile(
+    uint32_t q,
+    uint32_t sc0,
+    uint32_t sc1,
+    uint32_t a0,
+    uint32_t a1,
+    uint32_t a2,
+    uint32_t a3,
+    float acc0[4],
+    float acc1[4]
+) {
+    uint32_t h0_lo = ink2_fp4x2_to_half2(q & 0xFFu);
+    uint32_t h0_hi = ink2_fp4x2_to_half2((q >> 8) & 0xFFu);
+    uint32_t h1_lo = ink2_fp4x2_to_half2((q >> 16) & 0xFFu);
+    uint32_t h1_hi = ink2_fp4x2_to_half2(q >> 24);
+    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h0_lo) : "r"(h0_lo), "r"(sc0));
+    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h0_hi) : "r"(h0_hi), "r"(sc0));
+    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h1_lo) : "r"(h1_lo), "r"(sc1));
+    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h1_hi) : "r"(h1_hi), "r"(sc1));
+
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=f"(acc0[0]), "=f"(acc0[1]), "=f"(acc0[2]), "=f"(acc0[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(h0_lo), "r"(h0_hi),
+          "f"(acc0[0]), "f"(acc0[1]), "f"(acc0[2]), "f"(acc0[3])
+    );
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=f"(acc1[0]), "=f"(acc1[1]), "=f"(acc1[2]), "=f"(acc1[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(h1_lo), "r"(h1_hi),
+          "f"(acc1[0]), "f"(acc1[1]), "f"(acc1[2]), "f"(acc1[3])
+    );
 }
 
 extern "C" __global__ void inkling2_moe_nvfp4_marlin_gate_up_grouped(
@@ -3091,23 +3524,32 @@ extern "C" __global__ void inkling2_moe_nvfp4_marlin_gate_up_grouped(
     }
     __syncthreads();
 
-    uint32_t j0 = blockIdx.x * 32u;
+    uint32_t j0 = blockIdx.x * 64u;
     uint32_t k_tiles = K >> 4;
     uint32_t n_tiles = (2u * I) >> 4;
-    uint32_t nb = (j0 >> 3) + wid;
-    bool nb_valid = nb < n_tiles;
+    uint32_t nb0 = (j0 >> 3) + wid * 2u;
+    bool nb0_valid = nb0 < n_tiles;
+    bool nb1_valid = (nb0 + 1u) < n_tiles;
 
     __shared__ uint16_t As[2][16][72];
+    {
+        uint32_t ar = tid >> 3;
+        uint32_t ac8 = (tid & 7u) << 3;
+        if (ar >= tile_m) {
+            *(uint4*)&As[0][ar][ac8] = make_uint4(0u, 0u, 0u, 0u);
+            *(uint4*)&As[1][ar][ac8] = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
     uint32_t grp = lane >> 2;
     uint32_t t4 = lane & 3u;
-    float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[4][4] = {{0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}};
 
     const uint32_t* ew = W13Packed + (size_t)eid * k_tiles * n_tiles * 32u;
     const uint8_t* es = W13ScalesT + (size_t)eid * k_tiles * (2u * I);
+    bool use_async = (x_dt == DTYPE_F16) && ((K & 7u) == 0u) && (((uint64_t)X & 15u) == 0u);
 
     marlin_load_a_tile16x64(As, X, s_toks, tile_m, 0u, 0u, tid, K, x_dt);
-    asm volatile("cp.async.commit_group;\n");
+    if (use_async) asm volatile("cp.async.commit_group;\n");
 
     uint32_t stage = 0u;
     for (uint32_t k0 = 0u; k0 < K; k0 += 64u) {
@@ -3115,8 +3557,10 @@ extern "C" __global__ void inkling2_moe_nvfp4_marlin_gate_up_grouped(
         if (k0 + 64u < K) {
             marlin_load_a_tile16x64(As, X, s_toks, tile_m, k0 + 64u, next_stage, tid, K, x_dt);
         }
-        asm volatile("cp.async.commit_group;\n");
-        asm volatile("cp.async.wait_group 1;\n");
+        if (use_async) {
+            asm volatile("cp.async.commit_group;\n");
+            asm volatile("cp.async.wait_group 1;\n");
+        }
         __syncthreads();
 
         uint32_t kb_base = k0 >> 4;
@@ -3124,64 +3568,62 @@ extern "C" __global__ void inkling2_moe_nvfp4_marlin_gate_up_grouped(
             uint32_t kb = kb_base + ks_i;
             uint32_t ko = ks_i * 16u;
             uint32_t a0 = *(const uint32_t*)&As[stage][grp][ko + t4 * 2u];
-            uint32_t a1 = *(const uint32_t*)&As[stage][grp + 8u][ko + t4 * 2u];
+            uint32_t a1 = (tile_m > 8u) ? *(const uint32_t*)&As[stage][grp + 8u][ko + t4 * 2u] : 0u;
             uint32_t a2 = *(const uint32_t*)&As[stage][grp][ko + t4 * 2u + 8u];
-            uint32_t a3 = *(const uint32_t*)&As[stage][grp + 8u][ko + t4 * 2u + 8u];
+            uint32_t a3 = (tile_m > 8u) ? *(const uint32_t*)&As[stage][grp + 8u][ko + t4 * 2u + 8u] : 0u;
 
-            if (nb_valid) {
-                uint32_t q = ew[((size_t)kb * n_tiles + nb) * 32u + lane];
+            if (nb0_valid) {
+                const uint32_t* kw = ew + (size_t)kb * n_tiles * 32u;
                 const uint8_t* ks = es + (size_t)kb * (2u * I);
-                uint32_t c_c0 = nb * 16u + grp;
-                uint32_t c_c1 = c_c0 + 8u;
-                uint32_t sc0 = ink2_fp8_to_half2_splat(ks[c_c0]);
-                uint32_t sc1 = ink2_fp8_to_half2_splat(ks[c_c1]);
+                uint32_t q0 = kw[(size_t)nb0 * 32u + lane];
+                uint32_t c0_0 = nb0 * 16u + grp;
+                uint32_t sc0_0 = ink2_fp8_to_half2_splat(ks[c0_0]);
+                uint32_t sc0_1 = ink2_fp8_to_half2_splat(ks[c0_0 + 8u]);
 
-                uint32_t h0_lo = ink2_fp4x2_to_half2(q & 0xFFu);
-                uint32_t h0_hi = ink2_fp4x2_to_half2((q >> 8) & 0xFFu);
-                uint32_t h1_lo = ink2_fp4x2_to_half2((q >> 16) & 0xFFu);
-                uint32_t h1_hi = ink2_fp4x2_to_half2(q >> 24);
-                asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h0_lo) : "r"(h0_lo), "r"(sc0));
-                asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h0_hi) : "r"(h0_hi), "r"(sc0));
-                asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h1_lo) : "r"(h1_lo), "r"(sc1));
-                asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h1_hi) : "r"(h1_hi), "r"(sc1));
+                uint32_t q1 = 0u, sc1_0 = 0u, sc1_1 = 0u;
+                if (nb1_valid) {
+                    q1 = kw[(size_t)(nb0 + 1u) * 32u + lane];
+                    uint32_t c1_0 = (nb0 + 1u) * 16u + grp;
+                    sc1_0 = ink2_fp8_to_half2_splat(ks[c1_0]);
+                    sc1_1 = ink2_fp8_to_half2_splat(ks[c1_0 + 8u]);
+                }
 
-                asm volatile(
-                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
-                    : "=f"(acc0[0]), "=f"(acc0[1]), "=f"(acc0[2]), "=f"(acc0[3])
-                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(h0_lo), "r"(h0_hi),
-                      "f"(acc0[0]), "f"(acc0[1]), "f"(acc0[2]), "f"(acc0[3])
-                );
-                asm volatile(
-                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
-                    : "=f"(acc1[0]), "=f"(acc1[1]), "=f"(acc1[2]), "=f"(acc1[3])
-                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(h1_lo), "r"(h1_hi),
-                      "f"(acc1[0]), "f"(acc1[1]), "f"(acc1[2]), "f"(acc1[3])
-                );
+                marlin_mma_nb_tile(q0, sc0_0, sc0_1, a0, a1, a2, a3, acc[0], acc[1]);
+                if (nb1_valid) {
+                    marlin_mma_nb_tile(q1, sc1_0, sc1_1, a0, a1, a2, a3, acc[2], acc[3]);
+                }
             }
         }
         __syncthreads();
         stage = next_stage;
     }
-    asm volatile("cp.async.wait_all;\n");
+    if (use_async) asm volatile("cp.async.wait_all;\n");
 
-    if (nb_valid) {
-        uint32_t j_a = j0 + wid * 8u + t4;
-        uint32_t j_b = j_a + 4u;
+    if (nb0_valid) {
+        uint32_t j_a = j0 + wid * 16u + t4;
         if (grp < tile_m) {
             size_t base = (size_t)s_slots[grp] * I;
-            float g0 = acc0[0] * exp_sc, u0 = acc0[1] * exp_sc;
-            float g1 = acc1[0] * exp_sc, u1 = acc1[1] * exp_sc;
-            store_elem(InterOut, base + j_a, inter_dt, ink2_softcap(g0, gate_softcap) * (1.0f / (1.0f + expf(-g0))) * ink2_softcap(u0, up_softcap));
-            store_elem(InterOut, base + j_b, inter_dt, ink2_softcap(g1, gate_softcap) * (1.0f / (1.0f + expf(-g1))) * ink2_softcap(u1, up_softcap));
+            #pragma unroll
+            for (uint32_t m = 0u; m < 4u; m++) {
+                if (m >= 2u && !nb1_valid) break;
+                uint32_t j = j_a + m * 4u;
+                if (j < I) {
+                    float g = acc[m][0] * exp_sc, u = acc[m][1] * exp_sc;
+                    store_elem(InterOut, base + j, inter_dt, ink2_softcap(g, gate_softcap) * (1.0f / (1.0f + expf(-g))) * ink2_softcap(u, up_softcap));
+                }
+            }
         }
         if ((grp + 8u) < tile_m) {
             size_t base = (size_t)s_slots[grp + 8u] * I;
-            float g0 = acc0[2] * exp_sc, u0 = acc0[3] * exp_sc;
-            float g1 = acc1[2] * exp_sc, u1 = acc1[3] * exp_sc;
-            store_elem(InterOut, base + j_a, inter_dt, ink2_softcap(g0, gate_softcap) * (1.0f / (1.0f + expf(-g0))) * ink2_softcap(u0, up_softcap));
-            store_elem(InterOut, base + j_b, inter_dt, ink2_softcap(g1, gate_softcap) * (1.0f / (1.0f + expf(-g1))) * ink2_softcap(u1, up_softcap));
+            #pragma unroll
+            for (uint32_t m = 0u; m < 4u; m++) {
+                if (m >= 2u && !nb1_valid) break;
+                uint32_t j = j_a + m * 4u;
+                if (j < I) {
+                    float g = acc[m][2] * exp_sc, u = acc[m][3] * exp_sc;
+                    store_elem(InterOut, base + j, inter_dt, ink2_softcap(g, gate_softcap) * (1.0f / (1.0f + expf(-g))) * ink2_softcap(u, up_softcap));
+                }
+            }
         }
     }
 #endif
@@ -3233,23 +3675,32 @@ extern "C" __global__ void inkling2_moe_nvfp4_marlin_down_grouped(
     }
     __syncthreads();
 
-    uint32_t col0 = blockIdx.x * 64u;
+    uint32_t col0 = blockIdx.x * 128u;
     uint32_t k_tiles = I >> 4;
     uint32_t n_tiles = H >> 4;
-    uint32_t nb = (col0 >> 4) + wid;
-    bool nb_valid = nb < n_tiles;
+    uint32_t nb0 = (col0 >> 4) + wid * 2u;
+    bool nb0_valid = nb0 < n_tiles;
+    bool nb1_valid = (nb0 + 1u) < n_tiles;
 
     __shared__ uint16_t As[2][16][72];
+    {
+        uint32_t ar = tid >> 3;
+        uint32_t ac8 = (tid & 7u) << 3;
+        if (ar >= tile_m) {
+            *(uint4*)&As[0][ar][ac8] = make_uint4(0u, 0u, 0u, 0u);
+            *(uint4*)&As[1][ar][ac8] = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
     uint32_t grp = lane >> 2;
     uint32_t t4 = lane & 3u;
-    float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[4][4] = {{0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}};
 
     const uint32_t* ew = W2Packed + (size_t)eid * k_tiles * n_tiles * 32u;
     const uint8_t* es = W2ScalesT + (size_t)eid * k_tiles * H;
+    bool use_async = (inter_dt == DTYPE_F16) && ((I & 7u) == 0u) && (((uint64_t)InterIn & 15u) == 0u);
 
     marlin_load_a_tile16x64(As, InterIn, s_slots, tile_m, 0u, 0u, tid, I, inter_dt);
-    asm volatile("cp.async.commit_group;\n");
+    if (use_async) asm volatile("cp.async.commit_group;\n");
 
     uint32_t stage = 0u;
     for (uint32_t k0 = 0u; k0 < I; k0 += 64u) {
@@ -3257,8 +3708,10 @@ extern "C" __global__ void inkling2_moe_nvfp4_marlin_down_grouped(
         if (k0 + 64u < I) {
             marlin_load_a_tile16x64(As, InterIn, s_slots, tile_m, k0 + 64u, next_stage, tid, I, inter_dt);
         }
-        asm volatile("cp.async.commit_group;\n");
-        asm volatile("cp.async.wait_group 1;\n");
+        if (use_async) {
+            asm volatile("cp.async.commit_group;\n");
+            asm volatile("cp.async.wait_group 1;\n");
+        }
         __syncthreads();
 
         uint32_t kb_base = k0 >> 4;
@@ -3266,66 +3719,66 @@ extern "C" __global__ void inkling2_moe_nvfp4_marlin_down_grouped(
             uint32_t kb = kb_base + ks_i;
             uint32_t ko = ks_i * 16u;
             uint32_t a0 = *(const uint32_t*)&As[stage][grp][ko + t4 * 2u];
-            uint32_t a1 = *(const uint32_t*)&As[stage][grp + 8u][ko + t4 * 2u];
+            uint32_t a1 = (tile_m > 8u) ? *(const uint32_t*)&As[stage][grp + 8u][ko + t4 * 2u] : 0u;
             uint32_t a2 = *(const uint32_t*)&As[stage][grp][ko + t4 * 2u + 8u];
-            uint32_t a3 = *(const uint32_t*)&As[stage][grp + 8u][ko + t4 * 2u + 8u];
+            uint32_t a3 = (tile_m > 8u) ? *(const uint32_t*)&As[stage][grp + 8u][ko + t4 * 2u + 8u] : 0u;
 
-            if (nb_valid) {
-                uint32_t q = ew[((size_t)kb * n_tiles + nb) * 32u + lane];
+            if (nb0_valid) {
+                const uint32_t* kw = ew + (size_t)kb * n_tiles * 32u;
                 const uint8_t* ks = es + (size_t)kb * H;
-                uint32_t c_c0 = nb * 16u + grp;
-                uint32_t c_c1 = c_c0 + 8u;
-                uint32_t sc0 = ink2_fp8_to_half2_splat(ks[c_c0]);
-                uint32_t sc1 = ink2_fp8_to_half2_splat(ks[c_c1]);
+                uint32_t q0 = kw[(size_t)nb0 * 32u + lane];
+                uint32_t c0_0 = nb0 * 16u + grp;
+                uint32_t sc0_0 = ink2_fp8_to_half2_splat(ks[c0_0]);
+                uint32_t sc0_1 = ink2_fp8_to_half2_splat(ks[c0_0 + 8u]);
 
-                uint32_t h0_lo = ink2_fp4x2_to_half2(q & 0xFFu);
-                uint32_t h0_hi = ink2_fp4x2_to_half2((q >> 8) & 0xFFu);
-                uint32_t h1_lo = ink2_fp4x2_to_half2((q >> 16) & 0xFFu);
-                uint32_t h1_hi = ink2_fp4x2_to_half2(q >> 24);
-                asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h0_lo) : "r"(h0_lo), "r"(sc0));
-                asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h0_hi) : "r"(h0_hi), "r"(sc0));
-                asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h1_lo) : "r"(h1_lo), "r"(sc1));
-                asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h1_hi) : "r"(h1_hi), "r"(sc1));
+                uint32_t q1 = 0u, sc1_0 = 0u, sc1_1 = 0u;
+                if (nb1_valid) {
+                    q1 = kw[(size_t)(nb0 + 1u) * 32u + lane];
+                    uint32_t c1_0 = (nb0 + 1u) * 16u + grp;
+                    sc1_0 = ink2_fp8_to_half2_splat(ks[c1_0]);
+                    sc1_1 = ink2_fp8_to_half2_splat(ks[c1_0 + 8u]);
+                }
 
-                asm volatile(
-                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
-                    : "=f"(acc0[0]), "=f"(acc0[1]), "=f"(acc0[2]), "=f"(acc0[3])
-                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(h0_lo), "r"(h0_hi),
-                      "f"(acc0[0]), "f"(acc0[1]), "f"(acc0[2]), "f"(acc0[3])
-                );
-                asm volatile(
-                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
-                    : "=f"(acc1[0]), "=f"(acc1[1]), "=f"(acc1[2]), "=f"(acc1[3])
-                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(h1_lo), "r"(h1_hi),
-                      "f"(acc1[0]), "f"(acc1[1]), "f"(acc1[2]), "f"(acc1[3])
-                );
+                marlin_mma_nb_tile(q0, sc0_0, sc0_1, a0, a1, a2, a3, acc[0], acc[1]);
+                if (nb1_valid) {
+                    marlin_mma_nb_tile(q1, sc1_0, sc1_1, a0, a1, a2, a3, acc[2], acc[3]);
+                }
             }
         }
         __syncthreads();
         stage = next_stage;
     }
-    asm volatile("cp.async.wait_all;\n");
+    if (use_async) asm volatile("cp.async.wait_all;\n");
 
-    if (nb_valid) {
-        uint32_t c0 = nb * 16u + t4 * 2u;
-        uint32_t c1 = c0 + 8u;
+    if (nb0_valid) {
+        uint32_t c_base = nb0 * 16u + t4 * 2u;
         if (grp < tile_m) {
             size_t base = (size_t)s_toks[grp] * H;
             float wt = s_weights[grp];
-            atomicAdd(&OutF32[base + c0], acc0[0] * wt);
-            atomicAdd(&OutF32[base + c0 + 1u], acc0[1] * wt);
-            atomicAdd(&OutF32[base + c1], acc1[0] * wt);
-            atomicAdd(&OutF32[base + c1 + 1u], acc1[1] * wt);
+            atomicAdd(&OutF32[base + c_base], acc[0][0] * wt);
+            atomicAdd(&OutF32[base + c_base + 1u], acc[0][1] * wt);
+            atomicAdd(&OutF32[base + c_base + 8u], acc[1][0] * wt);
+            atomicAdd(&OutF32[base + c_base + 9u], acc[1][1] * wt);
+            if (nb1_valid) {
+                atomicAdd(&OutF32[base + c_base + 16u], acc[2][0] * wt);
+                atomicAdd(&OutF32[base + c_base + 17u], acc[2][1] * wt);
+                atomicAdd(&OutF32[base + c_base + 24u], acc[3][0] * wt);
+                atomicAdd(&OutF32[base + c_base + 25u], acc[3][1] * wt);
+            }
         }
         if ((grp + 8u) < tile_m) {
             size_t base = (size_t)s_toks[grp + 8u] * H;
             float wt = s_weights[grp + 8u];
-            atomicAdd(&OutF32[base + c0], acc0[2] * wt);
-            atomicAdd(&OutF32[base + c0 + 1u], acc0[3] * wt);
-            atomicAdd(&OutF32[base + c1], acc1[2] * wt);
-            atomicAdd(&OutF32[base + c1 + 1u], acc1[3] * wt);
+            atomicAdd(&OutF32[base + c_base], acc[0][2] * wt);
+            atomicAdd(&OutF32[base + c_base + 1u], acc[0][3] * wt);
+            atomicAdd(&OutF32[base + c_base + 8u], acc[1][2] * wt);
+            atomicAdd(&OutF32[base + c_base + 9u], acc[1][3] * wt);
+            if (nb1_valid) {
+                atomicAdd(&OutF32[base + c_base + 16u], acc[2][2] * wt);
+                atomicAdd(&OutF32[base + c_base + 17u], acc[2][3] * wt);
+                atomicAdd(&OutF32[base + c_base + 24u], acc[3][2] * wt);
+                atomicAdd(&OutF32[base + c_base + 25u], acc[3][3] * wt);
+            }
         }
     }
 #endif
