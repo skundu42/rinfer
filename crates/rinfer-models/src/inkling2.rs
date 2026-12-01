@@ -2407,7 +2407,7 @@ mod tests {
         let cpu: Arc<dyn ComputeBackend> = Arc::new(CpuBackend::new());
         let cfg = synthetic_inkling2_config();
         let m_cpu = Inkling2LoopModel::from_synthetic(cfg.clone(), Arc::clone(&cpu), 77).unwrap();
-        let m_gpu = Inkling2LoopModel::from_synthetic(cfg, Arc::clone(&gpu), 77).unwrap();
+        let m_gpu = Inkling2LoopModel::from_synthetic(cfg.clone(), Arc::clone(&gpu), 77).unwrap();
         let specs = m_cpu.kv_layer_specs_with_mode(rinfer_core::KvCacheMode::Standard);
         let mut kv_cpu = KvBlockPool::allocate_per_layer(cpu.as_ref(), &specs, 8, 16, DType::BF16).unwrap();
         let mut kv_gpu = KvBlockPool::allocate_per_layer(gpu.as_ref(), &specs, 8, 16, DType::BF16).unwrap();
@@ -2423,6 +2423,22 @@ mod tests {
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
             assert!(diff < 3e-2, "CUDA vs CPU Inkling2Loop max_diff={diff}");
+            let cols = cfg.vocab_size;
+            for r in 0..batch.last_token_indices.len() {
+                let cpu_id = lc[r * cols..(r + 1) * cols]
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .unwrap()
+                    .0;
+                let gpu_id = lg[r * cols..(r + 1) * cols]
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .unwrap()
+                    .0;
+                assert_eq!(cpu_id, gpu_id, "greedy token mismatch on row {r}");
+            }
         };
 
         // Batched prefill (2 sequences)
@@ -2442,7 +2458,7 @@ mod tests {
         };
         assert_step_parity(&b_pre, &mut kv_cpu, &mut kv_gpu);
 
-        // 4 decode steps (exercises CUDA Graph capture + replay across batch=2)
+        // 4 decode steps (exercises CUDA Graph capture + replay for both Logits & GreedyIds)
         for step in 0..4i32 {
             let b_dec = ForwardBatch {
                 total_tokens: 2,
@@ -2458,8 +2474,32 @@ mod tests {
                 ..Default::default()
             };
             assert_step_parity(&b_dec, &mut kv_cpu, &mut kv_gpu);
-            let greedy = m_gpu.forward_greedy(&b_dec, &mut kv_gpu).unwrap();
-            assert_eq!(greedy.len(), 2);
+        }
+
+        // Verify GreedyIds graph capture matches CPU greedy on same step
+        let m_cpu2 = Inkling2LoopModel::from_synthetic(cfg.clone(), Arc::clone(&cpu), 77).unwrap();
+        let m_gpu2 = Inkling2LoopModel::from_synthetic(cfg, Arc::clone(&gpu), 77).unwrap();
+        let mut kc2 = KvBlockPool::allocate_per_layer(cpu.as_ref(), &specs, 8, 16, DType::BF16).unwrap();
+        let mut kg2 = KvBlockPool::allocate_per_layer(gpu.as_ref(), &specs, 8, 16, DType::BF16).unwrap();
+        let _ = m_cpu2.forward(&b_pre, &mut kc2).unwrap();
+        let _ = m_gpu2.forward(&b_pre, &mut kg2).unwrap();
+        for step in 0..2i32 {
+            let b_dec = ForwardBatch {
+                total_tokens: 2,
+                input_ids: vec![10 + step as u32, 20 + step as u32],
+                positions: vec![4 + step, 3 + step],
+                slot_mapping: vec![4 + step, 19 + step],
+                num_decode_seqs: 2,
+                decode_seq_ids: vec![1, 2],
+                decode_context_lens: vec![5 + step, 4 + step],
+                decode_block_tables: vec![0, 1],
+                decode_max_blocks: 1,
+                last_token_indices: vec![0, 1],
+                ..Default::default()
+            };
+            let g_cpu = m_cpu2.forward_greedy(&b_dec, &mut kc2).unwrap();
+            let g_gpu = m_gpu2.forward_greedy(&b_dec, &mut kg2).unwrap();
+            assert_eq!(g_cpu, g_gpu, "forward_greedy step {step} mismatch");
         }
     }
 }
