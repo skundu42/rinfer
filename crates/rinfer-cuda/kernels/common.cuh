@@ -1,12 +1,16 @@
 #ifndef RINFER_COMMON_CUH
 #define RINFER_COMMON_CUH
 
+#ifdef __CUDACC_RTC__
 typedef unsigned char uint8_t;
 typedef unsigned short uint16_t;
 typedef unsigned int uint32_t;
 typedef unsigned long long uint64_t;
 typedef signed char int8_t;
 typedef long long int64_t;
+#else
+#include <stdint.h>
+#endif
 
 #define DTYPE_F32 0
 #define DTYPE_F16 1

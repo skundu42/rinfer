@@ -2320,8 +2320,8 @@ extern "C" __global__ void quant_matmul_affine4_m1(
             sum1 += s1 * dq1 + b1 * sa;
         }
     }
-    sum0 = warp_sum(sum0);
-    sum1 = warp_sum(sum1);
+    sum0 = warp_reduce_sum(sum0);
+    sum1 = warp_reduce_sum(sum1);
     if (lane == 0u) {
         store_elem(C, n0, out_dtype, sum0);
         if (has1) store_elem(C, n1, out_dtype, sum1);
@@ -2375,7 +2375,7 @@ extern "C" __global__ void quant_matmul_affine4_batched(
         }
     }
     for (uint32_t m = 0u; m < m_lim; m++) {
-        float s = warp_sum(acc[m]);
+        float s = warp_reduce_sum(acc[m]);
         if (lane == 0u) store_elem(C, (size_t)m * N + n, out_dtype, s);
     }
 }
@@ -2510,7 +2510,7 @@ extern "C" __global__ void quant_matmul_affine4(
         }
         sum += sc * dq + bi * sa;
     }
-    sum = warp_sum(sum);
+    sum = warp_reduce_sum(sum);
     if (lane == 0u) store_elem(C, (size_t)m * N + n, out_dtype, sum);
 }
 

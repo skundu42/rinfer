@@ -6,7 +6,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/");
     println!("cargo::rustc-check-cfg=cfg(rinfer_cuda_nvrtc_only)");
 
-    let cuda_enabled = env::var_os("CARGO_FEATURE_CUDA").is_some();
+    let cuda_enabled = env::var_os("CARGO_FEATURE_CUDA_RUNTIME").is_some();
     if !cuda_enabled {
         return;
     }
@@ -36,6 +36,7 @@ fn main() {
                 "-O3",
                 "-std=c++17",
                 "--use_fast_math",
+                "-arch=sm_89",
                 "-I",
                 kdir.to_str().unwrap(),
                 src.to_str().unwrap(),
